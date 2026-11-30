@@ -9,11 +9,12 @@ import unittest
 from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from app_paths import APP_VERSION
 from config import ConfigManager
 from desktop_widgets import DesktopWidgetManager
 from group_flyout import GroupFlyout
 from settings_window import SettingsWindow
-from window_utils import _surface_cache
+from window_utils import _surface_cache, fit_window_to_screen, get_screen_metrics
 
 
 class WindowTests(unittest.TestCase):
@@ -124,6 +125,79 @@ class WindowTests(unittest.TestCase):
             self.manager.set_widget('clock', 'font_size', 20)
             widgets.live_update()
             self.assertEqual(redraw.call_count, 0)
+
+    def test_fit_window_to_screen_clamps_to_work_area(self):
+        small = {'work_w': 1024, 'work_h': 600, 'dpi_scale': 1.0}
+        w, h = fit_window_to_screen(1200, 900, metrics=small, min_w=320, min_h=240)
+        self.assertLessEqual(w, int(1024 * 0.92))
+        self.assertLessEqual(h, int(600 * 0.88))
+        hidpi = {'work_w': 2736, 'work_h': 1744, 'dpi_scale': 2.0}
+        w2, h2 = fit_window_to_screen(1160, 1060, metrics=hidpi, min_w=800, min_h=680)
+        self.assertEqual((w2, h2), (1160, 1060))
+        live = get_screen_metrics(self.root)
+        self.assertGreater(live['screen_w'], 0)
+        self.assertGreater(live['screen_h'], 0)
+        self.assertGreaterEqual(live['dpi_scale'], 1.0)
+        self.assertEqual(APP_VERSION, '2.1.0')
+
+    def test_todo_task_and_notebooks_modals_fit_and_resize(self):
+        widgets = DesktopWidgetManager(self.root, self.manager)
+        self.addCleanup(widgets.close)
+        todo = widgets.widgets['todo_list']
+        todo.show()
+        self.pump()
+
+        # 1) New task modal fits all options & footer inside monitor bounds
+        todo._open_new_task_modal()
+        self.pump()
+        modal = todo._active_modal
+        self.assertIsNotNone(modal)
+        self.assertTrue(modal.winfo_exists())
+        m = get_screen_metrics(modal)
+        mw, mh = modal.winfo_width(), modal.winfo_height()
+        self.assertLessEqual(mw, m['work_w'])
+        self.assertLessEqual(mh, m['work_h'])
+
+        outer = modal.winfo_children()[0]
+        foot = outer.winfo_children()[1]
+        self.assertLessEqual(foot.winfo_y() + foot.winfo_height(), mh + 2)
+        self.assertGreater(foot.winfo_height(), 20)
+
+        # Simulate grip drag resize from bottom-right corner and verify persistence
+        grip = foot.winfo_children()[0]
+        sx = grip.winfo_rootx() + 4
+        sy = grip.winfo_rooty() + 4
+        grip.event_generate('<ButtonPress-1>', rootx=sx, rooty=sy)
+        grip.event_generate('<B1-Motion>', rootx=sx + 70, rooty=sy + 60)
+        grip.event_generate('<ButtonRelease-1>', rootx=sx + 70, rooty=sy + 60)
+        self.pump()
+        self.assertGreater(modal.winfo_width(), mw)
+        self.assertGreater(modal.winfo_height(), mh)
+        self.assertEqual(todo.get_cfg('task_modal_w'), modal.winfo_width())
+        self.assertEqual(todo.get_cfg('task_modal_h'), modal.winfo_height())
+
+        # 2) Notebooks modal fits and resizes cleanly too
+        todo._open_notebooks_modal()
+        self.pump()
+        nb_modal = todo._active_modal
+        self.assertIsNotNone(nb_modal)
+        self.assertTrue(nb_modal.winfo_exists())
+        nb_w, nb_h = nb_modal.winfo_width(), nb_modal.winfo_height()
+        nb_outer = nb_modal.winfo_children()[0]
+        nb_foot = nb_outer.winfo_children()[1]
+        self.assertLessEqual(nb_foot.winfo_y() + nb_foot.winfo_height(), nb_h + 2)
+        nb_grip = nb_foot.winfo_children()[0]
+        nx = nb_grip.winfo_rootx() + 4
+        ny = nb_grip.winfo_rooty() + 4
+        nb_grip.event_generate('<ButtonPress-1>', rootx=nx, rooty=ny)
+        nb_grip.event_generate('<B1-Motion>', rootx=nx + 60, rooty=ny + 50)
+        nb_grip.event_generate('<ButtonRelease-1>', rootx=nx + 60, rooty=ny + 50)
+        self.pump()
+        self.assertGreater(nb_modal.winfo_width(), nb_w)
+        self.assertGreater(nb_modal.winfo_height(), nb_h)
+
+        todo._close_modal()
+        self.pump(.3)
 
 
 if __name__ == '__main__':

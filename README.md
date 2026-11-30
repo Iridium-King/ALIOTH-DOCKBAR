@@ -17,7 +17,7 @@ Diseñada por **Alioth TDAH Labs** para ofrecer máxima fluidez visual (~60+ FPS
 
 ### 2. Suite de Widgets de Escritorio Optimizados en RAM
 Ejecutados en un proceso ligero independiente (`widgets_main.py`) con recorte automático de Working Set:
-* **Cuadernos To-Do con Pestañas:** Múltiples listas estilo cuaderno (*General*, *Trabajo*, *Outlook*, *Ideas*), botón `⚙` integrado, ventana oscura de **Nueva Tarea** con prioridades, **auto-alargado dinámico o scroll**, vista separada de **Completados** y sincronización con Outlook.
+* **Cuadernos To-Do con Pestañas:** Múltiples listas estilo cuaderno (*General*, *Trabajo*, *Outlook*, *Ideas*), botón `⚙` integrado, ventana oscura de **Nueva Tarea** y **Configuración de Pestañas** adaptables a resolución/DPI y redimensionables libremente con prioridades, **auto-alargado dinámico o scroll**, vista separada de **Completados** y sincronización con Outlook.
 * **Reloj Digital y Fecha**, **Monitor de Sistema (CPU, RAM y Disco)**, **Repisa de Accesos Rápidos (Drag & Drop)** y **Lanzador de PWAs**.
 * **Personalización Total:** 6 estilos visuales (*Cristal*, *Neón*, *Minimalista*, *Negro OLED*, *Acrílico Azul*, *Editorial Dorado*), **color o imagen de fondo** con velo de legibilidad, tipografía completa, **botón minimizar (`—`)**, modo **auto-desplegable al pasar el mouse** y **bloqueo/anclajes de posición fija**.
 

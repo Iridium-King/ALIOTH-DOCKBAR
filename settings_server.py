@@ -1181,13 +1181,24 @@ def open_settings_ui(config_mgr, on_applied=None, tk_root=None, pick_icon_id=Non
 
     bounds = config_mgr.data.get("panel_bounds", {}) if config_mgr else {}
     try:
-        win_w = max(520, min(2400, int(bounds.get("width") or 980)))
+        from window_utils import get_screen_metrics, fit_window_to_screen
+        m = get_screen_metrics(tk_root)
+        s = m["dpi_scale"]
+        def_w = min(int(round(980 * s)), max(760, int(m["work_w"] * 0.78)))
+        def_h = min(int(round(780 * s)), max(620, int(m["work_h"] * 0.86)))
+        raw_w = int(bounds.get("width") or def_w)
+        raw_h = int(bounds.get("height") or def_h)
+        win_w, win_h = fit_window_to_screen(raw_w, raw_h, metrics=m, max_w_ratio=0.96, max_h_ratio=0.94, min_w=520, min_h=420)
     except Exception:
-        win_w = 980
-    try:
-        win_h = max(420, min(1600, int(bounds.get("height") or 780)))
-    except Exception:
-        win_h = 780
+        m = None
+        try:
+            win_w = max(520, min(2400, int(bounds.get("width") or 980)))
+        except Exception:
+            win_w = 980
+        try:
+            win_h = max(420, min(1600, int(bounds.get("height") or 780)))
+        except Exception:
+            win_h = 780
 
     for browser_path in edge_paths:
         if os.path.exists(browser_path):
@@ -1201,7 +1212,11 @@ def open_settings_ui(config_mgr, on_applied=None, tk_root=None, pick_icon_id=Non
                 bx = bounds.get("x")
                 by = bounds.get("y")
                 if bx is not None and by is not None:
-                    cmd.append(f"--window-position={int(bx)},{int(by)}")
+                    px, py = int(bx), int(by)
+                    if m is not None:
+                        px = max(m["work_left"], min(m["work_right"] - win_w, px))
+                        py = max(m["work_top"], min(m["work_bottom"] - win_h, py))
+                    cmd.append(f"--window-position={px},{py}")
                 subprocess.Popen(cmd)
                 return
             except Exception as e:

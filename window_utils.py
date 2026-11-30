@@ -77,6 +77,30 @@ user32.SetWindowPos.restype = wintypes.BOOL
 user32.GetWindowRect.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.RECT)]
 user32.GetWindowRect.restype = wintypes.BOOL
 
+class _MONITORINFO(ctypes.Structure):
+    _fields_ = [
+        ("cbSize", wintypes.DWORD),
+        ("rcMonitor", wintypes.RECT),
+        ("rcWork", wintypes.RECT),
+        ("dwFlags", wintypes.DWORD),
+    ]
+
+user32.MonitorFromWindow.argtypes = [wintypes.HWND, wintypes.DWORD]
+user32.MonitorFromWindow.restype = ctypes.c_void_p
+
+user32.MonitorFromPoint.argtypes = [wintypes.POINT, wintypes.DWORD]
+user32.MonitorFromPoint.restype = ctypes.c_void_p
+
+user32.GetMonitorInfoW.argtypes = [ctypes.c_void_p, ctypes.POINTER(_MONITORINFO)]
+user32.GetMonitorInfoW.restype = wintypes.BOOL
+
+try:
+    _shcore = ctypes.windll.shcore
+    _shcore.GetDpiForMonitor.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.POINTER(wintypes.UINT), ctypes.POINTER(wintypes.UINT)]
+    _shcore.GetDpiForMonitor.restype = ctypes.HRESULT
+except Exception:
+    _shcore = None
+
 user32.GetWindow.argtypes = [wintypes.HWND, wintypes.UINT]
 user32.GetWindow.restype = wintypes.HWND
 
@@ -887,6 +911,299 @@ def create_desktop_shortcut(target, name="", args=""):
         return ""
 
 
+def get_screen_metrics(widget_or_hwnd=None, point=None):
+    """
+    Detects monitor resolution, usable work area (excluding Windows Taskbar),
+    and effective DPI scale for the target widget, HWND, or point.
+    """
+    sw = max(640, int(user32.GetSystemMetrics(0) or 1920))
+    sh = max(480, int(user32.GetSystemMetrics(1) or 1080))
+    mon_left, mon_top, mon_right, mon_bottom = 0, 0, sw, sh
+    work_left, work_top, work_right, work_bottom = 0, 0, sw, sh
+    hwnd = None
+
+    if widget_or_hwnd is not None:
+        if isinstance(widget_or_hwnd, int):
+            hwnd = widget_or_hwnd
+        elif hasattr(widget_or_hwnd, "winfo_exists"):
+            try:
+                if widget_or_hwnd.winfo_exists():
+                    sw = max(sw, int(widget_or_hwnd.winfo_screenwidth() or sw))
+                    sh = max(sh, int(widget_or_hwnd.winfo_screenheight() or sh))
+                    inner_id = widget_or_hwnd.winfo_id()
+                    hwnd = user32.GetAncestor(inner_id, GA_ROOT) or inner_id
+            except Exception:
+                hwnd = None
+
+    hmon = None
+    try:
+        if point is not None:
+            hmon = user32.MonitorFromPoint(wintypes.POINT(int(point[0]), int(point[1])), 2)
+        elif hwnd:
+            hmon = user32.MonitorFromWindow(hwnd, 2)
+        else:
+            hmon = user32.MonitorFromPoint(wintypes.POINT(0, 0), 2)
+    except Exception:
+        hmon = None
+
+    got_monitor = False
+    if hmon:
+        try:
+            mi = _MONITORINFO()
+            mi.cbSize = ctypes.sizeof(_MONITORINFO)
+            if user32.GetMonitorInfoW(hmon, ctypes.byref(mi)):
+                m, w = mi.rcMonitor, mi.rcWork
+                mon_left, mon_top, mon_right, mon_bottom = int(m.left), int(m.top), int(m.right), int(m.bottom)
+                work_left, work_top, work_right, work_bottom = int(w.left), int(w.top), int(w.right), int(w.bottom)
+                got_monitor = True
+        except Exception:
+            pass
+
+    if not got_monitor:
+        try:
+            wr = wintypes.RECT()
+            if user32.SystemParametersInfoW(0x0030, 0, ctypes.byref(wr), 0):
+                work_left, work_top, work_right, work_bottom = int(wr.left), int(wr.top), int(wr.right), int(wr.bottom)
+        except Exception:
+            pass
+
+    dpi = 96
+    if _shcore is not None and hmon:
+        try:
+            dx = wintypes.UINT(96)
+            dy = wintypes.UINT(96)
+            if _shcore.GetDpiForMonitor(hmon, 0, ctypes.byref(dx), ctypes.byref(dy)) == 0 and dx.value > 0:
+                dpi = int(dx.value)
+        except Exception:
+            pass
+    if dpi == 96 and hwnd:
+        try:
+            wdpi = int(user32.GetDpiForWindow(hwnd) or 0)
+            if wdpi > 0:
+                dpi = wdpi
+        except Exception:
+            pass
+    if dpi == 96:
+        try:
+            sdpi = int(user32.GetDpiForSystem() or 96)
+            if sdpi > 0:
+                dpi = sdpi
+        except Exception:
+            pass
+
+    mon_w = max(320, mon_right - mon_left)
+    mon_h = max(240, mon_bottom - mon_top)
+    work_w = max(320, work_right - work_left)
+    work_h = max(240, work_bottom - work_top)
+    dpi_scale = max(1.0, float(dpi) / 96.0)
+    return {
+        "screen_w": mon_w,
+        "screen_h": mon_h,
+        "mon_left": mon_left,
+        "mon_top": mon_top,
+        "mon_right": mon_right,
+        "mon_bottom": mon_bottom,
+        "work_left": work_left,
+        "work_top": work_top,
+        "work_right": work_right,
+        "work_bottom": work_bottom,
+        "work_w": work_w,
+        "work_h": work_h,
+        "dpi": dpi,
+        "dpi_scale": dpi_scale,
+    }
+
+
+def fit_window_to_screen(req_w, req_h, metrics=None, max_w_ratio=0.92, max_h_ratio=0.88, min_w=300, min_h=220):
+    """Clamps requested window dimensions cleanly within the active monitor work area."""
+    m = metrics or get_screen_metrics()
+    max_w = max(240, int(m["work_w"] * max_w_ratio))
+    max_h = max(200, int(m["work_h"] * max_h_ratio))
+    eff_min_w = min(int(min_w), max_w)
+    eff_min_h = min(int(min_h), max_h)
+    w = max(eff_min_w, min(max_w, int(round(req_w))))
+    h = max(eff_min_h, min(max_h, int(round(req_h))))
+    return w, h
+
+
+_FRAMELESS_RESIZE_CURSORS = {
+    "nw": "size_nw_se",
+    "se": "size_nw_se",
+    "ne": "size_ne_sw",
+    "sw": "size_ne_sw",
+    "n": "sb_v_double_arrow",
+    "s": "sb_v_double_arrow",
+    "e": "sb_h_double_arrow",
+    "w": "sb_h_double_arrow",
+}
+
+
+def enable_frameless_resize(
+    window,
+    min_w,
+    min_h,
+    max_w=None,
+    max_h=None,
+    grip=None,
+    drag_widgets=(),
+    on_resize=None,
+    on_resize_end=None,
+    margin=8,
+):
+    """
+    Enables reliable 8-direction edge/corner resizing, bottom-right grip resizing,
+    and optional header-bar dragging on a frameless overrideredirect Toplevel.
+    Binds at Toplevel level so edge detection works across all child containers.
+    """
+    rsz = {
+        "active": False,
+        "dir": "",
+        "drag": False,
+        "sx": 0,
+        "sy": 0,
+        "sw": 0,
+        "sh": 0,
+        "wx": 0,
+        "wy": 0,
+        "last_w": 0,
+        "last_h": 0,
+        "dx": 0,
+        "dy": 0,
+        "cur": "",
+        "min_w": int(min_w),
+        "min_h": int(min_h),
+        "max_w": max_w,
+        "max_h": max_h,
+    }
+    drag_set = set(drag_widgets or ())
+
+    def _detect_edge(e):
+        if grip is not None and e.widget is grip:
+            return "se"
+        try:
+            rx = e.x_root - window.winfo_x()
+            ry = e.y_root - window.winfo_y()
+            cw = window.winfo_width()
+            ch = window.winfo_height()
+        except Exception:
+            return ""
+        if cw <= 0 or ch <= 0:
+            return ""
+        d = ""
+        if ry >= ch - margin:
+            d += "s"
+        elif ry <= margin:
+            d += "n"
+        if rx >= cw - margin:
+            d += "e"
+        elif rx <= margin:
+            d += "w"
+        return d
+
+    def _set_cursor(cur_name):
+        if rsz["cur"] != cur_name:
+            rsz["cur"] = cur_name
+            try:
+                window.configure(cursor=cur_name)
+            except Exception:
+                pass
+
+    def _on_motion(e):
+        if rsz["active"] or rsz["drag"]:
+            return
+        d = _detect_edge(e)
+        _set_cursor(_FRAMELESS_RESIZE_CURSORS.get(d, ""))
+
+    def _on_press(e, forced_dir=""):
+        if not window.winfo_exists():
+            return
+        d = forced_dir or _detect_edge(e)
+        if d:
+            rsz.update({
+                "active": True,
+                "drag": False,
+                "dir": d,
+                "sx": e.x_root,
+                "sy": e.y_root,
+                "sw": window.winfo_width(),
+                "sh": window.winfo_height(),
+                "wx": window.winfo_x(),
+                "wy": window.winfo_y(),
+                "last_w": window.winfo_width(),
+                "last_h": window.winfo_height(),
+            })
+            _set_cursor(_FRAMELESS_RESIZE_CURSORS.get(d, ""))
+            return
+        if e.widget in drag_set:
+            rsz["drag"] = True
+            rsz["dx"] = e.x_root - window.winfo_x()
+            rsz["dy"] = e.y_root - window.winfo_y()
+
+    def _on_move(e):
+        if not window.winfo_exists():
+            return
+        if rsz["active"]:
+            m = get_screen_metrics(window)
+            eff_max_w = int(rsz["max_w"]) if rsz["max_w"] else max(rsz["min_w"], int(m["work_w"] * 0.96))
+            eff_max_h = int(rsz["max_h"]) if rsz["max_h"] else max(rsz["min_h"], int(m["work_h"] * 0.94))
+            eff_min_w = min(rsz["min_w"], eff_max_w)
+            eff_min_h = min(rsz["min_h"], eff_max_h)
+
+            dx = e.x_root - rsz["sx"]
+            dy = e.y_root - rsz["sy"]
+            nw, nh, nx, ny = rsz["sw"], rsz["sh"], rsz["wx"], rsz["wy"]
+            if "e" in rsz["dir"]:
+                nw = max(eff_min_w, min(eff_max_w, rsz["sw"] + dx))
+            if "w" in rsz["dir"]:
+                nw = max(eff_min_w, min(eff_max_w, rsz["sw"] - dx))
+                nx = rsz["wx"] + (rsz["sw"] - nw)
+            if "s" in rsz["dir"]:
+                nh = max(eff_min_h, min(eff_max_h, rsz["sh"] + dy))
+            if "n" in rsz["dir"]:
+                nh = max(eff_min_h, min(eff_max_h, rsz["sh"] - dy))
+                ny = rsz["wy"] + (rsz["sh"] - nh)
+
+            nx = max(m["mon_left"] - int(nw * 0.4), min(m["mon_right"] - int(nw * 0.6), int(nx)))
+            ny = max(m["work_top"], min(m["work_bottom"] - 40, int(ny)))
+            rsz["last_w"] = int(nw)
+            rsz["last_h"] = int(nh)
+            window.geometry(f"{int(nw)}x{int(nh)}+{int(nx)}+{int(ny)}")
+            if callable(on_resize):
+                try:
+                    on_resize(int(nw), int(nh))
+                except Exception:
+                    pass
+            return
+
+        if rsz["drag"]:
+            nx = e.x_root - rsz["dx"]
+            ny = e.y_root - rsz["dy"]
+            window.geometry(f"+{int(nx)}+{int(ny)}")
+
+    def _on_release(_e):
+        was_active = rsz["active"]
+        rsz["active"] = False
+        rsz["drag"] = False
+        _set_cursor("")
+        if was_active and callable(on_resize_end) and window.winfo_exists():
+            try:
+                fw = rsz["last_w"] or window.winfo_width()
+                fh = rsz["last_h"] or window.winfo_height()
+                on_resize_end(int(fw), int(fh))
+            except Exception:
+                pass
+
+    window.bind("<Motion>", _on_motion, add="+")
+    window.bind("<ButtonPress-1>", _on_press, add="+")
+    window.bind("<B1-Motion>", _on_move, add="+")
+    window.bind("<ButtonRelease-1>", _on_release, add="+")
+    if grip is not None:
+        grip.bind("<ButtonPress-1>", lambda e: (_on_press(e, "se"), "break")[1])
+        grip.bind("<B1-Motion>", lambda e: (_on_move(e), "break")[1])
+        grip.bind("<ButtonRelease-1>", lambda e: (_on_release(e), "break")[1])
+    return rsz
+
+
 def ask_styled_text(title, prompt, initialvalue="", parent=None, ok_text="Guardar", cancel_text="Cancelar"):
     """
     Modern monochrome dark-glass modal text prompt matching Alioth Dockbar's
@@ -905,7 +1222,13 @@ def ask_styled_text(title, prompt, initialvalue="", parent=None, ok_text="Guarda
         master.withdraw()
         created_root = True
 
-    W, H = 430, 184
+    metrics = get_screen_metrics(master)
+    s = metrics["dpi_scale"]
+    W, H = fit_window_to_screen(int(430 * s), int(184 * s), metrics=metrics, min_w=320, min_h=150)
+    sx = W / 430.0
+    sy = H / 184.0
+    sc = min(sx, sy)
+
     KEY_HEX = "#010203"
     KEY_RGB = (1, 2, 3)
     CARD_RGBA = (29, 30, 34, 255)
@@ -920,10 +1243,8 @@ def ask_styled_text(title, prompt, initialvalue="", parent=None, ok_text="Guarda
     dlg.attributes("-alpha", 0.94)
     dlg.configure(bg=KEY_HEX)
 
-    sw = dlg.winfo_screenwidth()
-    sh = dlg.winfo_screenheight()
-    px = (sw - W) // 2
-    py = int((sh - H) * 0.42)
+    px = metrics["work_left"] + (metrics["work_w"] - W) // 2
+    py = metrics["work_top"] + int((metrics["work_h"] - H) * 0.42)
     dlg.geometry(f"{W}x{H}+{px}+{py}")
 
     top_hwnd = set_tool_window(dlg, owner_hwnd=None, layered=False, no_activate=False)
@@ -945,12 +1266,12 @@ def ask_styled_text(title, prompt, initialvalue="", parent=None, ok_text="Guarda
         relief=tk.FLAT,
         font=("Segoe UI", 12),
     )
-    entry.place(x=34, y=82, width=W - 68, height=26)
+    entry.place(x=int(34 * sx), y=int(82 * sy), width=W - int(68 * sx), height=max(24, int(26 * sy)))
 
     state = {"hov": None, "drag": None, "photo": None}
-    btn_cancel = (W - 224, H - 50, W - 126, H - 18)
-    btn_ok = (W - 116, H - 50, W - 22, H - 18)
-    btn_x = (W - 38, 12, W - 12, 38)
+    btn_cancel = (int(W - 224 * sx), int(H - 50 * sy), int(W - 126 * sx), int(H - 18 * sy))
+    btn_ok = (int(W - 116 * sx), int(H - 50 * sy), int(W - 22 * sx), int(H - 18 * sy))
+    btn_x = (int(W - 38 * sx), int(12 * sy), int(W - 12 * sx), int(38 * sy))
 
     def _render():
         if not dlg.winfo_exists():
@@ -961,46 +1282,50 @@ def ask_styled_text(title, prompt, initialvalue="", parent=None, ok_text="Guarda
         # Outer dark-glass rounded card
         hd.rounded_rectangle(
             [2, 2, W * ss - 3, H * ss - 3],
-            radius=36,
+            radius=max(16, int(36 * sc)),
             fill=CARD_RGBA,
             outline=(255, 255, 255, 85),
-            width=2,
+            width=max(2, int(2 * sc)),
         )
         # Header divider
-        hd.line([(44, 90), ((W - 22) * ss, 90)], fill=(255, 255, 255, 22), width=2)
+        div_y_hi = int(45 * sy * ss)
+        pad_hi = int(22 * sx * ss)
+        hd.line([(pad_hi, div_y_hi), (W * ss - pad_hi, div_y_hi)], fill=(255, 255, 255, 22), width=2)
         # Rounded Search-style input pill with crisp WHITE border
         hd.rounded_rectangle(
-            [44, 150, (W - 22) * ss, 232],
-            radius=40,
+            [pad_hi, int(75 * sy * ss), W * ss - pad_hi, int(116 * sy * ss)],
+            radius=max(18, int(40 * sc)),
             fill=ENTRY_RGBA,
             outline=(255, 255, 255, 225),
-            width=3,
+            width=max(2, int(3 * sc)),
         )
         # Close (X) circular button
-        cx2, cy2 = (W - 25) * ss, 25 * ss
+        cx2, cy2 = int((W - 25 * sx) * ss), int(25 * sy * ss)
+        xr = max(16, int(22 * sc))
+        xa = max(6, int(8 * sc))
         if state["hov"] == "x":
-            hd.ellipse([cx2 - 22, cy2 - 22, cx2 + 22, cy2 + 22], fill=(64, 68, 78, 255))
-        hd.line([(cx2 - 8, cy2 - 8), (cx2 + 8, cy2 + 8)], fill=(212, 214, 220, 255), width=3)
-        hd.line([(cx2 + 8, cy2 - 8), (cx2 - 8, cy2 + 8)], fill=(212, 214, 220, 255), width=3)
+            hd.ellipse([cx2 - xr, cy2 - xr, cx2 + xr, cy2 + xr], fill=(64, 68, 78, 255))
+        hd.line([(cx2 - xa, cy2 - xa), (cx2 + xa, cy2 + xa)], fill=(212, 214, 220, 255), width=max(2, int(3 * sc)))
+        hd.line([(cx2 + xa, cy2 - xa), (cx2 - xa, cy2 + xa)], fill=(212, 214, 220, 255), width=max(2, int(3 * sc)))
 
         # Cancel pill button
         c1, c2, c3, c4 = [v * ss for v in btn_cancel]
         c_fill = (62, 65, 74, 255) if state["hov"] == "cancel" else (46, 48, 56, 255)
-        hd.rounded_rectangle([c1, c2, c3, c4], radius=30, fill=c_fill, outline=(255, 255, 255, 55), width=2)
+        hd.rounded_rectangle([c1, c2, c3, c4], radius=max(14, int(30 * sc)), fill=c_fill, outline=(255, 255, 255, 55), width=2)
 
         # Primary OK pill button (crisp white)
         o1, o2, o3, o4 = [v * ss for v in btn_ok]
         o_fill = (255, 255, 255, 255) if state["hov"] == "ok" else (238, 240, 244, 255)
-        hd.rounded_rectangle([o1, o2, o3, o4], radius=30, fill=o_fill)
+        hd.rounded_rectangle([o1, o2, o3, o4], radius=max(14, int(30 * sc)), fill=o_fill)
 
         im = hi.resize((W, H), Image.Resampling.LANCZOS)
         d = ImageDraw.Draw(im, "RGBA")
-        f_title = resolve_styled_font("Segoe UI", 12, bold=True)
-        f_prompt = resolve_styled_font("Segoe UI", 10)
-        f_btn = resolve_styled_font("Segoe UI", 10, bold=True)
+        f_title = resolve_styled_font("Segoe UI", max(12, int(13 * sc)), bold=True)
+        f_prompt = resolve_styled_font("Segoe UI", max(10, int(11 * sc)))
+        f_btn = resolve_styled_font("Segoe UI", max(10, int(11 * sc)), bold=True)
 
-        d.text((22, 25), str(title or ""), font=f_title, fill=(248, 250, 252, 255), anchor="lm")
-        d.text((24, 60), str(prompt or ""), font=f_prompt, fill=(161, 165, 174, 255), anchor="lm")
+        d.text((int(22 * sx), int(25 * sy)), str(title or ""), font=f_title, fill=(248, 250, 252, 255), anchor="lm")
+        d.text((int(24 * sx), int(60 * sy)), str(prompt or ""), font=f_prompt, fill=(161, 165, 174, 255), anchor="lm")
         d.text(((btn_cancel[0] + btn_cancel[2]) // 2, (btn_cancel[1] + btn_cancel[3]) // 2), cancel_text, font=f_btn, fill=(228, 230, 236, 255), anchor="mm")
         d.text(((btn_ok[0] + btn_ok[2]) // 2, (btn_ok[1] + btn_ok[3]) // 2), ok_text, font=f_btn, fill=(18, 19, 23, 255), anchor="mm")
 
@@ -1042,7 +1367,7 @@ def ask_styled_text(title, prompt, initialvalue="", parent=None, ok_text="Guarda
             _confirm()
         elif h in ("cancel", "x"):
             _cancel()
-        elif e.y <= 46:
+        elif e.y <= int(46 * sy):
             state["drag"] = (e.x_root - dlg.winfo_x(), e.y_root - dlg.winfo_y())
         else:
             entry.focus_set()

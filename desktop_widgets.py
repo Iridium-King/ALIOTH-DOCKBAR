@@ -20,6 +20,7 @@ from window_utils import (
     flatten_pil_for_colorkey, alpha_rounded_rect, alpha_ellipse,
     alpha_line, resolve_styled_font, find_lowest_app_above_desktop,
     get_battery_status, is_hwnd_behind, get_blurred_desktop_backdrop,
+    get_screen_metrics, fit_window_to_screen, enable_frameless_resize,
 )
 
 user32 = ctypes.windll.user32
@@ -286,39 +287,15 @@ class BaseDesktopWidget:
 
     def _get_screen_and_work_bounds(self):
         """Returns (mon_x1, mon_y1, mon_x2, mon_y2, work_x1, work_y1, work_x2, work_y2) in virtual/primary screen coords."""
-        sw = int(self.root.winfo_screenwidth())
-        sh = int(self.root.winfo_screenheight())
-        mon_box = (0, 0, sw, sh)
-        work_box = (0, 0, sw, sh)
-        try:
-            class _MONITORINFO(ctypes.Structure):
-                _fields_ = [
-                    ("cbSize", wintypes.DWORD),
-                    ("rcMonitor", wintypes.RECT),
-                    ("rcWork", wintypes.RECT),
-                    ("dwFlags", wintypes.DWORD),
-                ]
-            hwnd = None
-            if self.window and self.window.winfo_exists():
-                hwnd = self.top_hwnd or user32.GetAncestor(self.window.winfo_id(), 2) or self.window.winfo_id()
-            hmon = user32.MonitorFromWindow(hwnd, 2) if hwnd else user32.MonitorFromPoint(wintypes.POINT(int(self.default_x), int(self.default_y)), 2)
-            if hmon:
-                mi = _MONITORINFO()
-                mi.cbSize = ctypes.sizeof(_MONITORINFO)
-                if user32.GetMonitorInfoW(hmon, ctypes.byref(mi)):
-                    m, w = mi.rcMonitor, mi.rcWork
-                    mon_box = (int(m.left), int(m.top), int(m.right), int(m.bottom))
-                    work_box = (int(w.left), int(w.top), int(w.right), int(w.bottom))
-                    return (*mon_box, *work_box)
-        except Exception:
-            pass
-        try:
-            wr = wintypes.RECT()
-            if user32.SystemParametersInfoW(0x0030, 0, ctypes.byref(wr), 0):
-                work_box = (int(wr.left), int(wr.top), int(wr.right), int(wr.bottom))
-        except Exception:
-            pass
-        return (*mon_box, *work_box)
+        if self.window and self.window.winfo_exists():
+            m = get_screen_metrics(self.window)
+        else:
+            m = get_screen_metrics(point=(int(self.default_x), int(self.default_y)))
+        self.dpi_scale = m["dpi_scale"]
+        return (
+            m["mon_left"], m["mon_top"], m["mon_right"], m["mon_bottom"],
+            m["work_left"], m["work_top"], m["work_right"], m["work_bottom"],
+        )
 
     def _min_h(self):
         return max(34, int(38 * self.dpi_scale))
@@ -354,23 +331,23 @@ class BaseDesktopWidget:
 
     def _compute_anchored_pos(self, w, h):
         """Computes exact physical screen (x, y), honoring anchor_preset across collapse/expand/restart."""
-        sw = self.root.winfo_screenwidth()
-        sh = self.root.winfo_screenheight()
+        mx1, my1, mx2, my2, wx1, wy1, wx2, wy2 = self._get_screen_and_work_bounds()
+        sw = max(320, mx2 - mx1)
+        sh = max(240, my2 - my1)
         preset = (self.get_cfg("anchor_preset", "") or "").strip()
         mx, mt, mb = 22, 42, 74
         if preset == "top_left":
-            return mx, mt
+            return mx1 + mx, my1 + mt
         if preset == "top_center":
-            return max(0, (sw - w) // 2), mt
+            return mx1 + max(0, (sw - w) // 2), my1 + mt
         if preset == "top_right":
-            return max(0, sw - w - mx), mt
+            return mx1 + max(0, sw - w - mx), my1 + mt
         if preset == "bottom_left":
-            return mx, max(mt, sh - h - mb)
+            return mx1 + mx, my1 + max(mt, sh - h - mb)
         if preset == "bottom_right":
-            return max(0, sw - w - mx), max(mt, sh - h - mb)
+            return mx1 + max(0, sw - w - mx), my1 + max(mt, sh - h - mb)
         x = self.get_cfg("x", self.default_x)
         y = self.get_cfg("y", self.default_y)
-        mx1, my1, mx2, my2, wx1, wy1, wx2, wy2 = self._get_screen_and_work_bounds()
         top_limit = (wy1 if wy1 > my1 else my1) if self.widget_id == "todo_list" else max(32, wy1)
         x = max(mx1, min(mx2 - w, int(x)))
         y = max(top_limit, min(my2 - h, int(y)))
@@ -857,7 +834,8 @@ class BaseDesktopWidget:
             dx = event.x_root - self.resize_origin_x
             dy = event.y_root - self.resize_origin_y
             mx1, my1, mx2, my2, wx1, wy1, wx2, wy2 = self._get_screen_and_work_bounds()
-            min_w, max_w = self._min_w(), 960
+            mon_w = max(320, mx2 - mx1)
+            min_w, max_w = self._min_w(), min(mon_w, max(960, int(mon_w * 0.92)))
             min_h, max_h = self._min_h(), self._max_h()
             if self.widget_id == "todo_list":
                 top_limit = wy1 if wy1 > my1 else my1
@@ -2218,32 +2196,45 @@ class TodoListWidget(BaseDesktopWidget):
         self._save_notebooks(notebooks, nb["id"])
         self._render()
 
-    def _position_modal(self, modal, mw, mh):
-        sw = self.root.winfo_screenwidth()
-        sh = self.root.winfo_screenheight()
+    def _get_modal_metrics(self):
+        if self.window and self.window.winfo_exists():
+            return get_screen_metrics(self.window)
+        return get_screen_metrics(self.root, point=(int(self.default_x), int(self.default_y)))
+
+    def _position_modal(self, modal, mw, mh, metrics=None):
+        m = metrics or self._get_modal_metrics()
+        wl, wt, wr, wb = m["work_left"], m["work_top"], m["work_right"], m["work_bottom"]
+        ww, wh = m["work_w"], m["work_h"]
+        margin_x = max(8, int(14 * m["dpi_scale"]))
+        margin_y = max(8, int(12 * m["dpi_scale"]))
         if self.window and self.window.winfo_exists():
             wx = self.window.winfo_rootx()
             wy = self.window.winfo_rooty()
-            mx = wx + self.win_w + 14
-            if mx + mw > sw - 16:
-                mx = wx - mw - 14
-            if mx < 16:
-                mx = (sw - mw) // 2
-            my = max(36, min(sh - mh - 48, wy))
+            mx = wx + self.win_w + margin_x
+            if mx + mw > wr - margin_x:
+                mx = wx - mw - margin_x
+            if mx < wl + margin_x:
+                mx = wl + max(0, (ww - mw) // 2)
+            mx = max(wl + 4, min(wr - mw - 4, mx))
+            my = max(wt + margin_y, min(wb - mh - margin_y, wy))
         else:
-            mx = (sw - mw) // 2
-            my = (sh - mh) // 2
-        modal.geometry(f"{mw}x{mh}+{int(mx)}+{int(my)}")
+            mx = wl + max(0, (ww - mw) // 2)
+            my = wt + max(0, (wh - mh) // 2)
+        modal.geometry(f"{int(mw)}x{int(mh)}+{int(mx)}+{int(my)}")
 
     @staticmethod
-    def _make_rounded_btn(parent, text, command, bg, fg="#ffffff", hover_bg=None, border_col="", radius=12, pad_x=14, pad_y=7, font_spec=("Segoe UI", 9, "bold"), parent_bg="#111622"):
+    def _make_rounded_btn(parent, text, command, bg, fg="#ffffff", hover_bg=None, border_col="", radius=12, pad_x=14, pad_y=7, font_spec=("Segoe UI", 9, "bold"), parent_bg="#111622", scale=1.0):
         """Creates a sleek canvas-drawn rounded pill button (zero sharp rectangular Win32 borders)."""
         import tkinter.font as tkfont
+        s = max(1.0, float(scale or 1.0))
+        px = int(round(pad_x * s))
+        py = int(round(pad_y * s))
+        rad = int(round(radius * s))
         f_obj = tkfont.Font(family=font_spec[0], size=font_spec[1], weight=font_spec[2] if len(font_spec) > 2 else "normal")
         tw = f_obj.measure(text)
         th = f_obj.metrics("linespace")
-        bw = max(48, tw + pad_x * 2)
-        bh = max(28, th + pad_y * 2)
+        bw = max(int(round(44 * s)), tw + px * 2)
+        bh = max(int(round(26 * s)), th + py * 2)
         c = tk.Canvas(parent, width=bw, height=bh, bg=parent_bg, highlightthickness=0, bd=0, cursor="hand2")
         state = {"bg": bg, "fg": fg, "hover_bg": hover_bg or bg, "border": border_col, "hov": False, "text": text}
 
@@ -2259,7 +2250,7 @@ class TodoListWidget(BaseDesktopWidget):
             c.delete("all")
             fill_c = state["hover_bg"] if state["hov"] else state["bg"]
             out_c = state["border"] or fill_c
-            pts = _round_poly(1, 1, bw - 2, bh - 2, radius)
+            pts = _round_poly(1, 1, bw - 2, bh - 2, rad)
             c.create_polygon(pts, smooth=True, splinesteps=18, fill=fill_c, outline=out_c, width=1)
             c.create_text(bw / 2.0, bh / 2.0, text=state["text"], fill=state["fg"], font=font_spec)
 
@@ -2283,6 +2274,82 @@ class TodoListWidget(BaseDesktopWidget):
         _draw()
         return c
 
+    @staticmethod
+    def _create_scrollable_body(outer, bg="#111622", pad_x=20, pad_y=14, stretch_height=True, wheel_root=None):
+        """Creates a vertically scrollable body frame whose scrollbar only appears when content overflows."""
+        host = tk.Frame(outer, bg=bg)
+        host.pack(fill=tk.BOTH, expand=True)
+        canvas = tk.Canvas(host, bg=bg, highlightthickness=0, bd=0)
+        vbar = tk.Scrollbar(host, orient=tk.VERTICAL, command=canvas.yview)
+        body = tk.Frame(canvas, bg=bg, padx=pad_x, pady=pad_y)
+        win_id = canvas.create_window((0, 0), window=body, anchor="nw")
+        canvas.configure(yscrollcommand=vbar.set)
+        canvas.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
+
+        def _sync(_e=None):
+            if not canvas.winfo_exists():
+                return
+            cw = canvas.winfo_width()
+            ch = canvas.winfo_height()
+            req_h = body.winfo_reqheight()
+            if cw > 10:
+                target_h = max(ch, req_h) if (stretch_height and ch > 10) else req_h
+                canvas.itemconfigure(win_id, width=cw, height=max(1, target_h))
+            canvas.configure(scrollregion=(0, 0, max(1, cw), max(1, req_h)))
+            if ch > 10 and req_h > ch + 2:
+                if not vbar.winfo_ismapped():
+                    vbar.pack(side=tk.RIGHT, fill=tk.Y)
+            else:
+                if vbar.winfo_ismapped():
+                    vbar.pack_forget()
+                canvas.yview_moveto(0)
+
+        def _on_wheel(e):
+            if isinstance(e.widget, tk.Text):
+                return
+            if vbar.winfo_ismapped() and e.delta:
+                canvas.yview_scroll(int(-1 * (e.delta / 120)) or (-1 if e.delta > 0 else 1), "units")
+                return "break"
+
+        canvas.bind("<Configure>", _sync)
+        body.bind("<Configure>", _sync)
+        canvas.bind("<MouseWheel>", _on_wheel)
+        body.bind("<MouseWheel>", _on_wheel)
+        if wheel_root is not None:
+            wheel_root.bind("<MouseWheel>", _on_wheel, add="+")
+        return host, canvas, body, _sync
+
+    @staticmethod
+    def _relayout_pills(container, widgets, avail_w, gap_x=7, gap_y=6):
+        """Wraps pill/widget items dynamically inside container according to current available width."""
+        avail_w = max(120, int(avail_w))
+        cx, cy, row_h = 0, 0, 0
+        for w in widgets:
+            pw = max(w.winfo_reqwidth(), int(w.cget("width") or 0) if "width" in w.keys() else 0)
+            ph = max(w.winfo_reqheight(), int(w.cget("height") or 0) if "height" in w.keys() else 0)
+            if cx > 0 and cx + pw > avail_w:
+                cx = 0
+                cy += row_h + gap_y
+                row_h = 0
+            w.place(x=cx, y=cy)
+            cx += pw + gap_x
+            row_h = max(row_h, ph)
+        total_h = max(1, cy + row_h)
+        container.configure(height=total_h)
+        return total_h
+
+    @staticmethod
+    def _make_resize_grip(parent, bg="#151c2c", scale=1.0):
+        """Creates a DPI-scaled bottom-right diagonal resize grip."""
+        s = max(1.0, float(scale or 1.0))
+        gs = max(18, int(round(18 * s)))
+        grip = tk.Canvas(parent, width=gs, height=gs, bg=bg, highlightthickness=0, bd=0, cursor="size_nw_se")
+        w_ln = max(1.5, 1.5 * s)
+        grip.create_line(int(5 * s), gs - 2, gs - 2, int(5 * s), fill="#64748b", width=w_ln)
+        grip.create_line(int(10 * s), gs - 2, gs - 2, int(10 * s), fill="#94a3b8", width=w_ln)
+        grip.create_line(int(14 * s), gs - 2, gs - 2, int(14 * s), fill="#cbd5e1", width=w_ln)
+        return grip
+
     def _open_new_task_modal(self, default_nb_id=None, edit_task=None, edit_nb_id=None):
         self._close_modal()
         notebooks, active_nb = self._get_active_notebook()
@@ -2293,56 +2360,64 @@ class TodoListWidget(BaseDesktopWidget):
         sel_tag = [(edit_task.get("tag") or "") if is_edit else ""]
         sel_tag_color = [(edit_task.get("tag_color") or "") if is_edit else ""]
 
+        metrics = self._get_modal_metrics()
+        s = metrics["dpi_scale"]
+        min_w = min(int(round(400 * s)), max(280, int(metrics["work_w"] * 0.85)))
+        min_h = min(int(round(340 * s)), max(260, int(metrics["work_h"] * 0.82)))
+        pad_x = int(round(20 * s))
+        pad_y = int(round(14 * s))
+        gap_x = max(6, int(round(7 * s)))
+        gap_y = max(5, int(round(6 * s)))
+
         modal = tk.Toplevel(self.root)
         self._active_modal = modal
         modal.overrideredirect(True)
         modal.attributes("-topmost", True)
         modal.configure(bg="#243044")
-        mw, mh = 560, 505
-        min_w, min_h = 460, 440
-        self._position_modal(modal, mw, mh)
 
         outer = tk.Frame(modal, bg="#111622", highlightthickness=1, highlightbackground="#2b3952")
         outer.pack(fill=tk.BOTH, expand=True)
 
-        # Draggable header bar
-        hdr = tk.Frame(outer, bg="#151c2c", height=48)
-        hdr.pack(fill=tk.X)
+        # Pack header (top) and footer (bottom) BEFORE scrollable body so buttons/grip NEVER clip
+        hdr_h = max(44, int(round(48 * s)))
+        hdr = tk.Frame(outer, bg="#151c2c", height=hdr_h)
+        hdr.pack(side=tk.TOP, fill=tk.X)
         hdr.pack_propagate(False)
-
-        drag_state = {"x": 0, "y": 0}
-        def _start_m(e):
-            drag_state["x"], drag_state["y"] = e.x_root - modal.winfo_x(), e.y_root - modal.winfo_y()
-        def _move_m(e):
-            nx = e.x_root - drag_state["x"]
-            ny = e.y_root - drag_state["y"]
-            modal.geometry(f"+{nx}+{ny}")
-
-        hdr.bind("<Button-1>", _start_m)
-        hdr.bind("<B1-Motion>", _move_m)
 
         init_nb = next((nb for nb in notebooks if nb.get("id") == sel_nb_id[0]), active_nb)
         dot_lbl = tk.Label(hdr, text="●", fg=init_nb.get("color", "#3b82f6"), bg="#151c2c", font=("Segoe UI", 13, "bold"))
-        dot_lbl.pack(side=tk.LEFT, padx=(18, 8))
+        dot_lbl.pack(side=tk.LEFT, padx=(int(round(18 * s)), int(round(8 * s))))
         title_txt = "Editar Tarea" if is_edit else "Nueva Tarea"
         title_lbl = tk.Label(hdr, text=title_txt, fg="#f8fafc", bg="#151c2c", font=("Segoe UI", 13, "bold"))
         title_lbl.pack(side=tk.LEFT)
-        title_lbl.bind("<Button-1>", _start_m)
-        title_lbl.bind("<B1-Motion>", _move_m)
 
         close_btn = self._make_rounded_btn(
             hdr, "×", self._close_modal,
             bg="#1e293b", fg="#cbd5e1", hover_bg="#ef4444", border_col="#334155",
-            radius=9, pad_x=11, pad_y=3, font_spec=("Segoe UI", 12, "bold"), parent_bg="#151c2c"
+            radius=9, pad_x=11, pad_y=3, font_spec=("Segoe UI", 12, "bold"), parent_bg="#151c2c", scale=s
         )
-        close_btn.pack(side=tk.RIGHT, padx=(0, 12), pady=8)
+        close_btn.pack(side=tk.RIGHT, padx=(0, int(round(12 * s))), pady=max(4, int(round(6 * s))))
 
-        body = tk.Frame(outer, bg="#111622", padx=20, pady=14)
-        body.pack(fill=tk.BOTH, expand=True)
+        foot = tk.Frame(outer, bg="#151c2c", padx=int(round(18 * s)), pady=int(round(11 * s)))
+        foot.pack(side=tk.BOTTOM, fill=tk.X)
 
-        tk.Label(body, text="Descripción de la tarea  (Enter para guardar, Shift+Enter para salto de línea)", fg="#cbd5e1", bg="#111622", font=("Segoe UI", 9, "bold")).pack(anchor="w")
-        entry_wrap = tk.Frame(body, bg="#0b0e16", highlightthickness=1, highlightbackground="#3b82f6", padx=12, pady=9)
-        entry_wrap.pack(fill=tk.BOTH, expand=True, pady=(6, 14))
+        _host, _body_canvas, body, sync_scroll = self._create_scrollable_body(
+            outer, bg="#111622", pad_x=pad_x, pad_y=pad_y, stretch_height=True, wheel_root=modal
+        )
+
+        desc_lbl = tk.Label(
+            body,
+            text="Descripción de la tarea  (Enter para guardar, Shift+Enter para salto de línea)",
+            fg="#cbd5e1", bg="#111622", font=("Segoe UI", 9, "bold"),
+            anchor="w", justify=tk.LEFT, wraplength=max(260, int(round(520 * s))),
+        )
+        desc_lbl.pack(fill=tk.X, anchor="w")
+
+        entry_wrap = tk.Frame(
+            body, bg="#0b0e16", highlightthickness=1, highlightbackground="#3b82f6",
+            padx=int(round(12 * s)), pady=int(round(9 * s))
+        )
+        entry_wrap.pack(fill=tk.BOTH, expand=True, pady=(int(round(6 * s)), int(round(12 * s))))
         text_box = tk.Text(
             entry_wrap, bg="#0b0e16", fg="#f8fafc", height=3, wrap=tk.WORD,
             insertbackground="#34d399", relief=tk.FLAT, bd=0, font=("Segoe UI", 11)
@@ -2351,7 +2426,7 @@ class TodoListWidget(BaseDesktopWidget):
         if is_edit and edit_task.get("text"):
             text_box.insert("1.0", edit_task.get("text", ""))
 
-        # Notebook selector rounded pills (wrapping grid so none ever clip)
+        # Notebook selector rounded pills (dynamically wrapped so none ever clip)
         nb_hdr = tk.Frame(body, bg="#111622")
         nb_hdr.pack(fill=tk.X)
         tk.Label(nb_hdr, text="Cuaderno / Pestaña", fg="#cbd5e1", bg="#111622", font=("Segoe UI", 9, "bold")).pack(side=tk.LEFT)
@@ -2360,8 +2435,10 @@ class TodoListWidget(BaseDesktopWidget):
         manage_lnk.bind("<Button-1>", lambda _e: self._open_notebooks_modal())
 
         nb_grid = tk.Frame(body, bg="#111622")
-        nb_grid.pack(fill=tk.X, pady=(6, 12))
+        nb_grid.pack(fill=tk.X, pady=(int(round(6 * s)), int(round(12 * s))))
+        nb_grid.pack_propagate(False)
         nb_btns = {}
+        nb_ordered_pills = []
 
         def _refresh_nb_pills():
             for nb in notebooks:
@@ -2380,35 +2457,33 @@ class TodoListWidget(BaseDesktopWidget):
                 if is_sel:
                     dot_lbl.configure(fg=col)
 
-        nb_row_cur = tk.Frame(nb_grid, bg="#111622")
-        nb_row_cur.pack(fill=tk.X, pady=2)
-        for idx_nb, nb in enumerate(notebooks[:8]):
-            if idx_nb > 0 and idx_nb % 4 == 0:
-                nb_row_cur = tk.Frame(nb_grid, bg="#111622")
-                nb_row_cur.pack(fill=tk.X, pady=2)
+        for nb in notebooks[:8]:
             nid = nb["id"]
             col = nb.get("color", "#3b82f6")
             pill = self._make_rounded_btn(
-                nb_row_cur, f"● {nb.get('name', 'Lista')[:14]}",
+                nb_grid, f"● {nb.get('name', 'Lista')[:14]}",
                 command=lambda k=nid: (sel_nb_id.__setitem__(0, k), _refresh_nb_pills()),
                 bg="#1a2234", fg="#cbd5e1", hover_bg="#25324a", border_col=col,
-                radius=12, pad_x=12, pad_y=5, font_spec=("Segoe UI", 9, "bold"), parent_bg="#111622"
+                radius=12, pad_x=12, pad_y=5, font_spec=("Segoe UI", 9, "bold"), parent_bg="#111622", scale=s
             )
-            pill.pack(side=tk.LEFT, padx=(0, 7))
             nb_btns[nid] = pill
+            nb_ordered_pills.append(pill)
         _refresh_nb_pills()
 
         # Optional Priority / Color Tag selector + Custom Color Picker
         tk.Label(body, text="Etiqueta y color personalizado (opcional)", fg="#cbd5e1", bg="#111622", font=("Segoe UI", 9, "bold")).pack(anchor="w")
         tag_grid = tk.Frame(body, bg="#111622")
-        tag_grid.pack(fill=tk.X, pady=(6, 6))
+        tag_grid.pack(fill=tk.X, pady=(int(round(6 * s)), int(round(6 * s))))
+        tag_grid.pack_propagate(False)
         tag_btns = {}
+        tag_ordered_pills = []
 
         tag_color_swatches = [
             "#ef4444", "#f97316", "#f59e0b", "#10b981", "#06b6d4",
             "#3b82f6", "#6366f1", "#a855f7", "#ec4899", "#e11d48",
         ]
         swatch_canvases = {}
+        sw_sz = max(22, int(round(24 * s)))
 
         def _active_tag_color():
             if sel_tag_color[0]:
@@ -2436,9 +2511,10 @@ class TodoListWidget(BaseDesktopWidget):
                 sw_c.delete("all")
                 is_sw_sel = (cur_col.lower() == sw_hex.lower())
                 if is_sw_sel:
-                    sw_c.create_oval(2, 2, 22, 22, fill=sw_hex, outline="#ffffff", width=2)
+                    sw_c.create_oval(2, 2, sw_sz - 2, sw_sz - 2, fill=sw_hex, outline="#ffffff", width=max(2, int(round(2 * s))))
                 else:
-                    sw_c.create_oval(4, 4, 20, 20, fill=sw_hex, outline="#334155", width=1)
+                    pad_sw = max(3, int(round(4 * s)))
+                    sw_c.create_oval(pad_sw, pad_sw, sw_sz - pad_sw, sw_sz - pad_sw, fill=sw_hex, outline="#334155", width=1)
             if cur_col:
                 color_preview.configure(bg=cur_col)
             else:
@@ -2468,45 +2544,39 @@ class TodoListWidget(BaseDesktopWidget):
             if res and res[1]:
                 _select_tag_color(res[1])
 
-        tag_row_cur = tk.Frame(tag_grid, bg="#111622")
-        tag_row_cur.pack(fill=tk.X, pady=2)
-        for idx_t, (t_key, t_lbl, t_col) in enumerate(self.PRIORITY_TAGS):
-            if idx_t > 0 and idx_t % 3 == 0:
-                tag_row_cur = tk.Frame(tag_grid, bg="#111622")
-                tag_row_cur.pack(fill=tk.X, pady=2)
+        for t_key, t_lbl, t_col in self.PRIORITY_TAGS:
             txt = "Sin etiqueta" if not t_key else f"● {t_lbl}"
             tp = self._make_rounded_btn(
-                tag_row_cur, txt,
+                tag_grid, txt,
                 command=lambda k=t_key: _select_tag(k),
                 bg="#182030", fg="#cbd5e1", hover_bg="#243047", border_col=t_col,
-                radius=11, pad_x=12, pad_y=5, font_spec=("Segoe UI", 9, "bold"), parent_bg="#111622"
+                radius=11, pad_x=12, pad_y=5, font_spec=("Segoe UI", 9, "bold"), parent_bg="#111622", scale=s
             )
-            tp.pack(side=tk.LEFT, padx=(0, 7))
             tag_btns[t_key] = tp
+            tag_ordered_pills.append(tp)
 
         # Color palette row for tags (10 preset swatches + custom color wheel button)
         col_row = tk.Frame(body, bg="#111622")
-        col_row.pack(fill=tk.X, pady=(4, 6))
-        tk.Label(col_row, text="Color:", fg="#94a3b8", bg="#111622", font=("Segoe UI", 8, "bold")).pack(side=tk.LEFT, padx=(0, 6))
+        col_row.pack(fill=tk.X, pady=(int(round(4 * s)), int(round(4 * s))))
+        col_row.pack_propagate(False)
+        swatches_grp = tk.Frame(col_row, bg="#111622")
+        tk.Label(swatches_grp, text="Color:", fg="#94a3b8", bg="#111622", font=("Segoe UI", 8, "bold")).pack(side=tk.LEFT, padx=(0, int(round(6 * s))))
         for sw_hex in tag_color_swatches:
-            sw_c = tk.Canvas(col_row, width=24, height=24, bg="#111622", highlightthickness=0, bd=0, cursor="hand2")
-            sw_c.pack(side=tk.LEFT, padx=2)
+            sw_c = tk.Canvas(swatches_grp, width=sw_sz, height=sw_sz, bg="#111622", highlightthickness=0, bd=0, cursor="hand2")
+            sw_c.pack(side=tk.LEFT, padx=max(1, int(round(2 * s))))
             sw_c.bind("<ButtonRelease-1>", lambda _e, hx=sw_hex: _select_tag_color(hx))
             swatch_canvases[sw_hex] = sw_c
 
-        color_preview = tk.Frame(col_row, width=14, height=14, bg="#263246", highlightthickness=1, highlightbackground="#64748b")
-        color_preview.pack(side=tk.LEFT, padx=(8, 6))
+        pv_sz = max(14, int(round(14 * s)))
+        color_preview = tk.Frame(swatches_grp, width=pv_sz, height=pv_sz, bg="#263246", highlightthickness=1, highlightbackground="#64748b")
+        color_preview.pack(side=tk.LEFT, padx=(int(round(8 * s)), int(round(4 * s))))
+
         pick_col_btn = self._make_rounded_btn(
             col_row, "Más colores...", _pick_custom_tag_color,
             bg="#1e293b", fg="#e2e8f0", hover_bg="#334155", border_col="#475569",
-            radius=10, pad_x=10, pad_y=4, font_spec=("Segoe UI", 8, "bold"), parent_bg="#111622"
+            radius=10, pad_x=10, pad_y=4, font_spec=("Segoe UI", 8, "bold"), parent_bg="#111622", scale=s
         )
-        pick_col_btn.pack(side=tk.LEFT)
         _refresh_tag_pills()
-
-        # Footer action buttons + bottom-right resize grip
-        foot = tk.Frame(outer, bg="#151c2c", padx=18, pady=12)
-        foot.pack(fill=tk.X, side=tk.BOTTOM)
 
         def _submit(_event=None):
             txt = text_box.get("1.0", "end-1c").strip()
@@ -2572,87 +2642,78 @@ class TodoListWidget(BaseDesktopWidget):
             self._render()
             return "break"
 
-        # Bottom-right visual resize grip for intuitive resizing
-        grip = tk.Canvas(foot, width=18, height=18, bg="#151c2c", highlightthickness=0, bd=0, cursor="size_nw_se")
-        grip.create_line(5, 16, 16, 5, fill="#64748b", width=1.5)
-        grip.create_line(10, 16, 16, 10, fill="#94a3b8", width=1.5)
-        grip.create_line(14, 16, 16, 14, fill="#cbd5e1", width=1.5)
-        grip.pack(side=tk.RIGHT, padx=(8, 0), anchor="se")
+        grip = self._make_resize_grip(foot, bg="#151c2c", scale=s)
+        grip.pack(side=tk.RIGHT, padx=(int(round(8 * s)), 0), anchor="se")
 
         cancel_btn = self._make_rounded_btn(
             foot, "Cancelar", self._close_modal,
             bg="#222b3d", fg="#cbd5e1", hover_bg="#334155", border_col="#3b4963",
-            radius=13, pad_x=16, pad_y=7, font_spec=("Segoe UI", 9, "bold"), parent_bg="#151c2c"
+            radius=13, pad_x=16, pad_y=7, font_spec=("Segoe UI", 9, "bold"), parent_bg="#151c2c", scale=s
         )
-        cancel_btn.pack(side=tk.RIGHT, padx=(8, 0))
+        cancel_btn.pack(side=tk.RIGHT, padx=(int(round(8 * s)), 0))
 
         save_lbl = "Guardar Cambios" if is_edit else "+ Guardar Tarea"
         save_btn = self._make_rounded_btn(
             foot, save_lbl, _submit,
             bg="#10b981", fg="#ffffff", hover_bg="#059669", border_col="#34d399",
-            radius=13, pad_x=18, pad_y=7, font_spec=("Segoe UI", 9, "bold"), parent_bg="#151c2c"
+            radius=13, pad_x=18, pad_y=7, font_spec=("Segoe UI", 9, "bold"), parent_bg="#151c2c", scale=s
         )
         save_btn.pack(side=tk.RIGHT)
 
-        # Edge + grip resizing support on the frameless modal
-        rsz = {"active": False, "dir": "", "sx": 0, "sy": 0, "sw": mw, "sh": mh, "wx": 0, "wy": 0}
+        def _reflow_for_width(win_w):
+            avail = max(200, int(win_w) - pad_x * 2 - int(round(20 * s)))
+            try:
+                desc_lbl.configure(wraplength=avail)
+                self._relayout_pills(nb_grid, nb_ordered_pills, avail, gap_x=gap_x, gap_y=gap_y)
+                self._relayout_pills(tag_grid, tag_ordered_pills, avail, gap_x=gap_x, gap_y=gap_y)
+                self._relayout_pills(col_row, (swatches_grp, pick_col_btn), avail, gap_x=gap_x, gap_y=gap_y)
+            except Exception:
+                pass
 
-        def _detect_edge(e):
-            if e.widget is grip:
-                return "se"
-            rx = e.x_root - modal.winfo_x()
-            ry = e.y_root - modal.winfo_y()
-            cw, ch = modal.winfo_width(), modal.winfo_height()
-            m = 7
-            d = ""
-            if ry >= ch - m:
-                d += "s"
-            elif ry <= m:
-                d += "n"
-            if rx >= cw - m:
-                d += "e"
-            elif rx <= m:
-                d += "w"
-            return d
+        # Measure real layout requirements at target DPI scale before showing
+        probe_w = max(min_w, int(round(580 * s)))
+        _reflow_for_width(probe_w)
+        modal.update_idletasks()
+        nb_max_row_w = sum(int(p.cget("width")) + gap_x for p in nb_ordered_pills[:4]) + pad_x * 2 + int(round(24 * s))
+        tag_max_row_w = sum(int(p.cget("width")) + gap_x for p in tag_ordered_pills[:3]) + pad_x * 2 + int(round(24 * s))
+        col_row_req_w = swatches_grp.winfo_reqwidth() + int(pick_col_btn.cget("width")) + pad_x * 2 + int(round(32 * s))
+        foot_req_w = foot.winfo_reqwidth() + int(round(16 * s))
+        req_w = max(probe_w, nb_max_row_w, tag_max_row_w, col_row_req_w, foot_req_w)
 
-        def _rsz_start(e, forced_dir=""):
-            d = forced_dir or _detect_edge(e)
-            if not d:
-                return
-            rsz.update({
-                "active": True, "dir": d,
-                "sx": e.x_root, "sy": e.y_root,
-                "sw": modal.winfo_width(), "sh": modal.winfo_height(),
-                "wx": modal.winfo_x(), "wy": modal.winfo_y(),
-            })
+        _reflow_for_width(req_w)
+        modal.update_idletasks()
+        req_h = max(int(round(505 * s)), hdr.winfo_reqheight() + body.winfo_reqheight() + foot.winfo_reqheight() + int(round(12 * s)))
 
-        def _rsz_move(e):
-            if not rsz["active"]:
-                return
-            dx = e.x_root - rsz["sx"]
-            dy = e.y_root - rsz["sy"]
-            nw, nh, nx, ny = rsz["sw"], rsz["sh"], rsz["wx"], rsz["wy"]
-            if "e" in rsz["dir"]:
-                nw = max(min_w, min(920, rsz["sw"] + dx))
-            if "w" in rsz["dir"]:
-                nw = max(min_w, min(920, rsz["sw"] - dx))
-                nx = rsz["wx"] + (rsz["sw"] - nw)
-            if "s" in rsz["dir"]:
-                nh = max(min_h, min(760, rsz["sh"] + dy))
-            if "n" in rsz["dir"]:
-                nh = max(min_h, min(760, rsz["sh"] - dy))
-                ny = rsz["wy"] + (rsz["sh"] - nh)
-            modal.geometry(f"{int(nw)}x{int(nh)}+{int(nx)}+{int(ny)}")
+        saved_w = self.get_cfg("task_modal_w", None)
+        saved_h = self.get_cfg("task_modal_h", None)
+        init_w = max(req_w, int(saved_w)) if saved_w else req_w
+        init_h = max(req_h, int(saved_h)) if saved_h else req_h
+        mw, mh = fit_window_to_screen(init_w, init_h, metrics=metrics, max_w_ratio=0.92, max_h_ratio=0.88, min_w=min_w, min_h=min_h)
+        _reflow_for_width(mw)
+        self._position_modal(modal, mw, mh, metrics=metrics)
+        modal.update_idletasks()
+        sync_scroll()
 
-        def _rsz_end(_e):
-            rsz["active"] = False
+        def _on_modal_resize(nw, _nh):
+            _reflow_for_width(nw)
+            sync_scroll()
 
-        grip.bind("<Button-1>", lambda e: _rsz_start(e, "se"))
-        grip.bind("<B1-Motion>", _rsz_move)
-        grip.bind("<ButtonRelease-1>", _rsz_end)
-        outer.bind("<Button-1>", _rsz_start)
-        outer.bind("<B1-Motion>", _rsz_move)
-        outer.bind("<ButtonRelease-1>", _rsz_end)
+        def _on_modal_resize_end(nw, nh):
+            self.set_cfg("task_modal_w", int(nw))
+            self.set_cfg("task_modal_h", int(nh))
+
+        enable_frameless_resize(
+            modal,
+            min_w=min_w,
+            min_h=min_h,
+            max_w=int(metrics["work_w"] * 0.96),
+            max_h=int(metrics["work_h"] * 0.94),
+            grip=grip,
+            drag_widgets=(hdr, dot_lbl, title_lbl),
+            on_resize=_on_modal_resize,
+            on_resize_end=_on_modal_resize_end,
+            margin=max(7, int(round(8 * s))),
+        )
 
         def _on_text_return(e):
             if e.state & 0x0001:  # Shift+Enter inserts newline
@@ -2666,19 +2727,21 @@ class TodoListWidget(BaseDesktopWidget):
         modal.after(30, lambda: (modal.focus_force(), text_box.focus_set(), text_box.mark_set(tk.INSERT, tk.END)))
 
     @staticmethod
-    def _make_trash_btn(parent, command, parent_bg="#171f30"):
+    def _make_trash_btn(parent, command, parent_bg="#171f30", scale=1.0):
         """Creates a crisp rounded-corner vector trash-can icon button using 4x supersampled PIL rendering."""
-        bw, bh = 30, 28
+        s = max(1.0, float(scale or 1.0))
+        base_w, base_h = 30, 28
+        bw, bh = max(30, int(round(base_w * s))), max(28, int(round(base_h * s)))
         sc = 4
         c = tk.Canvas(parent, width=bw, height=bh, bg=parent_bg, highlightthickness=0, bd=0, cursor="hand2")
 
         def _render_state(bg_rgba, out_rgba, ico_rgba):
-            im = Image.new("RGBA", (bw * sc, bh * sc), (0, 0, 0, 0))
+            im = Image.new("RGBA", (base_w * sc, base_h * sc), (0, 0, 0, 0))
             d = ImageDraw.Draw(im, "RGBA")
-            d.rounded_rectangle([2, 2, bw * sc - 3, bh * sc - 3], radius=8 * sc, fill=bg_rgba, outline=out_rgba, width=sc)
+            d.rounded_rectangle([2, 2, base_w * sc - 3, base_h * sc - 3], radius=8 * sc, fill=bg_rgba, outline=out_rgba, width=sc)
             # Clean modern trash-can icon (handle + lid + bin + two vertical ribs)
-            cx = (bw * sc) / 2.0
-            cy = (bh * sc) / 2.0
+            cx = (base_w * sc) / 2.0
+            cy = (base_h * sc) / 2.0
             d.rounded_rectangle([cx - 12, cy - 30, cx + 12, cy - 18], radius=5, outline=ico_rgba, width=5)
             d.rounded_rectangle([cx - 28, cy - 20, cx + 28, cy - 12], radius=4, fill=ico_rgba)
             d.rounded_rectangle([cx - 22, cy - 10, cx + 22, cy + 30], radius=10, outline=ico_rgba, width=5)
@@ -2711,64 +2774,58 @@ class TodoListWidget(BaseDesktopWidget):
             for nb in notebooks_orig
         ]
 
+        metrics = self._get_modal_metrics()
+        s = metrics["dpi_scale"]
+        min_w = min(int(round(380 * s)), max(280, int(metrics["work_w"] * 0.85)))
+        min_h = min(int(round(320 * s)), max(260, int(metrics["work_h"] * 0.80)))
+
         modal = tk.Toplevel(self.root)
         self._active_modal = modal
         modal.overrideredirect(True)
         modal.attributes("-topmost", True)
         modal.configure(bg="#243044")
-        mw = 470
-        mh = max(410, min(650, 238 + max(1, min(7, len(working))) * 48))
-        self._position_modal(modal, mw, mh)
 
         outer = tk.Frame(modal, bg="#111622", highlightthickness=1, highlightbackground="#2b3952")
         outer.pack(fill=tk.BOTH, expand=True)
 
-        hdr = tk.Frame(outer, bg="#151c2c", height=46)
+        hdr = tk.Frame(outer, bg="#151c2c", height=max(42, int(round(46 * s))))
         hdr.pack(side=tk.TOP, fill=tk.X)
         hdr.pack_propagate(False)
 
-        drag_state = {"x": 0, "y": 0}
-        def _start_m(e):
-            drag_state["x"], drag_state["y"] = e.x, e.y
-        def _move_m(e):
-            nx = modal.winfo_x() + (e.x - drag_state["x"])
-            ny = modal.winfo_y() + (e.y - drag_state["y"])
-            modal.geometry(f"+{nx}+{ny}")
-
-        hdr.bind("<Button-1>", _start_m)
-        hdr.bind("<B1-Motion>", _move_m)
-
         hdr_lbl = tk.Label(hdr, text="⚙  Configuración de Pestañas", fg="#f8fafc", bg="#151c2c", font=("Segoe UI", 11, "bold"))
-        hdr_lbl.pack(side=tk.LEFT, padx=16)
-        hdr_lbl.bind("<Button-1>", _start_m)
-        hdr_lbl.bind("<B1-Motion>", _move_m)
+        hdr_lbl.pack(side=tk.LEFT, padx=int(round(16 * s)))
 
         close_btn = self._make_rounded_btn(
             hdr, "×", self._close_modal,
             bg="#1e293b", fg="#cbd5e1", hover_bg="#ef4444", border_col="#334155",
-            radius=9, pad_x=10, pad_y=3, font_spec=("Segoe UI", 11, "bold"), parent_bg="#151c2c"
+            radius=9, pad_x=10, pad_y=3, font_spec=("Segoe UI", 11, "bold"), parent_bg="#151c2c", scale=s
         )
-        close_btn.pack(side=tk.RIGHT, padx=(0, 12), pady=8)
+        close_btn.pack(side=tk.RIGHT, padx=(0, int(round(12 * s))), pady=max(4, int(round(6 * s))))
 
         # Pack footer before expanding body so footer buttons are never squished
-        foot = tk.Frame(outer, bg="#151c2c", padx=16, pady=12)
+        foot = tk.Frame(outer, bg="#151c2c", padx=int(round(16 * s)), pady=int(round(11 * s)))
         foot.pack(side=tk.BOTTOM, fill=tk.X)
 
-        body = tk.Frame(outer, bg="#111622", padx=16, pady=12)
-        body.pack(fill=tk.BOTH, expand=True)
+        pad_x = int(round(16 * s))
+        pad_y = int(round(12 * s))
+        _host, _body_canvas, body, sync_scroll = self._create_scrollable_body(
+            outer, bg="#111622", pad_x=pad_x, pad_y=pad_y, stretch_height=True, wheel_root=modal
+        )
 
-        tk.Label(
+        hint_lbl = tk.Label(
             body,
             text="Haz clic en el color para cambiar el tono, edita el nombre o arrastra una pestaña para reordenar:",
             fg="#94a3b8", bg="#111622", font=("Segoe UI", 8), anchor="w",
-            wraplength=mw - 36, justify=tk.LEFT
-        ).pack(fill=tk.X, pady=(0, 8))
+            wraplength=max(240, int(round(430 * s))), justify=tk.LEFT
+        )
+        hint_lbl.pack(fill=tk.X, pady=(0, int(round(8 * s))))
 
         list_frame = tk.Frame(body, bg="#111622")
         list_frame.pack(fill=tk.BOTH, expand=True)
         row_vars = []
         row_frames = []
         drag_nb = {"active": False, "src": None, "slot": None, "start_y": 0, "moved": False, "bar": None}
+        manual_resized = [False]
 
         def _sync_vars_to_working():
             for idx_v, var in enumerate(row_vars):
@@ -2778,10 +2835,16 @@ class TodoListWidget(BaseDesktopWidget):
                         working[idx_v]["name"] = nm[:22]
 
         def _update_modal_height():
-            target_h = max(410, min(650, 238 + max(1, min(7, len(working))) * 48))
+            sync_scroll()
+            if manual_resized[0] or not modal.winfo_exists():
+                return
             try:
-                if modal.winfo_exists():
-                    modal.geometry(f"{mw}x{target_h}")
+                modal.update_idletasks()
+                cur_w = max(min_w, modal.winfo_width() or int(round(470 * s)))
+                req_h = hdr.winfo_reqheight() + body.winfo_reqheight() + foot.winfo_reqheight() + int(round(12 * s))
+                target_w, target_h = fit_window_to_screen(cur_w, max(int(round(410 * s)), req_h), metrics=metrics, max_w_ratio=0.92, max_h_ratio=0.88, min_w=min_w, min_h=min_h)
+                modal.geometry(f"{target_w}x{target_h}")
+                sync_scroll()
             except Exception:
                 pass
 
@@ -2790,23 +2853,26 @@ class TodoListWidget(BaseDesktopWidget):
                 child.destroy()
             row_vars.clear()
             row_frames.clear()
-            drag_nb["bar"] = tk.Frame(list_frame, bg="#38bdf8", height=3)
+            drag_nb["bar"] = tk.Frame(list_frame, bg="#38bdf8", height=max(2, int(round(3 * s))))
 
+            gw = max(12, int(round(12 * s)))
+            gh = max(20, int(round(20 * s)))
             for idx_nb, nb in enumerate(working[:7]):
-                r = tk.Frame(list_frame, bg="#171f30", highlightthickness=1, highlightbackground="#253148", padx=8, pady=6)
-                r.pack(fill=tk.X, pady=3)
+                r = tk.Frame(list_frame, bg="#171f30", highlightthickness=1, highlightbackground="#253148", padx=int(round(8 * s)), pady=int(round(6 * s)))
+                r.pack(fill=tk.X, pady=max(2, int(round(3 * s))))
                 row_frames.append(r)
 
                 # 6-dot drag grip handle
-                grip_c = tk.Canvas(r, width=12, height=20, bg="#171f30", highlightthickness=0, bd=0, cursor="fleur")
-                grip_c.pack(side=tk.LEFT, padx=(0, 6))
-                for gx in (3, 8):
-                    for gy in (4, 10, 16):
-                        grip_c.create_oval(gx - 1, gy - 1, gx + 1, gy + 1, fill="#64748b", outline="")
+                grip_c = tk.Canvas(r, width=gw, height=gh, bg="#171f30", highlightthickness=0, bd=0, cursor="fleur")
+                grip_c.pack(side=tk.LEFT, padx=(0, int(round(6 * s))))
+                dot_r = max(1, int(round(s)))
+                for gx in (int(round(3 * s)), int(round(8 * s))):
+                    for gy in (int(round(4 * s)), int(round(10 * s)), int(round(16 * s))):
+                        grip_c.create_oval(gx - dot_r, gy - dot_r, gx + dot_r, gy + dot_r, fill="#64748b", outline="")
 
                 col = nb.get("color", "#3b82f6")
                 c_btn = tk.Label(r, text="●", fg=col, bg="#171f30", font=("Segoe UI", 14, "bold"), cursor="hand2")
-                c_btn.pack(side=tk.LEFT, padx=(0, 8))
+                c_btn.pack(side=tk.LEFT, padx=(0, int(round(8 * s))))
 
                 def _cycle_color(i=idx_nb):
                     _sync_vars_to_working()
@@ -2824,19 +2890,20 @@ class TodoListWidget(BaseDesktopWidget):
                     r, textvariable=sv, width=14, bg="#0d121d", fg="#f8fafc",
                     insertbackground="#60a5fa", bd=0, relief=tk.FLAT, font=("Segoe UI", 10)
                 )
-                ent.pack(side=tk.LEFT, fill=tk.X, expand=True, ipady=4, padx=(0, 8))
+                ent.pack(side=tk.LEFT, fill=tk.X, expand=True, ipady=int(round(4 * s)), padx=(0, int(round(8 * s))))
 
                 cnt_txt = f"{len(nb.get('tasks', []))} tareas"
                 cnt_lbl = tk.Label(r, text=cnt_txt, fg="#64748b", bg="#171f30", font=("Segoe UI", 8), cursor="fleur")
-                cnt_lbl.pack(side=tk.LEFT, padx=(0, 8))
+                cnt_lbl.pack(side=tk.LEFT, padx=(0, int(round(8 * s))))
 
                 if len(working) > 1:
                     del_btn = self._make_trash_btn(
                         r,
                         command=lambda i=idx_nb: (_sync_vars_to_working(), working.pop(i), _rebuild_rows()),
-                        parent_bg="#171f30"
+                        parent_bg="#171f30",
+                        scale=s,
                     )
-                    del_btn.pack(side=tk.LEFT, padx=(2, 0))
+                    del_btn.pack(side=tk.LEFT, padx=(int(round(2 * s)), 0))
 
                 def _drag_press(e, i=idx_nb, row_w=r):
                     if len(row_frames) <= 1:
@@ -2869,7 +2936,7 @@ class TodoListWidget(BaseDesktopWidget):
                         ind_y = (prev_rf.winfo_y() + prev_rf.winfo_height() + cur_rf.winfo_y()) // 2 - 1
                     bar_w = drag_nb["bar"]
                     if bar_w is not None:
-                        bar_w.place(x=2, y=ind_y, width=max(40, list_frame.winfo_width() - 4), height=3)
+                        bar_w.place(x=2, y=ind_y, width=max(40, list_frame.winfo_width() - 4), height=max(2, int(round(3 * s))))
                         bar_w.lift()
 
                 def _drag_release(_e, row_w=r):
@@ -2901,14 +2968,12 @@ class TodoListWidget(BaseDesktopWidget):
 
             _update_modal_height()
 
-        _rebuild_rows()
-
         # Quick add new notebook bar
-        add_bar = tk.Frame(body, bg="#0d121d", highlightthickness=1, highlightbackground="#293548", padx=8, pady=6)
-        add_bar.pack(fill=tk.X, pady=(10, 2))
+        add_bar = tk.Frame(body, bg="#0d121d", highlightthickness=1, highlightbackground="#293548", padx=int(round(8 * s)), pady=int(round(6 * s)))
+        add_bar.pack(fill=tk.X, pady=(int(round(10 * s)), int(round(2 * s))))
         new_col_idx = [len(working) % len(self.NOTEBOOK_PALETTE)]
         new_dot = tk.Label(add_bar, text="●", fg=self.NOTEBOOK_PALETTE[new_col_idx[0]], bg="#0d121d", font=("Segoe UI", 13, "bold"), cursor="hand2")
-        new_dot.pack(side=tk.LEFT, padx=(2, 6))
+        new_dot.pack(side=tk.LEFT, padx=(int(round(2 * s)), int(round(6 * s))))
         new_dot.bind("<Button-1>", lambda _e: (
             new_col_idx.__setitem__(0, (new_col_idx[0] + 1) % len(self.NOTEBOOK_PALETTE)),
             new_dot.configure(fg=self.NOTEBOOK_PALETTE[new_col_idx[0]])
@@ -2937,9 +3002,9 @@ class TodoListWidget(BaseDesktopWidget):
         add_nb_btn = self._make_rounded_btn(
             add_bar, "+ Crear Pestaña", _add_nb,
             bg="#2563eb", fg="#ffffff", hover_bg="#1d4ed8", border_col="#3b82f6",
-            radius=10, pad_x=12, pad_y=6, font_spec=("Segoe UI", 8, "bold"), parent_bg="#0d121d"
+            radius=10, pad_x=12, pad_y=6, font_spec=("Segoe UI", 8, "bold"), parent_bg="#0d121d", scale=s
         )
-        add_nb_btn.pack(side=tk.RIGHT, padx=(6, 0))
+        add_nb_btn.pack(side=tk.RIGHT, padx=(int(round(6 * s)), 0))
 
         def _save_all():
             _sync_vars_to_working()
@@ -2949,19 +3014,58 @@ class TodoListWidget(BaseDesktopWidget):
             self._close_modal()
             self._render()
 
+        grip = self._make_resize_grip(foot, bg="#151c2c", scale=s)
+        grip.pack(side=tk.RIGHT, padx=(int(round(8 * s)), 0), anchor="se")
+
         cancel_btn = self._make_rounded_btn(
             foot, "Cancelar", self._close_modal,
             bg="#222b3d", fg="#cbd5e1", hover_bg="#334155", border_col="#3b4963",
-            radius=13, pad_x=18, pad_y=11, font_spec=("Segoe UI", 9, "bold"), parent_bg="#151c2c"
+            radius=13, pad_x=18, pad_y=9, font_spec=("Segoe UI", 9, "bold"), parent_bg="#151c2c", scale=s
         )
-        cancel_btn.pack(side=tk.RIGHT, padx=(10, 0))
+        cancel_btn.pack(side=tk.RIGHT, padx=(int(round(10 * s)), 0))
 
         save_btn = self._make_rounded_btn(
             foot, "Guardar Cambios", _save_all,
             bg="#10b981", fg="#ffffff", hover_bg="#059669", border_col="#34d399",
-            radius=13, pad_x=20, pad_y=11, font_spec=("Segoe UI", 9, "bold"), parent_bg="#151c2c"
+            radius=13, pad_x=20, pad_y=9, font_spec=("Segoe UI", 9, "bold"), parent_bg="#151c2c", scale=s
         )
         save_btn.pack(side=tk.RIGHT)
+
+        _rebuild_rows()
+        modal.update_idletasks()
+        req_w = max(int(round(470 * s)), outer.winfo_reqwidth() + int(round(14 * s)))
+        req_h = max(int(round(410 * s)), hdr.winfo_reqheight() + body.winfo_reqheight() + foot.winfo_reqheight() + int(round(12 * s)))
+        saved_w = self.get_cfg("notebooks_modal_w", None)
+        saved_h = self.get_cfg("notebooks_modal_h", None)
+        init_w = max(req_w, int(saved_w)) if saved_w else req_w
+        init_h = max(req_h, int(saved_h)) if saved_h else req_h
+        mw, mh = fit_window_to_screen(init_w, init_h, metrics=metrics, max_w_ratio=0.92, max_h_ratio=0.88, min_w=min_w, min_h=min_h)
+        hint_lbl.configure(wraplength=max(200, mw - pad_x * 2 - int(round(16 * s))))
+        self._position_modal(modal, mw, mh, metrics=metrics)
+        modal.update_idletasks()
+        sync_scroll()
+
+        def _on_nb_resize(nw, _nh):
+            manual_resized[0] = True
+            hint_lbl.configure(wraplength=max(200, int(nw) - pad_x * 2 - int(round(16 * s))))
+            sync_scroll()
+
+        def _on_nb_resize_end(nw, nh):
+            self.set_cfg("notebooks_modal_w", int(nw))
+            self.set_cfg("notebooks_modal_h", int(nh))
+
+        enable_frameless_resize(
+            modal,
+            min_w=min_w,
+            min_h=min_h,
+            max_w=int(metrics["work_w"] * 0.96),
+            max_h=int(metrics["work_h"] * 0.94),
+            grip=grip,
+            drag_widgets=(hdr, hdr_lbl),
+            on_resize=_on_nb_resize,
+            on_resize_end=_on_nb_resize_end,
+            margin=max(7, int(round(8 * s))),
+        )
 
         modal.bind("<Escape>", lambda _e: self._close_modal())
         _apply_win11_rounded_modal(modal)

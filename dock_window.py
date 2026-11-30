@@ -36,6 +36,7 @@ from window_utils import (
     share_path_via_email,
     show_file_properties,
     ask_styled_text,
+    get_screen_metrics,
 )
 
 user32 = ctypes.windll.user32
@@ -844,6 +845,14 @@ class DockWindow:
             self.root.after_cancel(self._scan_job)
             self._scan_job = None
         try:
+            if hasattr(self.root, "winfo_exists") and self.root.winfo_exists():
+                m = get_screen_metrics(self.root)
+                cur_sig = (max(self.root.winfo_screenwidth(), m["screen_w"]), max(self.root.winfo_screenheight(), m["screen_h"]), m["dpi"])
+                if getattr(self, "_last_screen_sig", None) not in (None, cur_sig):
+                    self.update_geometry()
+                    if self.active_flyout and self.active_flyout.window and self.active_flyout.window.winfo_exists():
+                        self.active_flyout.refresh_style()
+                self._last_screen_sig = cur_sig
             show_open = bool(self.config_mgr.get("general", "show_open_windows", False))
             running, win_records, open_windows = self._collect_open_windows()
             self.running_exes = running
@@ -1758,8 +1767,14 @@ class DockWindow:
         
         sw = self.root.winfo_screenwidth()
         sh = self.root.winfo_screenheight()
+        if hasattr(self.root, "winfo_exists") and self.root.winfo_exists():
+            m = get_screen_metrics(self.root)
+            sw = max(sw, m["screen_w"])
+            sh = max(sh, m["screen_h"])
+            self._last_screen_sig = (sw, sh, m["dpi"])
 
         dock_w = min(dock_w, sw - 20)
+        dock_h = min(dock_h, sh - 20)
         x = (sw - dock_w) // 2
 
         edge_offset = int(self.config_mgr.get("appearance", "edge_offset", 6))

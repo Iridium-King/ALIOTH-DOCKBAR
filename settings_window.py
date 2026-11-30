@@ -8,7 +8,7 @@ from PIL import Image, ImageTk
 
 import icon_extractor
 from app_paths import APP_VERSION, resolve_resource
-from window_utils import animate_window, enable_native_motion
+from window_utils import animate_window, enable_native_motion, get_screen_metrics, fit_window_to_screen
 
 user32 = ctypes.windll.user32
 dwmapi = ctypes.windll.dwmapi
@@ -28,19 +28,38 @@ class SettingsWindow:
 
         self.root = tk.Toplevel()
         self.root.title(f"Configuración de Alioth Dockbar v{APP_VERSION}")
+        metrics = get_screen_metrics(self.root)
+        s = metrics["dpi_scale"]
+        min_w, min_h = fit_window_to_screen(
+            int(round(640 * s)), int(round(540 * s)),
+            metrics=metrics, max_w_ratio=0.86, max_h_ratio=0.85, min_w=520, min_h=420
+        )
+        def_w, def_h = fit_window_to_screen(
+            int(round(780 * s)), int(round(660 * s)),
+            metrics=metrics, max_w_ratio=0.90, max_h_ratio=0.88, min_w=min_w, min_h=min_h
+        )
         bounds = self.config_mgr.data.get("panel_bounds", {}) if isinstance(self.config_mgr.data.get("panel_bounds"), dict) else {}
         try:
-            bw = max(640, int(bounds.get("width") or 780))
-            bh = max(540, int(bounds.get("height") or 660))
+            raw_bw = int(bounds.get("width") or def_w)
+            raw_bh = int(bounds.get("height") or def_h)
         except Exception:
-            bw, bh = 780, 660
+            raw_bw, raw_bh = def_w, def_h
+        bw, bh = fit_window_to_screen(
+            raw_bw, raw_bh,
+            metrics=metrics, max_w_ratio=0.94, max_h_ratio=0.92, min_w=min_w, min_h=min_h
+        )
         bx = bounds.get("x")
         by = bounds.get("y")
         if bx is not None and by is not None:
-            self.root.geometry(f"{bw}x{bh}+{int(bx)}+{int(by)}")
+            cx = max(metrics["work_left"], min(metrics["work_right"] - bw, int(bx)))
+            cy = max(metrics["work_top"], min(metrics["work_bottom"] - bh, int(by)))
+            self.root.geometry(f"{bw}x{bh}+{cx}+{cy}")
         else:
-            self.root.geometry(f"{bw}x{bh}")
-        self.root.minsize(640, 540)
+            cx = metrics["work_left"] + max(0, (metrics["work_w"] - bw) // 2)
+            cy = metrics["work_top"] + max(0, (metrics["work_h"] - bh) // 2)
+            self.root.geometry(f"{bw}x{bh}+{cx}+{cy}")
+        self.root.minsize(min_w, min_h)
+        self.root.resizable(True, True)
         self.root.config(bg=BG_COLOR)
         self.root.protocol("WM_DELETE_WINDOW", self._save_and_close)
         self.root.lift()
@@ -491,7 +510,17 @@ class SettingsWindow:
     def _add_system_action_dialog(self):
         diag = tk.Toplevel(self.root)
         diag.title("Añadir Acción del Sistema")
-        diag.geometry("440x480")
+        metrics = get_screen_metrics(self.root)
+        s = metrics["dpi_scale"]
+        dw, dh = fit_window_to_screen(
+            int(round(460 * s)), int(round(500 * s)),
+            metrics=metrics, max_w_ratio=0.85, max_h_ratio=0.85, min_w=360, min_h=360
+        )
+        dx = metrics["work_left"] + max(0, (metrics["work_w"] - dw) // 2)
+        dy = metrics["work_top"] + max(0, (metrics["work_h"] - dh) // 2)
+        diag.geometry(f"{dw}x{dh}+{dx}+{dy}")
+        diag.minsize(min(dw, max(320, int(round(360 * s)))), min(dh, max(320, int(round(360 * s)))))
+        diag.resizable(True, True)
         diag.configure(bg=BG_COLOR)
         diag.transient(self.root)
         diag.grab_set()
@@ -517,6 +546,12 @@ class SettingsWindow:
             ("dock_settings", "🛠️ Configuración de Alioth Dockbar", "Abre este panel de control de la barra.")
         ]
 
+        btn_box = ttk.Frame(diag, style="Dark.TFrame")
+        btn_box.pack(side=tk.BOTTOM, fill=tk.X, padx=16, pady=12)
+
+        desc_lbl = ttk.Label(diag, text=actions_list[0][2], style="Muted.TLabel", wraplength=max(260, dw - 40))
+        desc_lbl.pack(side=tk.BOTTOM, padx=16, pady=(4, 4), anchor=tk.W, fill=tk.X)
+
         listbox_frame = ttk.Frame(diag, style="Dark.TFrame")
         listbox_frame.pack(fill=tk.BOTH, expand=True, padx=16, pady=4)
 
@@ -539,18 +574,13 @@ class SettingsWindow:
 
         lb.selection_set(0)
 
-        desc_lbl = ttk.Label(diag, text=actions_list[0][2], style="Muted.TLabel", wraplength=400)
-        desc_lbl.pack(padx=16, pady=8, anchor=tk.W)
-
         def on_select(e):
             sel = lb.curselection()
             if sel:
                 desc_lbl.config(text=actions_list[sel[0]][2])
 
         lb.bind("<<ListboxSelect>>", on_select)
-
-        btn_box = ttk.Frame(diag, style="Dark.TFrame")
-        btn_box.pack(fill=tk.X, padx=16, pady=12)
+        diag.bind("<Configure>", lambda e: desc_lbl.config(wraplength=max(220, e.width - 40)) if e.widget is diag else None)
 
         def do_add():
             sel = lb.curselection()
