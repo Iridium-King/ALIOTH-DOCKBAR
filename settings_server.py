@@ -60,6 +60,12 @@ def has_active_panel():
 def close_settings_ui(next_token=None, force=True, reason="unspecified"):
     """Immediately closes all open HTML settings/icon-picker panels via SSE push and Win32 WM_CLOSE."""
     global _active_panel_token, _panel_close_epoch
+    if not force and next_token is None and _config_mgr_ref is not None:
+        try:
+            if bool(_config_mgr_ref.get("general", "settings_keep_open", False)):
+                return 0
+        except Exception:
+            pass
     # Protect a panel that is literally mid-launching (< 0.9s) from a stray double-click on the dockbar
     if not force and next_token is None:
         with _panel_lock:

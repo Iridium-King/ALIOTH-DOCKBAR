@@ -19,8 +19,13 @@ import app_search
 import icon_extractor
 from custom_menu import CustomMenu
 from window_utils import (
+    FLYOUT_ANIM_STYLES,
+    GWL_EXSTYLE,
+    WS_EX_NOACTIVATE,
     animate_window,
     cancel_window_animation,
+    run_layered_open_animation,
+    stop_layered_open_animation,
     alpha_rounded_rect,
     alpha_ellipse,
     alpha_line,
@@ -29,6 +34,7 @@ from window_utils import (
     resolve_styled_font,
     set_tool_window,
     update_layered_pil,
+    update_layered_pos_alpha,
     resolve_shortcut_target,
     open_file_location,
     copy_files_to_clipboard,
@@ -55,8 +61,18 @@ _CATALOG_TS = 0.0
 _CATALOG_LOADING = False
 
 _THUMB_CACHE = {}       # (name, icon_src) -> 50x50 RGBA PIL.Image
-_THUMB_MAX = 180
+_THUMB_MAX = 96
 _PLACEHOLDER_CACHE = {} # letter -> 50x50 RGBA PIL.Image
+
+
+def trim_caches(keep=24):
+    """Trims launcher thumbnail caches when closed & idle to minimize RAM."""
+    if len(_THUMB_CACHE) > max(0, int(keep)):
+        drop_n = len(_THUMB_CACHE) - max(0, int(keep))
+        for k_old in list(_THUMB_CACHE.keys())[:drop_n]:
+            _THUMB_CACHE.pop(k_old, None)
+    if len(_PLACEHOLDER_CACHE) > 24:
+        _PLACEHOLDER_CACHE.clear()
 
 
 def open_windows_start_menu():
@@ -184,6 +200,9 @@ class CustomAppLauncher:
         on_add_to_dock=None,
         get_dock_groups=None,
         on_add_to_group=None,
+        config_mgr=None,
+        activate_on_open=True,
+        owner_rect=None,
     ):
         self.parent = parent
         self.dock_pos = dock_pos
@@ -194,6 +213,10 @@ class CustomAppLauncher:
         self.on_add_to_dock = on_add_to_dock
         self.get_dock_groups = get_dock_groups
         self.on_add_to_group = on_add_to_group
+        self.config_mgr = config_mgr
+        self.activate_on_open = bool(activate_on_open)
+        self.opened_by_hover = not self.activate_on_open
+        self.owner_rect = owner_rect
 
         self.window = None
         self.canvas = None
@@ -201,6 +224,10 @@ class CustomAppLauncher:
         self.search_var = tk.StringVar(master=parent)
         self._search_trace = None
         self._focus_job = None
+        self._open_anim_job = None
+        self._anim_snapshot = None
+        self._revealed_once = False
+        self._start_hidden = False
         self.top_hwnd = None
         self.transparent_key = "#010203"
         self.photo_ref = None
@@ -257,11 +284,19 @@ class CustomAppLauncher:
 
     def _create_window(self):
         self.opened_ts = time.time()
+        self._revealed_once = False
         self.window = tk.Toplevel(self.parent)
+        self._start_hidden = (self.window.state() == "withdrawn")
+        self.window.withdraw()
         self.window.overrideredirect(True)
         self.window.attributes("-topmost", True)
         self.window.config(bg=self.transparent_key)
-        self.top_hwnd = set_tool_window(self.window, owner_hwnd=self.parent.winfo_id(), layered=True)
+        self.top_hwnd = set_tool_window(
+            self.window,
+            owner_hwnd=self.parent.winfo_id(),
+            layered=True,
+            no_activate=(not self.activate_on_open),
+        )
 
         sw = self.parent.winfo_screenwidth()
         sh = self.parent.winfo_screenheight()
@@ -319,29 +354,116 @@ class CustomAppLauncher:
         self.canvas.bind("<MouseWheel>", self._on_scroll)
         self.window.bind("<MouseWheel>", self._on_scroll)
         self.window.bind("<Escape>", lambda _e: self.close())
+        self.window.bind("<Destroy>", self._on_window_destroy)
         self.search_entry.bind("<Escape>", lambda _e: self.close())
         self.search_entry.bind("<Return>", lambda _e: self._launch_first())
         self.search_entry.bind("<KeyRelease>", lambda _e: self._on_caret_activity())
         self.search_entry.bind("<ButtonRelease-1>", lambda _e: self._on_caret_activity())
 
-        self._render()
-        animate_window(self.window, layered_hwnd=self.top_hwnd)
-        self._focus_job = self.window.after(25, lambda: (self.window and self.window.winfo_exists() and self.window.focus_force(), self.search_entry and self.search_entry.focus_set()))
+        self.window.update_idletasks()
+        self._run_open_animation()
+        if self.activate_on_open:
+            self._focus_job = self.window.after(25, self._focus_search_now)
         self._poll_outside_click()
         self._blink_caret()
 
+    def _focus_search_now(self):
+        self._focus_job = None
+        if self._closed or not self.window or not self.window.winfo_exists():
+            return
+        try:
+            self.window.focus_force()
+            if self.search_entry:
+                self.search_entry.focus_set()
+        except Exception:
+            pass
+
+    def activate_for_typing(self):
+        if self._closed or not self.window or not self.window.winfo_exists():
+            return
+        self.opened_by_hover = False
+        self.activate_on_open = True
+        if self.top_hwnd:
+            try:
+                ex = user32.GetWindowLongW(self.top_hwnd, GWL_EXSTYLE)
+                if ex & WS_EX_NOACTIVATE:
+                    user32.SetWindowLongW(self.top_hwnd, GWL_EXSTYLE, ex & ~WS_EX_NOACTIVATE)
+            except Exception:
+                pass
+        self._focus_search_now()
+        self._on_caret_activity()
+
+    def _open_animation_style(self):
+        cfg = getattr(self, "config_mgr", None)
+        if cfg is None:
+            return "despliegue"
+        try:
+            style = str(cfg.get("appearance", "folder_open_animation", "despliegue") or "despliegue").strip().lower()
+        except Exception:
+            style = "despliegue"
+        return style if style in FLYOUT_ANIM_STYLES else "despliegue"
+
+    def _open_animation_speed(self):
+        cfg = getattr(self, "config_mgr", None)
+        if cfg is None:
+            return 1.0
+        try:
+            raw = cfg.get("appearance", "folder_open_anim_speed", 1.0)
+            return max(0.3, min(2.5, float(1.0 if raw is None else raw)))
+        except Exception:
+            return 1.0
+
+    def _stop_open_animation(self, render_final=False):
+        stop_layered_open_animation(self, render_final_fn=(self._render if render_final else None))
+
+    def _run_open_animation(self):
+        w = self.CARD_W
+        total_h = self.CARD_H + self.CARET_H
+        y_off = self.CARET_H if self.dock_pos == "top" else 0
+        side = self.dock_pos if self.dock_pos in ("top", "bottom", "left", "right") else "bottom"
+        if side == "bottom":
+            anchor_local = (float(self.caret_local_x), float(total_h))
+        elif side == "top":
+            anchor_local = (float(self.caret_local_x), 0.0)
+        elif side == "left":
+            anchor_local = (0.0, float(total_h // 2))
+        else:
+            anchor_local = (float(w), float(total_h // 2))
+
+        run_layered_open_animation(
+            self,
+            style=self._open_animation_style(),
+            speed=self._open_animation_speed(),
+            win_x=self.win_x,
+            win_y=self.win_y,
+            win_w=w,
+            win_h=total_h,
+            side=side,
+            anchor_local=anchor_local,
+            compose_fn=self._compose_frame,
+            present_frame_fn=self._present_frame,
+            present_pos_alpha_fn=self._present_pos_alpha,
+            render_final_fn=self._render,
+            glow_bbox=[2, y_off + 2, w - 3, y_off + self.CARD_H - 3],
+            glow_radius=24,
+            prepare_cascade_fn=self._build_bg,
+        )
+
     def _on_caret_activity(self):
         self._caret_visible = True
-        self._render()
+        if not getattr(self, "_open_anim_job", None):
+            self._render()
 
     def _blink_caret(self):
         if self._closed or not self.window or not self.window.winfo_exists():
             return
         self._caret_visible = not self._caret_visible
-        self._render()
+        if not getattr(self, "_open_anim_job", None):
+            self._render()
         self._caret_job = self.parent.after(520, self._blink_caret)
 
     def _on_filter_change(self):
+        self._stop_open_animation(render_final=False)
         q = (self.search_var.get() or "").strip().lower()
         self.scroll_row = 0
         self.hovered_idx = -1
@@ -439,6 +561,7 @@ class CustomAppLauncher:
                 print(f"[Launcher] Add to new group error: {e}")
 
     def _on_scroll(self, event):
+        self._stop_open_animation(render_final=False)
         total_rows = max(1, math.ceil(len(self.filtered_apps) / float(self.COLS)))
         max_top = max(0, total_rows - self.ROWS)
         step = -1 if event.delta > 0 else 1
@@ -454,28 +577,26 @@ class CustomAppLauncher:
             if x1 <= event.x <= x2 and y1 <= event.y <= y2:
                 self.hovered_idx = i
                 break
-        if old != self.hovered_idx:
+        if old != self.hovered_idx and not getattr(self, "_open_anim_job", None):
             self._render()
 
     def _on_leave(self, _event=None):
         if self.hovered_idx != -1:
             self.hovered_idx = -1
-            self._render()
+            if not getattr(self, "_open_anim_job", None):
+                self._render()
 
     def _on_click(self, event):
+        self._stop_open_animation(render_final=False)
         if self._clear_btn_rect:
             x1, y1, x2, y2 = self._clear_btn_rect
             if x1 <= event.x <= x2 and y1 <= event.y <= y2:
                 self.search_var.set("")
-                if self.search_entry:
-                    self.search_entry.focus_set()
-                self._on_caret_activity()
+                self.activate_for_typing()
                 return
         y_off = self.CARET_H if self.dock_pos == "top" else 0
         if 22 <= event.x <= self.CARD_W - 22 and (18 + y_off) <= event.y <= (58 + y_off):
-            if self.search_entry:
-                self.search_entry.focus_set()
-            self._on_caret_activity()
+            self.activate_for_typing()
             return
         for (x1, y1, x2, y2, app) in self.item_boxes:
             if x1 <= event.x <= x2 and y1 <= event.y <= y2:
@@ -563,7 +684,12 @@ class CustomAppLauncher:
                 user32.GetCursorPos(ctypes.byref(pt))
                 total_h = self.CARD_H + self.CARET_H
                 inside = (self.win_x <= pt.x <= self.win_x + self.CARD_W and self.win_y <= pt.y <= self.win_y + total_h)
-                if not inside:
+                on_owner = bool(
+                    self.owner_rect
+                    and self.owner_rect[0] <= pt.x <= self.owner_rect[2]
+                    and self.owner_rect[1] <= pt.y <= self.owner_rect[3]
+                )
+                if not inside and not on_owner:
                     self.close()
                     return
         self._check_job = self.parent.after(45, self._poll_outside_click)
@@ -652,7 +778,7 @@ class CustomAppLauncher:
 
         sb_border = Image.new("RGBA", (W, H), (0, 0, 0, 0))
         sb_bd = ImageDraw.Draw(sb_border, "RGBA")
-        sb_bd.rounded_rectangle(sb_rect, radius=sb_rad, outline=(96, 165, 250, 140), width=ss)
+        sb_bd.rounded_rectangle(sb_rect, radius=sb_rad, outline=(226, 232, 240, 190), width=ss)
         hi = Image.alpha_composite(hi, sb_border)
 
         # Crisp 2x magnifying glass glyph
@@ -666,13 +792,14 @@ class CustomAppLauncher:
         self._bg_cache = bg
         return bg.copy()
 
-    def _render(self):
-        if self._closed or not self.window or not self.canvas:
-            return
+    def _compose_frame(self, cascade_t=None):
         w = self.CARD_W
         total_h = self.CARD_H + self.CARET_H
         y_off = self.CARET_H if self.dock_pos == "top" else 0
         composite = self._build_bg()
+        if cascade_t is not None and cascade_t < 0.42:
+            bg_fade = max(0.05, min(1.0, cascade_t / 0.42))
+            composite.putalpha(composite.getchannel("A").point(lambda v, f=bg_fade: int(v * f)))
         draw = ImageDraw.Draw(composite, "RGBA")
         f_lbl = resolve_styled_font("Segoe UI", 11, bold=False)
         f_sub = resolve_styled_font("Segoe UI", 11, bold=True)
@@ -720,7 +847,7 @@ class CustomAppLauncher:
         if not page_apps:
             msg = "Indexando aplicaciones..." if not self.all_apps and _CATALOG_LOADING else "Sin aplicaciones que coincidan"
             draw.text((w / 2.0, y_off + self.CARD_H / 2.0), msg, fill=(148, 163, 184, 220), font=f_sub, anchor="mm")
-        else:
+        elif cascade_t is None:
             self._queue_missing_icons(page_apps)
 
         for i, app in enumerate(page_apps):
@@ -730,7 +857,14 @@ class CustomAppLauncher:
             cx2, cy2 = cx1 + self.CELL_W, cy1 + self.CELL_H
             self.item_boxes.append((cx1, cy1, cx2, cy2, app))
 
-            if self.hovered_idx == i:
+            ip = 1.0
+            if cascade_t is not None:
+                stagger = min(0.54, (row + col) * 0.055)
+                ip = max(0.0, min(1.0, (cascade_t - stagger) / 0.44))
+                if ip <= 0.01:
+                    continue
+
+            if self.hovered_idx == i and cascade_t is None:
                 alpha_rounded_rect(
                     composite, [cx1 + 4, cy1 + 2, cx2 - 4, cy2 - 2], radius=14,
                     fill=(59, 130, 246, 56), outline=(147, 197, 253, 165), width=1
@@ -741,7 +875,22 @@ class CustomAppLauncher:
             if ic is not None:
                 ix = cx1 + (self.CELL_W - self.ICON_SZ) // 2
                 iy = cy1 + 10
-                composite.alpha_composite(ic, (ix, iy))
+                if cascade_t is not None:
+                    eased_ip = 1.0 - (1.0 - ip) ** 3
+                    pop_sc = 0.66 + 0.34 * (1.0 + 1.35 * ((ip - 1.0) ** 3) + 1.35 * ((ip - 1.0) ** 2))
+                    pop_sc = max(0.62, min(1.06, pop_sc))
+                    iy += (1.0 - eased_ip) * 14.0
+                    fade_ip = min(1.0, ip / 0.65)
+                    cur_sz = max(8, int(round(self.ICON_SZ * pop_sc)))
+                    ic_anim = ic.resize((cur_sz, cur_sz), Image.Resampling.BILINEAR) if cur_sz != self.ICON_SZ else ic.copy()
+                    if fade_ip < 0.995:
+                        ic_anim.putalpha(ic_anim.getchannel("A").point(lambda a, f=fade_ip: int(a * f)))
+                    dx_c = (self.ICON_SZ - cur_sz) // 2
+                    dy_c = (self.ICON_SZ - cur_sz) // 2
+                    composite.alpha_composite(ic_anim, (int(ix + dx_c), int(iy + dy_c)))
+                    del ic_anim
+                else:
+                    composite.alpha_composite(ic, (ix, iy))
 
             name = (app.get("name") or "App").strip()
             disp = name
@@ -749,7 +898,12 @@ class CustomAppLauncher:
                 disp = disp[:-1]
             if disp != name:
                 disp = disp.rstrip() + "…"
-            draw.text(((cx1 + cx2) / 2.0, cy1 + 78), disp, fill=(241, 245, 249, 255), font=f_lbl, anchor="mm")
+            if cascade_t is not None:
+                ly = cy1 + 78 + (1.0 - (1.0 - (1.0 - ip) ** 3)) * 8.0
+                lbl_a = int(round(255 * min(1.0, ip / 0.72)))
+                draw.text(((cx1 + cx2) / 2.0, ly), disp, fill=(241, 245, 249, lbl_a), font=f_lbl, anchor="mm")
+            else:
+                draw.text(((cx1 + cx2) / 2.0, cy1 + 78), disp, fill=(241, 245, 249, 255), font=f_lbl, anchor="mm")
 
         total_rows = max(1, math.ceil(len(self.filtered_apps) / float(self.COLS)))
         info_txt = f"{len(self.filtered_apps)} apps  •  Clic derecho para opciones"
@@ -766,14 +920,55 @@ class CustomAppLauncher:
             max_r = max(1, total_rows - self.ROWS)
             ty = tr_y1 + int((tr_h - th) * (self.scroll_row / float(max_r)))
             draw.rounded_rectangle([w - 9, ty, w - 5, ty + th], radius=2, fill=(96, 165, 250, 175))
+        return composite
 
+    def _reveal_layered_window(self, hwnd):
+        if getattr(self, "_revealed_once", False):
+            return
+        self._revealed_once = True
+        if not getattr(self, "_start_hidden", False):
+            try:
+                user32.SetWindowPos(hwnd, -1, 0, 0, 0, 0, 0x0001 | 0x0002 | 0x0010 | 0x0040)
+            except Exception:
+                pass
+
+    def _present_pos_alpha(self, x, y, alpha=255):
+        if self._closed or getattr(self, "_closing", False) or not self.window or not self.window.winfo_exists():
+            return False
+        hwnd = self.top_hwnd or user32.GetAncestor(self.window.winfo_id(), 2) or self.window.winfo_id()
+        ok = update_layered_pos_alpha(hwnd, x, y, alpha=alpha)
+        if ok:
+            self._reveal_layered_window(hwnd)
+        return ok
+
+    def _present_frame(self, composite, x=None, y=None, alpha=255):
+        if self._closed or getattr(self, "_closing", False) or not self.window or not self.canvas or not self.window.winfo_exists():
+            return False
         self.window.update_idletasks()
         hwnd = self.top_hwnd or user32.GetAncestor(self.window.winfo_id(), 2) or self.window.winfo_id()
-        if not update_layered_pil(hwnd, self.win_x, self.win_y, composite):
-            final_img = flatten_pil_for_colorkey(composite, (1, 2, 3))
-            self.photo_ref = ImageTk.PhotoImage(final_img)
-            self.canvas.delete("all")
-            self.canvas.create_image(0, 0, anchor=tk.NW, image=self.photo_ref)
+        px = self.win_x if x is None else x
+        py = self.win_y if y is None else y
+        if update_layered_pil(hwnd, px, py, composite, alpha=alpha):
+            self._reveal_layered_window(hwnd)
+            return True
+        if not getattr(self, "_revealed_once", False):
+            self._revealed_once = True
+            if not getattr(self, "_start_hidden", False):
+                try:
+                    self.window.deiconify()
+                except Exception:
+                    pass
+        final_img = flatten_pil_for_colorkey(composite, (1, 2, 3))
+        self.photo_ref = ImageTk.PhotoImage(final_img)
+        self.canvas.delete("all")
+        self.canvas.create_image(0, 0, anchor=tk.NW, image=self.photo_ref)
+        return False
+
+    def _render(self):
+        if self._closed or getattr(self, "_closing", False) or not self.window or not self.canvas or not self.window.winfo_exists():
+            return
+        composite = self._compose_frame()
+        self._present_frame(composite)
 
     def close(self, animate=True):
         if getattr(self, '_closing', False):
@@ -782,6 +977,7 @@ class CustomAppLauncher:
             return
         self._closing = True
         self._closed = True
+        self._stop_open_animation(render_final=False)
         callback, self.on_close = self.on_close, None
         if callback:
             try:
@@ -793,8 +989,35 @@ class CustomAppLauncher:
         else:
             self._finish_close()
 
+    def _on_window_destroy(self, event=None):
+        if event is not None and event.widget is not self.window:
+            return
+        self._closed = True
+        self._closing = True
+        if self.window:
+            cancel_window_animation(self.window)
+        if getattr(self, "_open_anim_job", None) and self.parent:
+            try:
+                self.parent.after_cancel(self._open_anim_job)
+            except Exception:
+                pass
+            self._open_anim_job = None
+        self._anim_snapshot = None
+        for attr in ("_caret_job", "_check_job"):
+            job = getattr(self, attr, None)
+            if job and self.parent:
+                try:
+                    self.parent.after_cancel(job)
+                except Exception:
+                    pass
+                setattr(self, attr, None)
+        if self.top_hwnd:
+            release_layered_surface(self.top_hwnd)
+            self.top_hwnd = None
+
     def _finish_close(self):
         self._closed = True
+        self._stop_open_animation(render_final=False)
         if self.window:
             cancel_window_animation(self.window)
             if self._focus_job:
@@ -837,6 +1060,7 @@ class CustomAppLauncher:
         self.on_add_to_dock = None
         self.get_dock_groups = None
         self.on_add_to_group = None
+        self.config_mgr = None
         self.parent = None
         if self.on_close:
             try:

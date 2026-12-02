@@ -222,6 +222,33 @@ class ApiTests(unittest.TestCase):
         api.close_settings_ui(reason='test_explicit_close')
         self.assertIn(b'event: close', response.read())
 
+    def test_settings_keep_open_toggle_prevents_soft_close_and_updates_html(self):
+        html_res, html_body = self.request('/')
+        self.assertEqual(html_res.status, 200)
+        html_text = html_body.decode('utf-8')
+        self.assertIn('id="settings_keep_open"', html_text)
+        self.assertIn('id="modal_settings_keep_open"', html_text)
+        self.assertIn('if (!_keepSettingsOpen)', html_text)
+        self.assertNotIn('Sincronizado en Vivo', html_text)
+
+        res, _ = self.request('/api/config', 'POST', {'general': {'settings_keep_open': True}}, True)
+        self.assertEqual(res.status, 200)
+        self.assertTrue(self.manager.load()['general']['settings_keep_open'])
+
+        api._active_panel_token = 'keep-open-panel'
+        api._server_shutting_down = False
+        conn = http.client.HTTPConnection('127.0.0.1', self.server.server_port, timeout=3)
+        self.addCleanup(conn.close)
+        conn.request('GET', '/api/panel_events?token=keep-open-panel', headers={'X-Alioth-Token': api._api_token})
+        response = conn.getresponse()
+        self.assertEqual(response.readline(), b': connected\n')
+
+        # Soft close (force=False, e.g. dock click) must NOT close when settings_keep_open is True
+        self.assertEqual(api.close_settings_ui(force=False, reason='dock_click'), 0)
+        # Explicit force=True close (e.g. dock exit) still closes immediately
+        api.close_settings_ui(force=True, reason='dock_exit')
+        self.assertIn(b'event: close', response.read())
+
 
 if __name__ == '__main__':
     unittest.main(verbosity=2)

@@ -448,10 +448,12 @@ class BaseDesktopWidget:
                 if bg_dim > 0.01:
                     veil = Image.new("RGBA", (inner_w, inner_h), (8, 10, 16, int(255 * bg_dim)))
                     fitted = Image.alpha_composite(fitted, veil)
+                    del veil
                 mask = Image.new("L", (inner_w, inner_h), 0)
                 ImageDraw.Draw(mask).rounded_rectangle([0, 0, inner_w - 1, inner_h - 1], radius=max(4, radius - 1), fill=bg_alpha)
                 fitted.putalpha(mask)
                 surf.alpha_composite(fitted, (2, 2))
+                del mask, fitted
                 placed_img = True
             except Exception as e:
                 print(f"[Widget BG] Image load error: {e}")
@@ -669,11 +671,12 @@ class BaseDesktopWidget:
                 cache.clear()
         self._last_z_state = None
 
-    def _apply_z_order(self, lowest_app_override=None, desk_cover_override=None, exclude_hwnds=()):
+    def _apply_z_order(self, lowest_app_override=None, desk_cover_override=None, exclude_hwnds=(), force_topmost=False):
         """
         Places pinned desktop widgets strictly BELOW open normal app windows AND strictly ABOVE
         Windows 11's raised WorkerW Show-Desktop sheet (so Taskbar Show Desktop, Dockbar Show Desktop,
         and Win+D NEVER hide Clock, Battery, To-Do, or any other desktop widget!).
+        When force_topmost=True (e.g. Dockbar hover reveal), promotes widget above open windows without activation.
         """
         if not self.window or not self.window.winfo_exists():
             return
@@ -682,6 +685,12 @@ class BaseDesktopWidget:
             if user32.IsIconic(hwnd) or not user32.IsWindowVisible(hwnd):
                 user32.ShowWindow(hwnd, 4)  # SW_SHOWNOACTIVATE
                 self._last_z_state = None
+            if force_topmost:
+                has_topmost = bool(user32.GetWindowLongW(hwnd, -20) & 0x00000008)
+                if self._last_z_state != ("dock_lift_top", 0) or not has_topmost or (desk_cover_override and is_hwnd_behind(hwnd, desk_cover_override)):
+                    user32.SetWindowPos(hwnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW)
+                    self._last_z_state = ("dock_lift_top", 0)
+                return
             pinned = self.get_cfg("pinned_to_desktop", True)
             if not pinned:
                 if self._last_z_state != ("floating_top", 0) or (desk_cover_override and is_hwnd_behind(hwnd, desk_cover_override)):
@@ -5016,6 +5025,7 @@ class DesktopWidgetManager:
             "quick_access": QuickAccessWidget(root, config_mgr, on_open_settings=on_open_settings),
             "pwa_apps": PwaWidget(root, config_mgr, on_open_settings=on_open_settings)
         }
+        self.dock_lift_active = False
         self.start()
         self._last_configs = copy.deepcopy(self.config_mgr.data.get("widgets", {}))
 
@@ -5036,6 +5046,37 @@ class DesktopWidgetManager:
                     hwnds.add(int(hw))
         return hwnds
 
+    def set_dock_lift(self, active, dock_hwnd=None):
+        """Promotes or restores enabled desktop widgets when Dockbar hover-reveal is active."""
+        lift = bool(active) and bool(self.config_mgr.get("general", "show_widgets_on_dock_hover", False))
+        if lift == getattr(self, "dock_lift_active", False):
+            return
+        self.dock_lift_active = lift
+        for widget in self.widgets.values():
+            widget._last_z_state = None
+        self.sync_z_order()
+        if lift and dock_hwnd:
+            try:
+                user32.SetWindowPos(int(dock_hwnd), HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW)
+            except Exception:
+                pass
+
+    def get_hover_and_busy_state(self, pt_x, pt_y):
+        """Returns (cursor_over_any_widget, has_active_modal_drag_or_resize)."""
+        over = False
+        rect = wintypes.RECT()
+        for w in self.widgets.values():
+            if w.window and w.window.winfo_exists():
+                try:
+                    hw = w.top_hwnd or user32.GetAncestor(w.window.winfo_id(), 2) or w.window.winfo_id()
+                    if hw and user32.GetWindowRect(hw, ctypes.byref(rect)):
+                        if (rect.left - 4 <= pt_x <= rect.right + 4) and (rect.top - 4 <= pt_y <= rect.bottom + 4):
+                            over = True
+                            break
+                except Exception:
+                    pass
+        return over, self.has_open_modals_or_resizing()
+
     def sync_z_order(self):
         """
         Single shared Win32 Z-order scan across all active widgets: keeps widgets visible during
@@ -5044,6 +5085,12 @@ class DesktopWidgetManager:
         """
         excl = self.get_all_hwnds()
         if not excl:
+            return
+        lift = bool(getattr(self, "dock_lift_active", False) and self.config_mgr.get("general", "show_widgets_on_dock_hover", False))
+        if lift:
+            for widget in self.widgets.values():
+                if widget.window and widget.window.winfo_exists():
+                    widget._apply_z_order(force_topmost=True)
             return
         lowest_app, desk_cover = find_lowest_app_above_desktop(exclude_hwnds=excl)
         for widget in self.widgets.values():

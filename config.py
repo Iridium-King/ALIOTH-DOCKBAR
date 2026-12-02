@@ -80,12 +80,14 @@ DEFAULT_CONFIG = {
         "autohide": True,                    # Reveal when mouse touches edge
         "autohide_delay": 1.2,               # Seconds to wait before hiding/lowering
         "edge_trigger_thickness": 4,         # Pixels near edge to activate
+        "show_widgets_on_dock_hover": False, # Show desktop widgets above windows when revealing Dockbar with mouse
         "start_with_windows": False,         # Startup shortcut
         "locked": False,                     # Lock icons from dragging/removing
         "show_open_windows": False,          # Show unpinned open apps on the dock
         "open_windows_position": "right",    # "left", "center", "right"
         "launcher_mode": "custom",           # "custom" (macOS-style app drawer), "fullscreen" (Launchpad), or "windows" (Win Key)
         "settings_auto_expand_cards": True,  # Auto-expand settings accordion cards on hover vs manual click
+        "settings_keep_open": False,         # Keep settings panel open when interacting with Dockbar to test changes
         "launchpad_categories": copy.deepcopy(DEFAULT_LAUNCHPAD_CATEGORIES),
         "media_capsule_enabled": False,      # Centered media player capsule above Dockbar
         "media_capsule_style": "cristal",    # "cristal", "neon", "minimal", "oled", "acrilico", "editorial"
@@ -142,6 +144,9 @@ DEFAULT_CONFIG = {
         "label_italic": False,
         "label_bg_opacity": 0.90,
         "folder_icon_size": 56,
+        "folder_bg_opacity": 0.92,
+        "folder_open_animation": "despliegue", # "elevacion", "despliegue", "rebote_suave", "zoom_suave", "cascada", "cortina", "energia", "pulso_borde", "ninguno"
+        "folder_open_anim_speed": 1.0,         # Speed multiplier (0.3x slow to 2.5x fast)
         "folder_show_labels": True,
         "folder_label_font_family": "Segoe UI",
         "folder_label_font_size": 11,

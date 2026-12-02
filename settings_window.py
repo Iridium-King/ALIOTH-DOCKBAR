@@ -184,6 +184,15 @@ class SettingsWindow:
             command=self._on_autohide_toggle
         ).pack(anchor=tk.W, pady=4)
 
+        self.widgets_hover_var = tk.BooleanVar(value=bool(self.config_mgr.get("general", "show_widgets_on_dock_hover", False)))
+        ttk.Checkbutton(
+            beh_frame,
+            text="Mostrar widgets de escritorio al activar la Dockbar pasando el mouse sobre ella",
+            variable=self.widgets_hover_var,
+            style="Dark.TCheckbutton",
+            command=self._on_widgets_hover_toggle
+        ).pack(anchor=tk.W, pady=4)
+
         delay_frame = ttk.Frame(beh_frame, style="Dark.TFrame")
         delay_frame.pack(fill=tk.X, pady=4)
         ttk.Label(delay_frame, text="Tiempo de espera antes de ocultar (segundos):", style="Dark.TLabel").pack(side=tk.LEFT)
@@ -226,6 +235,10 @@ class SettingsWindow:
 
     def _on_autohide_toggle(self):
         self.config_mgr.set("general", "autohide", self.autohide_var.get())
+        self._trigger_live_update()
+
+    def _on_widgets_hover_toggle(self):
+        self.config_mgr.set("general", "show_widgets_on_dock_hover", bool(self.widgets_hover_var.get()))
         self._trigger_live_update()
 
     def _on_delay_changed(self, v):
@@ -361,6 +374,33 @@ class SettingsWindow:
         self.label_op_lbl.pack(side=tk.RIGHT)
         ttk.Scale(f_colors, from_=0.20, to=1.0, variable=self.label_op_var, command=self._on_label_op_changed).pack(side=tk.RIGHT, fill=tk.X, expand=True, padx=8)
 
+        # Folder Background Transparency & Open Animation
+        fld_frame = ttk.LabelFrame(self.tab_appearance, text="  Carpetas Desplegables  ", style="Card.TLabelframe", padding=12)
+        fld_frame.pack(fill=tk.X, pady=4)
+        f_fld_op = ttk.Frame(fld_frame, style="Dark.TFrame")
+        f_fld_op.pack(fill=tk.X, pady=3)
+        ttk.Label(f_fld_op, text="Opacidad del fondo de carpetas:", style="Dark.TLabel").pack(side=tk.LEFT)
+        self.folder_bg_op_var = tk.DoubleVar(value=float(self.config_mgr.get("appearance", "folder_bg_opacity", 0.92)))
+        self.folder_bg_op_lbl = ttk.Label(f_fld_op, text=f"{int(self.folder_bg_op_var.get() * 100)}%", style="Muted.TLabel")
+        self.folder_bg_op_lbl.pack(side=tk.RIGHT)
+        ttk.Scale(f_fld_op, from_=0.0, to=1.0, variable=self.folder_bg_op_var, command=self._on_folder_bg_op_changed).pack(side=tk.RIGHT, fill=tk.X, expand=True, padx=12)
+
+        f_fld_anim = ttk.Frame(fld_frame, style="Dark.TFrame")
+        f_fld_anim.pack(fill=tk.X, pady=3)
+        ttk.Label(f_fld_anim, text="Animación al desplegar carpetas:", style="Dark.TLabel").pack(side=tk.LEFT)
+        self.folder_anim_var = tk.StringVar(value=self.config_mgr.get("appearance", "folder_open_animation", "despliegue"))
+        fld_anim_combo = ttk.Combobox(f_fld_anim, textvariable=self.folder_anim_var, values=["elevacion", "despliegue", "rebote_suave", "zoom_suave", "cascada", "cortina", "energia", "pulso_borde", "ninguno"], state="readonly", width=16)
+        fld_anim_combo.pack(side=tk.LEFT, padx=8)
+        fld_anim_combo.bind("<<ComboboxSelected>>", self._on_folder_anim_changed)
+
+        f_fld_spd = ttk.Frame(fld_frame, style="Dark.TFrame")
+        f_fld_spd.pack(fill=tk.X, pady=3)
+        ttk.Label(f_fld_spd, text="Rapidez de animación:", style="Dark.TLabel").pack(side=tk.LEFT)
+        self.folder_anim_spd_var = tk.DoubleVar(value=float(self.config_mgr.get("appearance", "folder_open_anim_speed", 1.0)))
+        self.folder_anim_spd_lbl = ttk.Label(f_fld_spd, text=f"{self.folder_anim_spd_var.get():.1f}x", style="Muted.TLabel")
+        self.folder_anim_spd_lbl.pack(side=tk.RIGHT)
+        ttk.Scale(f_fld_spd, from_=0.3, to=2.5, variable=self.folder_anim_spd_var, command=self._on_folder_anim_spd_changed).pack(side=tk.RIGHT, fill=tk.X, expand=True, padx=12)
+
     def _on_icon_size_changed(self, v):
         val = int(float(v))
         self.icon_size_lbl.config(text=f"{val} px")
@@ -439,6 +479,22 @@ class SettingsWindow:
         val = round(float(v), 2)
         self.label_op_lbl.config(text=f"{int(val * 100)}%")
         self.config_mgr.set("appearance", "label_bg_opacity", val)
+        self._trigger_live_update()
+
+    def _on_folder_bg_op_changed(self, v):
+        val = round(float(v), 2)
+        self.folder_bg_op_lbl.config(text=f"{int(val * 100)}%")
+        self.config_mgr.set("appearance", "folder_bg_opacity", val)
+        self._trigger_live_update()
+
+    def _on_folder_anim_changed(self, event=None):
+        self.config_mgr.set("appearance", "folder_open_animation", self.folder_anim_var.get())
+        self._trigger_live_update()
+
+    def _on_folder_anim_spd_changed(self, v):
+        val = round(float(v), 1)
+        self.folder_anim_spd_lbl.config(text=f"{val:.1f}x")
+        self.config_mgr.set("appearance", "folder_open_anim_speed", val)
         self._trigger_live_update()
 
     # -------------------------------------------------------------

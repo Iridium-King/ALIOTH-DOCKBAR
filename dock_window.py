@@ -478,6 +478,10 @@ class DockWindow:
         # Auto-hide / Edge reveal state
         self.is_revealed = True
         self.last_leave_time = time.time()
+        self._widget_lift_cb = None
+        self._widget_state_cb = None
+        self._widgets_lifted = False
+        self._widget_leave_time = 0.0
         self.edge_check_job = None
         self.anim_job = None
         self.user_wants_exit = False
@@ -515,6 +519,10 @@ class DockWindow:
         self._last_dynamic_sig = ()
         self._pwa_name_cache = {}
         self.active_launcher = None
+        self._hover_launcher_timer = None
+        self._hover_launcher_idx = None
+        self._launcher_owner_id = None
+        self.launcher_leave_time = 0
         self.active_spotlight = None
         self.active_launchpad = None
         self._bat_cache = None
@@ -1835,6 +1843,8 @@ class DockWindow:
         """Immediately updates items and geometry in real-time."""
         if not self.config_mgr.get("general", "autohide", True):
             self.is_revealed = True
+        if not self.config_mgr.get("general", "show_widgets_on_dock_hover", False):
+            self._sync_widget_lift(False)
         self.reload_items()
         self.update_geometry()
         if self.active_flyout and self.active_flyout.window and self.active_flyout.window.winfo_exists():
@@ -1972,6 +1982,7 @@ class DockWindow:
         self.last_leave_time = time.time()
         self._cancel_hover_group_timer()
         self._cancel_hover_preview_timer()
+        self._cancel_hover_launcher_timer()
         self._dirty = True
 
     def _on_mouse_move(self, event):
@@ -1985,6 +1996,7 @@ class DockWindow:
         if getattr(self, "is_dragging_item", False) or CustomMenu.has_active_menu():
             self._cancel_hover_group_timer()
             self._cancel_hover_preview_timer()
+            self._cancel_hover_launcher_timer()
             return
 
         if self.hovered_index is not None and 0 <= self.hovered_index < len(self.items):
@@ -1992,6 +2004,7 @@ class DockWindow:
             it_type = item.get("type")
             if it_type == "group":
                 self._cancel_hover_preview_timer()
+                self._cancel_hover_launcher_timer()
                 self._close_active_preview()
                 if self._hover_group_idx != self.hovered_index:
                     self._hover_group_idx = self.hovered_index
@@ -2003,8 +2016,23 @@ class DockWindow:
                     # Auto-open group after 220ms hover debounce
                     self._hover_group_timer = self.root.after(220, lambda idx=self.hovered_index: self._trigger_hover_group(idx))
                 return
+            elif it_type == "action" and item.get("action_type") == "app_launcher" and self.config_mgr.get("general", "launcher_mode", "custom") == "custom":
+                self._cancel_hover_group_timer()
+                self._cancel_hover_preview_timer()
+                self._close_active_preview()
+                if getattr(self, "_hover_launcher_idx", None) != self.hovered_index:
+                    self._hover_launcher_idx = self.hovered_index
+                    if getattr(self, "_hover_launcher_timer", None):
+                        try:
+                            self.root.after_cancel(self._hover_launcher_timer)
+                        except Exception:
+                            pass
+                    # Auto-open custom app launcher after 220ms hover debounce (matching folders)
+                    self._hover_launcher_timer = self.root.after(220, lambda idx=self.hovered_index: self._trigger_hover_launcher(idx))
+                return
             elif it_type in ("app", "running_win"):
                 self._cancel_hover_group_timer()
+                self._cancel_hover_launcher_timer()
                 if self._hover_preview_idx != self.hovered_index:
                     self._hover_preview_idx = self.hovered_index
                     if self._hover_preview_timer:
@@ -2018,6 +2046,7 @@ class DockWindow:
 
         self._cancel_hover_group_timer()
         self._cancel_hover_preview_timer()
+        self._cancel_hover_launcher_timer()
 
     def _cancel_hover_group_timer(self):
         if self._hover_group_timer:
@@ -2027,6 +2056,63 @@ class DockWindow:
                 pass
             self._hover_group_timer = None
         self._hover_group_idx = None
+
+    def _cancel_hover_launcher_timer(self):
+        timer = getattr(self, "_hover_launcher_timer", None)
+        if timer:
+            try:
+                self.root.after_cancel(timer)
+            except Exception:
+                pass
+            self._hover_launcher_timer = None
+        self._hover_launcher_idx = None
+
+    def _close_active_launcher(self, animate=True):
+        launcher = getattr(self, "active_launcher", None)
+        if launcher:
+            self.active_launcher = None
+            if animate:
+                self._closing_launcher = launcher
+            try:
+                launcher.close(animate=animate)
+            except Exception:
+                pass
+        elif not animate and getattr(self, "_closing_launcher", None):
+            try:
+                self._closing_launcher.close(animate=False)
+            except Exception:
+                pass
+            self._closing_launcher = None
+        if not animate:
+            self._closing_launcher = None
+        self._launcher_owner_id = None
+        self.launcher_leave_time = 0
+
+    def _tick_popover_hover_leave(self, owner_id, cursor_over_dock, cursor_over_popover, busy, leave_attr, close_fn):
+        """Closes a hover-opened dock popover promptly when the cursor leaves both the card and its dock icon."""
+        hover_on_owner = (
+            owner_id is not None
+            and cursor_over_dock
+            and self.hovered_index is not None
+            and 0 <= self.hovered_index < len(self.items)
+            and self.items[self.hovered_index].get("id") == owner_id
+        )
+        hover_other_icon = (
+            cursor_over_dock
+            and self.hovered_index is not None
+            and not hover_on_owner
+        )
+        if cursor_over_popover or busy or hover_on_owner:
+            setattr(self, leave_attr, 0)
+            return
+        leave_ts = getattr(self, leave_attr, 0)
+        if leave_ts == 0:
+            setattr(self, leave_attr, time.time())
+            return
+        close_delay = 0.06 if hover_other_icon else 0.14
+        if time.time() - leave_ts >= close_delay:
+            close_fn()
+            setattr(self, leave_attr, 0)
 
     def _cancel_hover_preview_timer(self):
         if self._hover_preview_timer:
@@ -2056,11 +2142,35 @@ class DockWindow:
         if item.get("type") != "group":
             return
         self._close_active_preview()
+        self._close_active_launcher()
         if self.active_flyout and self.active_flyout.window and self.active_flyout.window.winfo_exists():
             if self.active_flyout.group_item.get("id") == item.get("id"):
                 return
             self.active_flyout.close()
         self._open_group_flyout(item, self.item_rects[idx])
+
+    def _trigger_hover_launcher(self, idx):
+        self._hover_launcher_timer = None
+        if not (0 <= idx < len(self.items)) or not self.item_rects or idx >= len(self.item_rects):
+            return
+        if not self.mouse_inside_dock or self.hovered_index != idx:
+            return
+        item = self.items[idx]
+        if item.get("type") != "action" or item.get("action_type") != "app_launcher":
+            return
+        if self.config_mgr.get("general", "launcher_mode", "custom") != "custom":
+            return
+        self._close_active_preview()
+        if self.active_flyout and self.active_flyout.window and self.active_flyout.window.winfo_exists():
+            try:
+                self.active_flyout.close()
+            except Exception:
+                pass
+            self.active_flyout = None
+        if self.active_launcher and self.active_launcher.window and self.active_launcher.window.winfo_exists():
+            if getattr(self, "_launcher_owner_id", None) == item.get("id"):
+                return
+        self._open_custom_launcher(item, self.item_rects[idx], activate_on_open=False)
 
     def _trigger_hover_preview(self, idx):
         self._hover_preview_timer = None
@@ -2088,6 +2198,7 @@ class DockWindow:
     def _open_window_preview(self, item, item_rect, wins=None):
         try:
             self._close_active_preview()
+            self._close_active_launcher()
             if self.active_flyout and self.active_flyout.window and self.active_flyout.window.winfo_exists():
                 try:
                     self.active_flyout.close()
@@ -2130,6 +2241,13 @@ class DockWindow:
         except Exception as e:
             print(f"[Dock] Error opening window preview: {e}")
 
+    def _wave_item_max_zoom(self, item, max_zoom):
+        """Returns effective vertical zoom so wide widgets (clock) share the same horizontal expansion budget as icons."""
+        if item and item.get("type") == "clock":
+            aspect = max(1.0, self._item_aspect(item))
+            return 1.0 + max(0.0, float(max_zoom) - 1.0) / aspect
+        return float(max_zoom)
+
     def _calculate_wave(self, cursor_x, hover_blend=1.0):
         base_size = float(self.config_mgr.get("appearance", "base_icon_size", 48))
         max_zoom = float(self.config_mgr.get("appearance", "max_zoom", 1.7))
@@ -2152,8 +2270,9 @@ class DockWindow:
                 self.hovered_index = None
             return
 
-        # Compute magnification strictly against unzoomed rest centers with a pitch-harmonic cosine kernel
-        # so sum(magnification) stays mathematically constant as cursor sweeps between icons (zero tremble!)
+        # Compute magnification strictly against unzoomed rest centers with a pitch-harmonic cosine kernel.
+        # Separators participate in slot spacing (while keeping their drawn line fixed) so crossing them
+        # never introduces a width hole or icon tremble; wide clock widgets cap horizontal growth to 1 icon budget.
         win_w = getattr(self, "dock_w", 600)
         rest_widths = [base_size * self._item_aspect(self.items[i]) for i in range(n)]
         rest_total_w = sum(rest_widths) + max(0, n - 1) * spacing
@@ -2170,16 +2289,14 @@ class DockWindow:
             rest_cx = rest_x + rw * 0.5
             rest_x += rw + spacing
 
-            if self.items[i].get("type") == "separator":
-                self.target_sizes[i] = base_size
+            dist = abs(cursor_x - rest_cx)
+            if dist < eff_radius:
+                u = dist / eff_radius
+                factor = 0.5 * (1.0 + math.cos(math.pi * u))
+                it_zoom = self._wave_item_max_zoom(self.items[i], max_zoom)
+                self.target_sizes[i] = base_size * (1.0 + (it_zoom - 1.0) * factor * blend)
             else:
-                dist = abs(cursor_x - rest_cx)
-                if dist < eff_radius:
-                    u = dist / eff_radius
-                    factor = 0.5 * (1.0 + math.cos(math.pi * u))
-                    self.target_sizes[i] = base_size * (1.0 + (max_zoom - 1.0) * factor * blend)
-                else:
-                    self.target_sizes[i] = base_size
+                self.target_sizes[i] = base_size
 
             # Hit-testing uses live rendered rects so hover tooltips/clicks stay exact under magnification
             hit_cx = ((self.item_rects[i][0] + self.item_rects[i][2]) * 0.5) if i < len(self.item_rects) else rest_cx
@@ -2844,15 +2961,23 @@ class DockWindow:
             rest_x += width + float(spacing)
         max_zoom = float(self.config_mgr.get("appearance", "max_zoom", 1.7))
         wave_radius = max(24.0, float(self.config_mgr.get("appearance", "wave_radius", 140)))
+        pitch = max(24.0, float(base_size) + float(spacing))
+        harmonic = max(1, int(round(wave_radius / pitch)))
+        eff_radius = harmonic * pitch
+        sample_pts = list(rest_centers)
+        for k in range(len(rest_centers) - 1):
+            sample_pts.append(0.5 * (rest_centers[k] + rest_centers[k + 1]))
         wave_extra = 0.0
-        for center in rest_centers:
+        for center in sample_pts:
             extra = 0.0
             for i, item_center in enumerate(rest_centers):
-                if self.items[i].get("type") == "separator":
-                    continue
-                u = min(1.0, abs(center - item_center) / wave_radius)
-                extra += rest_widths[i] * (max_zoom - 1.0) * (0.5 * (1.0 + math.cos(math.pi * u))) ** 1.15
-            wave_extra = max(wave_extra, extra)
+                dist = abs(center - item_center)
+                if dist < eff_radius:
+                    factor = 0.5 * (1.0 + math.cos(math.pi * (dist / eff_radius)))
+                    it_zoom = self._wave_item_max_zoom(self.items[i], max_zoom)
+                    extra += rest_widths[i] * (it_zoom - 1.0) * factor
+            if extra > wave_extra:
+                wave_extra = extra
         pill_content_w = rest_content_w + wave_extra * self._pill_hover_blend
         dock_pill_h = max(18, int(round((base_size + (pad_y * 2)) * bg_scale)))
         tilt_inset = int(round(min(dock_pill_h * 0.72, pill_content_w * 0.16) * (bg_tilt / 40.0))) if bg_tilt > 0 else 0
@@ -3080,7 +3205,19 @@ class DockWindow:
 
         # Draw Items (Icons and Separators) using pure-float center coordinates for zero step jitter
         self.item_rects = []
-        f_cur_x = (win_w - total_content_w) * 0.5
+        pill_left_x = (win_w - pill_content_w) * 0.5
+        slack = pill_content_w - total_content_w
+        wave_cx = getattr(self, "_wave_cursor_x", None)
+        if wave_cx is not None and self._wave_hover_blend > 0.001 and slack > 0.0:
+            rest_start = (win_w - rest_content_w) * 0.5
+            rest_end = rest_start + rest_content_w
+            left_missing = max(0.0, (rest_start + eff_radius) - wave_cx)
+            right_missing = max(0.0, wave_cx - (rest_end - eff_radius))
+            tot_missing = left_missing + right_missing
+            left_frac = (left_missing / tot_missing) if tot_missing > 1e-3 else 0.5
+            f_cur_x = pill_left_x + slack * left_frac
+        else:
+            f_cur_x = (win_w - total_content_w) * 0.5
         eff_speed = max(0.35, min(3.0, float(self.config_mgr.get("appearance", "launch_effect_speed", 1.0) or 1.0)))
         eff_dur = 1.38 / eff_speed
         eff_rgb = hex_to_rgb(self.config_mgr.get("appearance", "launch_effect_color", "#0078d4"))
@@ -3168,7 +3305,7 @@ class DockWindow:
                 sep_h = int(dock_pill_h * 0.58)
                 sy1 = pill_y1 + (dock_pill_h - sep_h) // 2
                 sy2 = sy1 + sep_h
-                sx = cur_x + size // 2
+                sx = int(round(f_icx))
                 if sep_st == "dashed":
                     y_c = sy1
                     while y_c < sy2:
@@ -3281,11 +3418,13 @@ class DockWindow:
                         icon_img = icon_img.resize((draw_sz, draw_sz), Image.Resampling.BICUBIC)
                     composite.alpha_composite(icon_img, (dx_ic, dy_ic))
                 elif it_type == "clock":
-                    icon_img = self._get_clock_icon_img(size)
-                    draw_w = max(12, int(round(icon_img.width * eff_scale))) if abs(eff_scale - 1.0) > 0.01 else icon_img.width
-                    draw_h = max(12, int(round(icon_img.height * eff_scale))) if abs(eff_scale - 1.0) > 0.01 else icon_img.height
+                    clk_max_z = self._wave_item_max_zoom(it, max_zoom)
+                    clk_ref_sz = max(24, int(round(float(base_size) * clk_max_z)))
+                    icon_img = self._get_clock_icon_img(clk_ref_sz)
+                    draw_w = max(12, int(round(f_item_w * eff_scale)))
+                    draw_h = max(12, int(round(f_size * eff_scale)))
                     dx_ic = int(round(f_icx - draw_w * 0.5))
-                    dy_ic = max(1, int(round(icy - draw_h * 0.5))) if draw_h != size else max(1, int(round(item_y)))
+                    dy_ic = max(1, int(round(icy - draw_h * 0.5))) if abs(eff_scale - 1.0) > 0.01 else max(1, int(round(item_y)))
                     if draw_w != icon_img.width or draw_h != icon_img.height:
                         icon_img = icon_img.resize((draw_w, draw_h), Image.Resampling.BICUBIC)
                     composite.alpha_composite(icon_img, (dx_ic, dy_ic))
@@ -3817,15 +3956,48 @@ class DockWindow:
                 del self._scaled_icon_cache[k]
             while len(self._pill_cache) > 1:
                 self._pill_cache.popitem(last=False)
+            while len(self._pill_9slice_cache) > 1:
+                self._pill_9slice_cache.popitem(last=False)
+            while len(self._font_cache) > 8:
+                self._font_cache.popitem(last=False)
             srv_mod = sys.modules.get("settings_server")
             app_search_mod = sys.modules.get("app_search")
             if app_search_mod is not None and hasattr(app_search_mod, "clear_caches"):
                 if srv_mod is None or not getattr(srv_mod, "has_active_panel", lambda: False)():
                     app_search_mod.clear_caches()
+            if not getattr(self, "active_launchpad", None):
+                lp_mod = sys.modules.get("launchpad_window")
+                if lp_mod is not None and hasattr(lp_mod, "trim_caches"):
+                    lp_mod.trim_caches()
+            if not getattr(self, "active_spotlight", None):
+                sp_mod = sys.modules.get("spotlight_window")
+                if sp_mod is not None and hasattr(sp_mod, "trim_caches"):
+                    sp_mod.trim_caches()
+            if not getattr(self, "active_launcher", None):
+                al_mod = sys.modules.get("app_launcher")
+                if al_mod is not None and hasattr(al_mod, "trim_caches"):
+                    al_mod.trim_caches()
             gc.collect()
+            try:
+                trim_val = ctypes.c_size_t(-1).value
+                kernel32.SetProcessWorkingSetSize(kernel32.GetCurrentProcess(), trim_val, trim_val)
+            except Exception:
+                pass
 
         except Exception as e:
             print(f"[Dock] Idle memory trim note: {e}")
+
+    def _sync_widget_lift(self, want_lift):
+        want = bool(want_lift) and bool(self.config_mgr.get("general", "show_widgets_on_dock_hover", False))
+        if want == getattr(self, "_widgets_lifted", False):
+            return
+        self._widgets_lifted = want
+        cb = getattr(self, "_widget_lift_cb", None)
+        if cb:
+            try:
+                cb(want)
+            except Exception:
+                pass
 
     def _tuck_behind_windows(self, reason=""):
         """
@@ -3833,12 +4005,15 @@ class DockWindow:
         Desktop wallpaper (Progman/WorkerW) and resets hover state so idle CPU drops to ~0%.
         """
         self.is_revealed = False
+        self._sync_widget_lift(False)
         self._last_hide_reason = reason
         self._tucked_at = time.time()
         self._idle_trimmed = False
         self._cancel_hover_group_timer()
         self._cancel_hover_preview_timer()
+        self._cancel_hover_launcher_timer()
         self._close_active_preview()
+        self._close_active_launcher()
         if self.active_flyout and self.active_flyout.window and self.active_flyout.window.winfo_exists():
             try:
                 self.active_flyout.close()
@@ -3878,14 +4053,7 @@ class DockWindow:
         self._prev_btn_down = btn_down_now
 
         is_ole_dragging = getattr(self, "is_dragging_item", False)
-        drag_dist = math.hypot(pt.x - self._btn_down_pt[0], pt.y - self._btn_down_pt[1]) if btn_down_now else 0.0
-        # Only expand edge drag trigger once the user has actually moved >= 18px while holding the mouse button
-        # (prevents normal clicks near the bottom of an app window from expanding the 68px edge trigger!)
-        external_drag = btn_down_now and (not is_ole_dragging) and (drag_dist >= 18.0)
-        prev_ext = getattr(self, "_external_drag_active", False)
-        self._external_drag_active = external_drag and self.is_revealed
-        if self._external_drag_active != prev_ext:
-            self._dirty = True
+        self._external_drag_active = False
 
         # Process Spring-Loaded Activation triggered by OLE DragOver
         pending_spring_idx = getattr(self, "_pending_spring_activate_idx", None)
@@ -3909,7 +4077,7 @@ class DockWindow:
                     self._dirty = True
 
         at_edge = False
-        trigger = edge_thickness + (68 if external_drag else 2)
+        trigger = edge_thickness + 2
         if pos == "bottom" and pt.y >= (sh - trigger):
             at_edge = True
         elif pos == "top" and pt.y <= (trigger + 32):
@@ -3930,16 +4098,6 @@ class DockWindow:
             elif self.mouse_inside_dock and not CustomMenu.has_active_menu() and self._is_cursor_in_dock_envelope(pt.x, pt.y):
                 if hit_root == 0 or not (user32.GetWindowLongW(hit_root, GWL_EXSTYLE) & 0x00000080):
                     cursor_over_dock = True
-            elif external_drag and self.is_revealed:
-                dock_rect = wintypes.RECT()
-                user32.GetWindowRect(self.hwnd, ctypes.byref(dock_rect))
-                pb = getattr(self, "pill_bounds", None)
-                if pb:
-                    px1, py1, px2, py2 = dock_rect.left + pb[0], dock_rect.top + pb[1], dock_rect.left + pb[2], dock_rect.top + pb[3]
-                else:
-                    px1, py1, px2, py2 = dock_rect.left, dock_rect.top, dock_rect.right, dock_rect.bottom
-                if (px1 - 24 <= pt.x <= px2 + 24) and (py1 - 24 <= pt.y <= py2 + 10):
-                    cursor_over_dock = True
         except Exception:
             pass
 
@@ -3951,6 +4109,7 @@ class DockWindow:
             self.last_leave_time = time.time()
             self._cancel_hover_group_timer()
             self._cancel_hover_preview_timer()
+            self._cancel_hover_launcher_timer()
             self._dirty = True
 
         # Check if cursor is over active group flyout
@@ -3992,7 +4151,8 @@ class DockWindow:
                     lhwnd = getattr(ov, "top_hwnd", None) or user32.GetAncestor(ov.window.winfo_id(), 2) or ov.window.winfo_id()
                     lrect = wintypes.RECT()
                     user32.GetWindowRect(lhwnd, ctypes.byref(lrect))
-                    if (lrect.left <= pt.x <= lrect.right) and (lrect.top <= pt.y <= lrect.bottom):
+                    pad = 8 if ov is self.active_launcher else 0
+                    if (lrect.left - pad <= pt.x <= lrect.right + pad) and (lrect.top - pad <= pt.y <= lrect.bottom + pad):
                         cursor_over_launcher = True
                         break
                 except Exception:
@@ -4053,36 +4213,38 @@ class DockWindow:
                 self.flyout_leave_time = 0
             if cursor_over_preview or menu_open or cursor_over_menu:
                 self.preview_leave_time = 0
+            if cursor_over_launcher or menu_open or cursor_over_menu:
+                self.launcher_leave_time = 0
         else:
             pass
 
-        # Requirement #11: Close Dockbar folders promptly whenever mouse leaves the folder (and its owner icon!)
+        # Requirement #11: Close Dockbar folders & custom launcher promptly whenever mouse leaves them (and their owner icon!)
         if self.active_flyout and self.active_flyout.window and self.active_flyout.window.winfo_exists():
-            owner_id = self.active_flyout.group_item.get("id")
-            hover_on_owner = (
-                cursor_over_dock
-                and self.hovered_index is not None
-                and 0 <= self.hovered_index < len(self.items)
-                and self.items[self.hovered_index].get("id") == owner_id
+            def _close_flyout():
+                try:
+                    self.active_flyout.close()
+                except Exception:
+                    pass
+                self.active_flyout = None
+            self._tick_popover_hover_leave(
+                self.active_flyout.group_item.get("id"),
+                cursor_over_dock,
+                cursor_over_flyout,
+                flyout_dragging or menu_open or cursor_over_menu or flyout_modal,
+                "flyout_leave_time",
+                _close_flyout,
             )
-            hover_other_icon = (
-                cursor_over_dock
-                and self.hovered_index is not None
-                and not hover_on_owner
+
+        launcher_modal = bool(self.active_launcher and getattr(self.active_launcher, "_modal_open", False))
+        if self.active_launcher and self.active_launcher.window and self.active_launcher.window.winfo_exists():
+            self._tick_popover_hover_leave(
+                getattr(self, "_launcher_owner_id", None),
+                cursor_over_dock,
+                cursor_over_launcher,
+                menu_open or cursor_over_menu or launcher_modal,
+                "launcher_leave_time",
+                self._close_active_launcher,
             )
-            if cursor_over_flyout or flyout_dragging or menu_open or cursor_over_menu or flyout_modal or hover_on_owner:
-                self.flyout_leave_time = 0
-            else:
-                if self.flyout_leave_time == 0:
-                    self.flyout_leave_time = time.time()
-                close_delay = 0.06 if hover_other_icon else 0.14
-                if time.time() - self.flyout_leave_time >= close_delay:
-                    try:
-                        self.active_flyout.close()
-                    except Exception:
-                        pass
-                    self.active_flyout = None
-                    self.flyout_leave_time = 0
 
         if self.active_preview and self.active_preview.window and self.active_preview.window.winfo_exists():
             if not cursor_over_preview and not cursor_over_dock and not menu_open and not cursor_over_menu:
@@ -4097,12 +4259,26 @@ class DockWindow:
         flyout_open = bool(self.active_flyout and self.active_flyout.window and self.active_flyout.window.winfo_exists())
         preview_open = bool(self.active_preview and self.active_preview.window and self.active_preview.window.winfo_exists())
 
-        # Instant click-outside detection (triggers immediately on mouse-DOWN outside dock/flyout/preview!)
+        show_widgets_hover = bool(self.config_mgr.get("general", "show_widgets_on_dock_hover", False))
+        widget_over, widget_busy = (False, False)
+        if show_widgets_hover and getattr(self, "_widgets_lifted", False):
+            state_cb = getattr(self, "_widget_state_cb", None)
+            if state_cb:
+                try:
+                    widget_over, widget_busy = state_cb(pt.x, pt.y)
+                except Exception:
+                    widget_over, widget_busy = (False, False)
+        if widget_over or widget_busy:
+            self.last_leave_time = time.time()
+            self._widget_leave_time = time.time()
+
+        # Instant click-outside detection (triggers immediately on mouse-DOWN outside dock/flyout/preview/lifted-widgets!)
         clicked_outside = (
             btn_just_pressed and not cursor_over_dock and not cursor_over_flyout
             and not cursor_over_preview and not cursor_over_launcher
             and not flyout_dragging and not at_edge
-            and not menu_open and not cursor_over_menu and not flyout_modal
+            and not menu_open and not cursor_over_menu and not flyout_modal and not launcher_modal
+            and not widget_over and not widget_busy
         )
 
         fg_now = user32.GetForegroundWindow()
@@ -4118,9 +4294,10 @@ class DockWindow:
         fg_changed_outside = (
             fg_now != 0 and fg_now != self.hwnd and fg_now != self._prev_fg_hwnd
             and not is_shell_fg
-            and not cursor_over_dock and not cursor_over_flyout and not cursor_over_preview
+            and not cursor_over_dock and not cursor_over_flyout and not cursor_over_preview and not cursor_over_launcher
             and not flyout_dragging and not at_edge
-            and not menu_open and not cursor_over_menu and not flyout_modal
+            and not menu_open and not cursor_over_menu and not flyout_modal and not launcher_modal
+            and not widget_over and not widget_busy
         )
         fg_switched_to_shell = (fg_now != self._prev_fg_hwnd and is_shell_fg)
         self._prev_fg_hwnd = fg_now
@@ -4156,7 +4333,7 @@ class DockWindow:
                 self._dirty = True
 
         # 1. UNCONDITIONAL hide on click-outside, focus switch, or autohide delay
-        if autohide and self.is_revealed and not menu_open and not cursor_over_menu and not flyout_modal and not cursor_over_dock and not cursor_over_flyout and not cursor_over_preview and not cursor_over_launcher and not flyout_dragging and not at_edge and not is_ole_dragging:
+        if autohide and self.is_revealed and not menu_open and not cursor_over_menu and not flyout_modal and not launcher_modal and not cursor_over_dock and not cursor_over_flyout and not cursor_over_preview and not cursor_over_launcher and not flyout_dragging and not at_edge and not is_ole_dragging and not widget_over and not widget_busy:
             if clicked_outside or fg_changed_outside or (not btn_down_now and not flyout_open and not preview_open and not launcher_open and (time.time() - self.last_leave_time > delay)):
                 self._tuck_behind_windows(reason="click" if clicked_outside else ("fg" if fg_changed_outside else "delay"))
         elif autohide and (not self.is_revealed):
@@ -4179,6 +4356,24 @@ class DockWindow:
             except Exception:
                 pass
 
+        # 1b. Sync optional desktop widget lift when Dockbar is activated by hover
+        if not show_widgets_hover:
+            self._sync_widget_lift(False)
+        elif autohide:
+            self._sync_widget_lift(self.is_revealed)
+        else:
+            hovering_dock_area = (
+                cursor_over_dock or at_edge or self.mouse_inside_dock
+                or flyout_open or preview_open or launcher_open
+                or menu_open or cursor_over_menu or flyout_modal or is_ole_dragging
+            )
+            if hovering_dock_area or (getattr(self, "_widgets_lifted", False) and (widget_over or widget_busy)):
+                self._widget_leave_time = time.time()
+                self._sync_widget_lift(True)
+            elif getattr(self, "_widgets_lifted", False):
+                if clicked_outside or fg_changed_outside or (not btn_down_now and (time.time() - getattr(self, "_widget_leave_time", 0.0) > delay)):
+                    self._sync_widget_lift(False)
+
         # 2. Show Desktop recovery & foreground Z-order self-heal
         now_z = time.monotonic()
         z_interval = 0.16 if self.is_revealed else 0.35
@@ -4188,7 +4383,7 @@ class DockWindow:
             vis_now = bool(user32.IsWindowVisible(self.hwnd))
             edge_reveal = (
                 was_revealed and self.is_revealed and at_edge
-                and not (cursor_over_menu or cursor_over_flyout or cursor_over_preview or cursor_over_launcher)
+                and not (flyout_open or cursor_over_menu or cursor_over_flyout or cursor_over_preview or cursor_over_launcher)
             )
             if behind_desk or not vis_now or edge_reveal:
                 try:
@@ -4234,6 +4429,8 @@ class DockWindow:
     # Actions: Drag & Drop (Reorder / Merge into Group), Launching, Context Menus
     # -------------------------------------------------------------
     def _close_html_panels(self, force=False, reason="dock_click"):
+        if not force and self.config_mgr and bool(self.config_mgr.get("general", "settings_keep_open", False)):
+            return
         try:
             import settings_server
             settings_server.close_settings_ui(force=force, reason=reason)
@@ -4380,7 +4577,7 @@ class DockWindow:
                 elif it_type == "group":
                     self._open_group_flyout(item, self.item_rects[idx])
                 elif it_type == "action":
-                    self._execute_system_action(item.get("action_type"), anchor_rect=self.item_rects[idx])
+                    self._execute_system_action(item.get("action_type"), anchor_rect=self.item_rects[idx], owner_item=item)
                 elif it_type == "battery":
                     self._trigger_launch_effect(item.get("id"))
                     self._open_power_options()
@@ -4393,7 +4590,9 @@ class DockWindow:
     def _open_group_flyout(self, group_item, item_rect):
         try:
             self._cancel_hover_preview_timer()
+            self._cancel_hover_launcher_timer()
             self._close_active_preview()
+            self._close_active_launcher()
             if self.active_flyout and self.active_flyout.window and self.active_flyout.window.winfo_exists():
                 try:
                     self.active_flyout.close()
@@ -4520,7 +4719,67 @@ class DockWindow:
                 on_open_settings=self.on_open_settings,
             )
 
-    def _execute_system_action(self, action_type, anchor_rect=None):
+    def _open_custom_launcher(self, owner_item=None, anchor_rect=None, activate_on_open=True):
+        from app_launcher import CustomAppLauncher
+        self._close_active_preview()
+        if self.active_flyout and self.active_flyout.window and self.active_flyout.window.winfo_exists():
+            try:
+                self.active_flyout.close()
+            except Exception:
+                pass
+            self.active_flyout = None
+        self._close_active_launcher(animate=False)
+
+        pos = self.config_mgr.get("general", "position", "bottom")
+        owner_id = owner_item.get("id") if owner_item else None
+
+        def _on_launch_done():
+            self.active_launcher = None
+            self._launcher_owner_id = None
+            self.launcher_leave_time = 0
+
+        ax, ay = None, None
+        owner_screen_rect = None
+        if anchor_rect:
+            dx = getattr(self, "dock_x", 0)
+            dy = getattr(self, "dock_y", 0)
+            owner_screen_rect = (
+                int(dx + anchor_rect[0]),
+                int(dy + anchor_rect[1]),
+                int(dx + anchor_rect[2]),
+                int(dy + anchor_rect[3]),
+            )
+            ax = int(dx + (anchor_rect[0] + anchor_rect[2]) // 2)
+            pb = getattr(self, "pill_bounds", (0, 0, getattr(self, "dock_w", 600), getattr(self, "dock_h", 80)))
+            if pos == "bottom":
+                ay = int(dy + pb[1])
+            elif pos == "top":
+                ay = int(dy + pb[3])
+            elif pos == "left":
+                ax = int(dx + pb[2])
+                ay = int(dy + (anchor_rect[1] + anchor_rect[3]) // 2)
+            else:
+                ax = int(dx + pb[0])
+                ay = int(dy + (anchor_rect[1] + anchor_rect[3]) // 2)
+
+        self._launcher_owner_id = owner_id
+        self.launcher_leave_time = 0
+        self.active_launcher = CustomAppLauncher(
+            self.root,
+            dock_pos=pos,
+            anchor_x=ax,
+            anchor_y=ay,
+            on_close=_on_launch_done,
+            on_launch_feedback=lambda: None,
+            on_add_to_dock=self._add_app_from_launcher,
+            get_dock_groups=self._get_dock_groups,
+            on_add_to_group=self._add_app_from_launcher_to_group,
+            config_mgr=self.config_mgr,
+            activate_on_open=activate_on_open,
+            owner_rect=owner_screen_rect,
+        )
+
+    def _execute_system_action(self, action_type, anchor_rect=None, owner_item=None):
         try:
             if action_type == "spotlight":
                 self.toggle_spotlight()
@@ -4529,6 +4788,7 @@ class DockWindow:
                 self.toggle_launchpad()
                 return
             elif action_type == "app_launcher":
+                self._cancel_hover_launcher_timer()
                 mode = self.config_mgr.get("general", "launcher_mode", "custom")
                 if mode == "fullscreen":
                     self.toggle_launchpad()
@@ -4537,44 +4797,13 @@ class DockWindow:
                     from app_launcher import open_windows_start_menu
                     open_windows_start_menu()
                 else:
-                    from app_launcher import CustomAppLauncher
                     if self.active_launcher and self.active_launcher.window and self.active_launcher.window.winfo_exists():
-                        try:
-                            self.active_launcher.close()
-                        except Exception:
-                            pass
-                        self.active_launcher = None
+                        if getattr(self.active_launcher, "opened_by_hover", False):
+                            self.active_launcher.activate_for_typing()
+                        else:
+                            self._close_active_launcher()
                     else:
-                        pos = self.config_mgr.get("general", "position", "bottom")
-                        def _on_launch_done():
-                            self.active_launcher = None
-                        ax, ay = None, None
-                        if anchor_rect:
-                            dx = getattr(self, "dock_x", 0)
-                            dy = getattr(self, "dock_y", 0)
-                            ax = int(dx + (anchor_rect[0] + anchor_rect[2]) // 2)
-                            pb = getattr(self, "pill_bounds", (0, 0, getattr(self, "dock_w", 600), getattr(self, "dock_h", 80)))
-                            if pos == "bottom":
-                                ay = int(dy + pb[1])
-                            elif pos == "top":
-                                ay = int(dy + pb[3])
-                            elif pos == "left":
-                                ax = int(dx + pb[2])
-                                ay = int(dy + (anchor_rect[1] + anchor_rect[3]) // 2)
-                            else:
-                                ax = int(dx + pb[0])
-                                ay = int(dy + (anchor_rect[1] + anchor_rect[3]) // 2)
-                        self.active_launcher = CustomAppLauncher(
-                            self.root,
-                            dock_pos=pos,
-                            anchor_x=ax,
-                            anchor_y=ay,
-                            on_close=_on_launch_done,
-                            on_launch_feedback=lambda: None,
-                            on_add_to_dock=self._add_app_from_launcher,
-                            get_dock_groups=self._get_dock_groups,
-                            on_add_to_group=self._add_app_from_launcher_to_group,
-                        )
+                        self._open_custom_launcher(owner_item=owner_item, anchor_rect=anchor_rect, activate_on_open=True)
                 return
             if action_type == "show_desktop":
                 try:
@@ -5263,18 +5492,15 @@ class DockWindow:
             self._idle_trim_job = None
         self._cancel_hover_group_timer()
         self._cancel_hover_preview_timer()
+        self._cancel_hover_launcher_timer()
         self._close_active_preview(animate=False)
         if getattr(self, "media_capsule", None):
             try:
                 self.media_capsule.hide()
             except Exception:
                 pass
-        if getattr(self, "active_launcher", None):
-            try:
-                self.active_launcher.close(animate=False)
-            except Exception:
-                pass
-            self.active_launcher = None
+        if getattr(self, "active_launcher", None) or getattr(self, "_closing_launcher", None):
+            self._close_active_launcher(animate=False)
         if getattr(self, "active_spotlight", None):
             try:
                 self.active_spotlight.close()

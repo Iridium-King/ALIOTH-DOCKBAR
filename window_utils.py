@@ -200,7 +200,30 @@ def release_layered_surface(top_hwnd):
         except Exception:
             pass
 
-def update_layered_pil(top_hwnd, x, y, pil_rgba):
+def update_layered_pos_alpha(top_hwnd, x, y, alpha=255):
+    """Updates position and constant alpha of an already-uploaded layered surface with zero pixel copy."""
+    if not top_hwnd:
+        return False
+    entry = _surface_cache.get(top_hwnd)
+    if not entry:
+        return False
+    try:
+        w, h, hdc_mem, *_ = entry
+        pt_dst = wintypes.POINT(int(x), int(y))
+        sz = wintypes.SIZE(int(w), int(h))
+        pt_src = wintypes.POINT(0, 0)
+        bf = BLENDFUNCTION(AC_SRC_OVER, 0, max(0, min(255, int(alpha))), AC_SRC_ALPHA)
+        return bool(user32.UpdateLayeredWindow(
+            top_hwnd, None,
+            ctypes.byref(pt_dst), ctypes.byref(sz),
+            hdc_mem, ctypes.byref(pt_src),
+            0, ctypes.byref(bf), ULW_ALPHA
+        ))
+    except Exception:
+        return False
+
+
+def update_layered_pil(top_hwnd, x, y, pil_rgba, alpha=255):
     """
     Renders a PIL RGBA Image directly to a WS_EX_LAYERED HWND with true 32-bit
     per-pixel alpha compositing (premultiplied BGRA) using Win32 UpdateLayeredWindow.
@@ -257,7 +280,7 @@ def update_layered_pil(top_hwnd, x, y, pil_rgba):
             pt_dst = wintypes.POINT(int(x), int(y))
             sz = wintypes.SIZE(int(w), int(h))
             pt_src = wintypes.POINT(0, 0)
-            bf = BLENDFUNCTION(AC_SRC_OVER, 0, 255, AC_SRC_ALPHA)
+            bf = BLENDFUNCTION(AC_SRC_OVER, 0, max(0, min(255, int(alpha))), AC_SRC_ALPHA)
 
             ok = user32.UpdateLayeredWindow(
                 top_hwnd, hdc_screen,
@@ -303,6 +326,10 @@ def animate_window(window, showing=True, on_done=None, layered_hwnd=None):
         return
     started = time.monotonic()
     x, y = window.winfo_x(), window.winfo_y()
+    if layered_hwnd and layered_hwnd in _surface_cache:
+        rect = wintypes.RECT()
+        if user32.GetWindowRect(layered_hwnd, ctypes.byref(rect)):
+            x, y = rect.left, rect.top
     enabled = wintypes.BOOL(True)
     user32.SystemParametersInfoW(0x1042, 0, ctypes.byref(enabled), 0)
 
@@ -327,6 +354,247 @@ def animate_window(window, showing=True, on_done=None, layered_hwnd=None):
             window._motion_job = window.after(25, step)
         elif on_done:
             on_done()
+    step()
+
+
+FLYOUT_ANIM_STYLES = (
+    "elevacion",
+    "despliegue",
+    "rebote_suave",
+    "zoom_suave",
+    "cascada",
+    "cortina",
+    "energia",
+    "pulso_borde",
+    "ninguno",
+)
+
+
+def stop_layered_open_animation(owner, render_final_fn=None):
+    """Cancels an active flyout open animation and releases its cached frame buffer."""
+    job = getattr(owner, "_open_anim_job", None)
+    if job:
+        try:
+            owner.parent.after_cancel(job)
+        except Exception:
+            pass
+        owner._open_anim_job = None
+    owner._anim_snapshot = None
+    if (
+        render_final_fn is not None
+        and not getattr(owner, "_closing", False)
+        and getattr(owner, "window", None)
+        and owner.window.winfo_exists()
+    ):
+        render_final_fn()
+
+
+def run_layered_open_animation(
+    owner,
+    style,
+    speed,
+    win_x,
+    win_y,
+    win_w,
+    win_h,
+    side,
+    anchor_local,
+    compose_fn,
+    present_frame_fn,
+    present_pos_alpha_fn,
+    render_final_fn,
+    glow_bbox=None,
+    glow_radius=18,
+    prepare_cascade_fn=None,
+):
+    """Plays the configured folder/launcher opening animation on a layered Toplevel."""
+    import math
+    import time
+    from PIL import Image, ImageChops, ImageDraw
+
+    stop_layered_open_animation(owner)
+    style = str(style or "despliegue").strip().lower()
+    if style not in FLYOUT_ANIM_STYLES:
+        style = "despliegue"
+    if style == "ninguno":
+        render_final_fn()
+        return
+
+    speed = max(0.3, min(2.5, float(1.0 if speed is None else speed)))
+    base_dur = {
+        "elevacion": 0.28,
+        "despliegue": 0.28,
+        "rebote_suave": 0.34,
+        "zoom_suave": 0.26,
+        "cascada": 0.36,
+        "cortina": 0.28,
+        "energia": 0.30,
+        "pulso_borde": 0.32,
+    }.get(style, 0.28)
+    dur = max(0.09, base_dur / speed)
+
+    glow_overlay = None
+    if style == "cascada":
+        if prepare_cascade_fn is not None:
+            prepare_cascade_fn()
+        snapshot = None
+    else:
+        snapshot = compose_fn()
+        if style == "pulso_borde" and glow_bbox is not None:
+            glow_overlay = Image.new("RGBA", (win_w, win_h), (0, 0, 0, 0))
+            alpha_rounded_rect(
+                glow_overlay,
+                glow_bbox,
+                radius=glow_radius,
+                outline=(96, 165, 250, 210),
+                width=3,
+            )
+    owner._anim_snapshot = snapshot
+
+    w, h = int(win_w), int(win_h)
+    ax, ay = float(anchor_local[0]), float(anchor_local[1])
+
+    def _shift_xy(shift_px):
+        if side == "bottom":
+            return win_x, int(round(win_y + shift_px))
+        if side == "top":
+            return win_x, int(round(win_y - shift_px))
+        if side == "left":
+            return int(round(win_x - shift_px)), win_y
+        return int(round(win_x + shift_px)), win_y
+
+    is_hw_slide = style in ("elevacion", "rebote_suave")
+    hw_uploaded = False
+    if is_hw_slide and snapshot is not None:
+        sx0, sy0 = _shift_xy(32.0)
+        hw_uploaded = present_frame_fn(snapshot, x=sx0, y=sy0, alpha=28)
+
+    started = time.monotonic()
+
+    def step():
+        nonlocal hw_uploaded
+        owner._open_anim_job = None
+        if getattr(owner, "_closing", False) or not owner.window or not owner.window.winfo_exists():
+            owner._anim_snapshot = None
+            return
+        t = min(1.0, (time.monotonic() - started) / dur)
+        if t >= 1.0:
+            owner._anim_snapshot = None
+            if is_hw_slide and hw_uploaded:
+                present_pos_alpha_fn(win_x, win_y, 255)
+            else:
+                render_final_fn()
+            return
+
+        if is_hw_slide and hw_uploaded:
+            if style == "elevacion":
+                eased = 1.0 - (1.0 - t) ** 4
+                shift = (1.0 - eased) * 32.0
+                alpha_v = int(round(255 * min(1.0, 0.12 + 0.88 * (t / 0.52))))
+            else:
+                s = 1.0 + 2.2 * ((t - 1.0) ** 3) + 1.2 * ((t - 1.0) ** 2)
+                shift = (1.0 - s) * 34.0
+                alpha_v = int(round(255 * min(1.0, 0.16 + 0.84 * (t / 0.38))))
+            px, py = _shift_xy(shift)
+            present_pos_alpha_fn(px, py, alpha_v)
+        elif style == "cascada":
+            frame = compose_fn(cascade_t=t)
+            present_frame_fn(frame)
+            del frame
+        else:
+            snap = owner._anim_snapshot
+            if snap is None:
+                render_final_fn()
+                return
+            if is_hw_slide:
+                eased = 1.0 - (1.0 - t) ** 4
+                shift = (1.0 - eased) * 32.0
+                alpha_v = int(round(255 * min(1.0, 0.16 + 0.84 * (t / 0.45))))
+                px, py = _shift_xy(shift)
+                present_frame_fn(snap, x=px, y=py, alpha=alpha_v)
+            elif style in ("despliegue", "zoom_suave"):
+                eased = 1.0 - (1.0 - t) ** 3
+                min_sc = 0.86 if style == "despliegue" else 0.62
+                scale = min(1.0, min_sc + (1.0 - min_sc) * eased)
+                shift = (1.0 - eased) * (24.0 if style == "despliegue" else 14.0)
+                dx = -shift if side == "left" else (shift if side == "right" else 0.0)
+                dy = shift if side == "bottom" else (-shift if side == "top" else 0.0)
+                alpha_v = int(round(255 * min(1.0, 0.16 + 0.84 * (t / 0.45))))
+                sw_i = max(8, int(round(w * scale)))
+                sh_i = max(8, int(round(h * scale)))
+                scaled = snap.resize((sw_i, sh_i), Image.Resampling.BILINEAR)
+                ox_i = max(0, min(w - sw_i, int(round(ax - ax * (sw_i / float(w)) + dx))))
+                oy_i = max(0, min(h - sh_i, int(round(ay - ay * (sh_i / float(h)) + dy))))
+                frame = Image.new("RGBA", (w, h), (0, 0, 0, 0))
+                frame.paste(scaled, (ox_i, oy_i))
+                del scaled
+                present_frame_fn(frame, alpha=alpha_v)
+                del frame
+            elif style == "cortina":
+                eased = 1.0 - (1.0 - t) ** 3
+                frac = 0.16 + 0.84 * eased
+                alpha_v = int(round(255 * min(1.0, 0.20 + 0.80 * (t / 0.42))))
+                frame = Image.new("RGBA", (w, h), (0, 0, 0, 0))
+                if side == "bottom":
+                    ch = max(12, int(round(h * frac)))
+                    y0 = h - ch
+                    frame.paste(snap.crop((0, y0, w, h)), (0, y0))
+                elif side == "top":
+                    ch = max(12, int(round(h * frac)))
+                    frame.paste(snap.crop((0, 0, w, ch)), (0, 0))
+                elif side == "left":
+                    cw = max(12, int(round(w * frac)))
+                    frame.paste(snap.crop((0, 0, cw, h)), (0, 0))
+                else:
+                    cw = max(12, int(round(w * frac)))
+                    x0 = w - cw
+                    frame.paste(snap.crop((x0, 0, w, h)), (x0, 0))
+                present_frame_fn(frame, alpha=alpha_v)
+                del frame
+            elif style == "pulso_borde":
+                eased = 1.0 - (1.0 - t) ** 3
+                shift = (1.0 - eased) * 26.0
+                alpha_v = int(round(255 * min(1.0, 0.18 + 0.82 * (t / 0.42))))
+                px, py = _shift_xy(shift)
+                pulse = math.sin(math.pi * t)
+                if glow_overlay is not None and pulse > 0.05:
+                    ov = glow_overlay.copy()
+                    ov.putalpha(ov.getchannel("A").point(lambda a, p=pulse: int(a * p)))
+                    frame = Image.alpha_composite(snap, ov)
+                    del ov
+                else:
+                    frame = snap
+                present_frame_fn(frame, x=px, y=py, alpha=alpha_v)
+                if frame is not snap:
+                    del frame
+            else:
+                eased = 1.0 - (1.0 - t) ** 3
+                shift = (1.0 - eased) * 26.0
+                alpha_v = int(round(255 * min(1.0, 0.18 + 0.82 * (t / 0.44))))
+                px, py = _shift_xy(shift)
+                sheen_a = int(round(82 * math.sin(math.pi * t)))
+                if sheen_a > 4:
+                    sweep_x = int(round(-w * 0.4 + (w * 1.8) * eased))
+                    band = Image.new("RGBA", (w, h), (0, 0, 0, 0))
+                    bd = ImageDraw.Draw(band, "RGBA")
+                    bd.polygon([
+                        (sweep_x - 42, 0),
+                        (sweep_x + 28, 0),
+                        (sweep_x - 40, h),
+                        (sweep_x - 110, h),
+                    ], fill=(224, 242, 254, sheen_a))
+                    band.putalpha(ImageChops.multiply(band.getchannel("A"), snap.getchannel("A")))
+                    frame = Image.alpha_composite(snap, band)
+                    del band
+                else:
+                    frame = snap
+                present_frame_fn(frame, x=px, y=py, alpha=alpha_v)
+                if frame is not snap:
+                    del frame
+
+        if not getattr(owner, "_closing", False) and owner.window and owner.window.winfo_exists():
+            owner._open_anim_job = owner.parent.after(14, step)
+
     step()
 
 

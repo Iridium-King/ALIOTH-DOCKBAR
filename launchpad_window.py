@@ -58,9 +58,18 @@ kernel32.GetCurrentThreadId.restype = wintypes.DWORD
 
 # Persistent module-level caches (survive across Launchpad opens for instant <25ms reopen!)
 _PIL_ICON_CACHE = OrderedDict()   # icon_key -> 112x112 RGBA PIL.Image
-_PIL_ICON_MAX = 320
+_PIL_ICON_MAX = 180
 _PIL_LOCK = threading.Lock()
 _PLACEHOLDER_PIL_CACHE = {}       # (letter, size) -> RGBA PIL.Image
+
+
+def trim_caches(keep=24):
+    """Reduces Launchpad icon caches when Launchpad is closed & idle to keep RAM low."""
+    with _PIL_LOCK:
+        while len(_PIL_ICON_CACHE) > max(0, int(keep)):
+            _PIL_ICON_CACHE.popitem(last=False)
+        if len(_PLACEHOLDER_PIL_CACHE) > 24:
+            _PLACEHOLDER_PIL_CACHE.clear()
 
 BG_HEX = "#1d1e22"
 BG_RGB = (29, 30, 34)

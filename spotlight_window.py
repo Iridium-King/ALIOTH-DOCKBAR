@@ -44,8 +44,15 @@ user32 = ctypes.windll.user32
 
 # Persistent module-level icon cache for Spotlight (stored at 64x64 RGBA so any icon_size scales crisply!)
 _SP_ICON_CACHE = OrderedDict()   # key -> 64x64 RGBA PIL.Image
-_SP_ICON_MAX = 256
+_SP_ICON_MAX = 128
 _SP_ICON_LOCK = threading.Lock()
+
+
+def trim_caches(keep=16):
+    """Reduces Spotlight icon cache when closed & idle to save RAM."""
+    with _SP_ICON_LOCK:
+        while len(_SP_ICON_CACHE) > max(0, int(keep)):
+            _SP_ICON_CACHE.popitem(last=False)
 
 
 class UniversalSpotlight:

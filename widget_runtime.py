@@ -61,6 +61,15 @@ class WidgetRuntime:
             self.manager.live_update()
             self.config_stamp = self._stamp(self.config.config_path)
 
+    def set_dock_lift(self, active, dock_hwnd=None):
+        if self.active and self.manager:
+            self.manager.set_dock_lift(active, dock_hwnd=dock_hwnd)
+
+    def get_interaction_state(self, pt_x, pt_y):
+        if self.active and self.manager:
+            return self.manager.get_hover_and_busy_state(pt_x, pt_y)
+        return False, False
+
     def _watch(self):
         self.job = None
         if not self.active:

@@ -12,10 +12,14 @@ from PIL import Image, ImageTk, ImageDraw, ImageFont, ImageFilter, ImageChops
 import icon_extractor
 from custom_menu import CustomMenu
 from window_utils import (
+    FLYOUT_ANIM_STYLES,
     animate_window,
     cancel_window_animation,
+    run_layered_open_animation,
+    stop_layered_open_animation,
     set_tool_window,
     update_layered_pil,
+    update_layered_pos_alpha,
     release_layered_surface,
     flatten_pil_for_colorkey,
     alpha_rounded_rect,
@@ -86,6 +90,8 @@ class GroupFlyout:
         self._check_job = None
         self._fade_job = None
         self._refresh_job = None
+        self._open_anim_job = None
+        self._anim_snapshot = None
         self.active_menu = None
         self.modal_open = False
 
@@ -245,6 +251,7 @@ class GroupFlyout:
     def refresh_style(self):
         if not self.window or not self.window.winfo_exists():
             return
+        self._stop_open_animation(render_final=False)
         cur_icon_sz, _ = self._icon_sizes()
         if getattr(self, "_last_icon_sz", None) != cur_icon_sz:
             self._icon_variants = {}
@@ -301,15 +308,18 @@ class GroupFlyout:
         self.opened_time = time.time()
         self.mouse_was_released = False
         self._fade_step = 0
+        self._revealed_once = False
 
         self.window = tk.Toplevel(self.parent)
+        self._start_hidden = (self.window.state() == "withdrawn")
+        self.window.withdraw()
         self.window.overrideredirect(True)
         self.window.attributes("-topmost", True)
         self.window.config(bg=self.transparent_key)
-        self.top_hwnd = set_tool_window(self.window, owner_hwnd=self.parent.winfo_id(), layered=True)
 
         self._compute_geometry()
         self.window.geometry(f"{self.win_w}x{self.win_h}+{self.win_x}+{self.win_y}")
+        self.top_hwnd = set_tool_window(self.window, owner_hwnd=self.parent.winfo_id(), layered=True, no_activate=True)
 
         self.canvas = tk.Canvas(
             self.window,
@@ -335,9 +345,78 @@ class GroupFlyout:
         self._run_fade_in()
         self._check_click_outside()
 
+    def _bg_opacity(self):
+        cfg = getattr(self, "config_mgr", None)
+        if cfg is None:
+            return 0.92
+        try:
+            raw = cfg.get("appearance", "folder_bg_opacity", 0.92)
+            return max(0.0, min(1.0, float(0.92 if raw is None else raw)))
+        except Exception:
+            return 0.92
+
+    _ANIM_STYLES = FLYOUT_ANIM_STYLES
+
+    def _open_animation_style(self):
+        cfg = getattr(self, "config_mgr", None)
+        if cfg is None:
+            return "despliegue"
+        try:
+            style = str(cfg.get("appearance", "folder_open_animation", "despliegue") or "despliegue").strip().lower()
+        except Exception:
+            style = "despliegue"
+        return style if style in self._ANIM_STYLES else "despliegue"
+
+    def _open_animation_speed(self):
+        cfg = getattr(self, "config_mgr", None)
+        if cfg is None:
+            return 1.0
+        try:
+            raw = cfg.get("appearance", "folder_open_anim_speed", 1.0)
+            return max(0.3, min(2.5, float(1.0 if raw is None else raw)))
+        except Exception:
+            return 1.0
+
+    def _stop_open_animation(self, render_final=False):
+        stop_layered_open_animation(self, render_final_fn=(self._render if render_final else None))
+
     def _run_fade_in(self):
-        self._render()
-        animate_window(self.window, layered_hwnd=self.top_hwnd)
+        M = self.SHADOW_M
+        w, h = self.win_w, self.win_h
+        side = self.caret_side
+        if side == "bottom":
+            anchor_local = (float(self.caret_pos), float(h - M))
+        elif side == "top":
+            anchor_local = (float(self.caret_pos), float(M))
+        elif side == "left":
+            anchor_local = (float(M), float(self.caret_pos))
+        else:
+            anchor_local = (float(w - M), float(self.caret_pos))
+
+        def _prep_cascade():
+            self._build_background()
+            icon_sz, _ = self._icon_sizes()
+            for child in self._get_items_list():
+                self._icon_variant(child.get("id"), icon_sz)
+
+        run_layered_open_animation(
+            self,
+            style=self._open_animation_style(),
+            speed=self._open_animation_speed(),
+            win_x=self.win_x,
+            win_y=self.win_y,
+            win_w=w,
+            win_h=h,
+            side=side,
+            anchor_local=anchor_local,
+            compose_fn=self._compose_frame,
+            present_frame_fn=self._present_frame,
+            present_pos_alpha_fn=self._present_pos_alpha,
+            render_final_fn=self._render,
+            glow_bbox=[M, M, w - M - 1, h - M - 1],
+            glow_radius=self.CARD_R,
+            prepare_cascade_fn=_prep_cascade,
+        )
 
     def _check_click_outside(self):
         if not self.window or not self.window.winfo_exists():
@@ -378,10 +457,11 @@ class GroupFlyout:
     # Rendering
     # ------------------------------------------------------------------
     def _build_background(self):
-        """Static layer: soft shadow + gradient glass card with directional caret. Cached per layout."""
+        """Static layer: soft outer shadow + gradient glass card with directional caret. Cached per layout."""
         w, h = self.win_w, self.win_h
         M, C, R = self.SHADOW_M, self.CARET, self.CARD_R
-        key = (w, h, self.caret_side, self.caret_pos)
+        bg_opacity = self._bg_opacity()
+        key = (w, h, self.caret_side, self.caret_pos, round(bg_opacity, 3))
         if self._bg_cache is not None and self._bg_cache[0] == key:
             return self._bg_cache[1]
 
@@ -405,14 +485,22 @@ class GroupFlyout:
         else:
             md.polygon([(cx2 - 2, cp - c * 1.3), (cx2 - 2, cp + c * 1.3), (cx2 + c, cp)], fill=255)
 
-        # Soft drop shadow
-        sh_alpha = mask.point(lambda a: int(a * 0.55))
-        shadow = Image.new("RGBA", (W, H), (0, 0, 0, 0))
-        shadow.putalpha(sh_alpha)
-        shadow = shadow.transform((W, H), Image.AFFINE, (1, 0, 0, 0, 1, -10), resample=Image.Resampling.BILINEAR)
-        shadow = shadow.filter(ImageFilter.GaussianBlur(14))
+        # Soft outer drop shadow computed at 1x (4x smaller/faster blur, never muddies transparent card interior)
+        shadow = None
+        if bg_opacity > 0.02:
+            mask_1x = mask.resize((w, h), Image.Resampling.BILINEAR)
+            sh_scale = 0.55 * (0.18 + 0.82 * bg_opacity)
+            sh_alpha = mask_1x.point(lambda a: int(a * sh_scale))
+            shadow = Image.new("RGBA", (w, h), (0, 0, 0, 0))
+            shadow.putalpha(sh_alpha)
+            shadow = shadow.transform((w, h), Image.AFFINE, (1, 0, 0, 0, 1, -5), resample=Image.Resampling.BILINEAR)
+            shadow = shadow.filter(ImageFilter.GaussianBlur(7))
+            outside_a = ImageChops.subtract(shadow.getchannel("A"), mask_1x)
+            shadow.putalpha(outside_a)
+            del mask_1x, sh_alpha, outside_a
 
-        # Vertical gradient glass fill (250 alpha so background chat/desktop text doesn't bleed through)
+        # Vertical gradient glass fill (alpha floor 4 keeps transparent surface hit-testable on Win32)
+        card_alpha = max(4, int(round(255 * bg_opacity)))
         grad = Image.new("RGBA", (1, H))
         top_c, bot_c = (34, 39, 53), (16, 19, 27)
         for y in range(H):
@@ -421,33 +509,45 @@ class GroupFlyout:
                 int(top_c[0] + (bot_c[0] - top_c[0]) * t),
                 int(top_c[1] + (bot_c[1] - top_c[1]) * t),
                 int(top_c[2] + (bot_c[2] - top_c[2]) * t),
-                250,
+                card_alpha,
             ))
-        grad = grad.resize((W, H))
+        grad = grad.resize((W, H), Image.Resampling.NEAREST)
         card = Image.new("RGBA", (W, H), (0, 0, 0, 0))
         card.paste(grad, (0, 0), mask)
+        del grad
 
-        # Crisp 1px hairline border from mask edge
+        # Crisp 1px hairline border + inner edge highlight merged in 1-channel L mask (low peak RAM)
         dil = mask.filter(ImageFilter.MaxFilter(5))
-        edge = ImageChops.subtract(dil, mask).point(lambda a: int(a * 0.24))
+        border_a = 0.16 + 0.12 * bg_opacity
+        edge = ImageChops.subtract(dil, mask).point(lambda a: int(a * border_a))
+        del dil
+        inner_a = int(round(30 * (0.35 + 0.65 * bg_opacity)))
+        sd_mask = Image.new("L", (W, H), 0)
+        ImageDraw.Draw(sd_mask).rounded_rectangle([cx1 + 2, cy1 + 2, cx2 - 3, cy2 - 3], radius=R * ss, outline=inner_a, width=2)
+        sd_mask = ImageChops.multiply(sd_mask, mask)
+        edge = ImageChops.lighter(edge, sd_mask)
+        del sd_mask, mask
+
         border = Image.new("RGBA", (W, H), (255, 255, 255, 0))
         border.putalpha(edge)
+        del edge
 
-        # Subtle smooth inner top-edge highlight (avoids hard horizontal cut band across icons)
-        sd_line = Image.new("RGBA", (W, H), (0, 0, 0, 0))
-        sd = ImageDraw.Draw(sd_line)
-        sd.rounded_rectangle([cx1 + 2, cy1 + 2, cx2 - 3, cy2 - 3], radius=R * ss, outline=(255, 255, 255, 28), width=2)
-        sd_line.putalpha(ImageChops.multiply(sd_line.getchannel("A"), mask))
+        card = Image.alpha_composite(card, border)
+        del border
+        card_1x = card.resize((w, h), Image.Resampling.LANCZOS)
+        del card
 
-        hi = Image.alpha_composite(shadow, card)
-        hi = Image.alpha_composite(hi, sd_line)
-        hi = Image.alpha_composite(hi, border)
-        bg = hi.resize((w, h), Image.Resampling.LANCZOS)
+        if shadow is not None:
+            bg = Image.alpha_composite(shadow, card_1x)
+            del shadow, card_1x
+        else:
+            bg = card_1x
 
         # Minimalist layout: subtle footer divider only
         ox = M
         footer_y = h - M - self.footer_h - self.pad_bottom + 8
-        alpha_line(bg, [(ox + self.pad_x, footer_y - 7), (w - M - self.pad_x, footer_y - 7)], fill=(255, 255, 255, 22), width=1)
+        div_a = max(10, int(round(24 * (0.25 + 0.75 * bg_opacity))))
+        alpha_line(bg, [(ox + self.pad_x, footer_y - 7), (w - M - self.pad_x, footer_y - 7)], fill=(255, 255, 255, div_a), width=1)
 
         self._bg_cache = (key, bg)
         return bg
@@ -494,10 +594,14 @@ class GroupFlyout:
         if getattr(self, "_closing", False) or not self.window or not self.window.winfo_exists():
             return
 
+    def _compose_frame(self, alpha_mult=1.0, rise=0, cascade_t=None):
         w, h = self.win_w, self.win_h
         M = self.SHADOW_M
         ox, oy = M, M
         composite = self._build_background().copy()
+        if cascade_t is not None and cascade_t < 0.42:
+            bg_fade = max(0.05, min(1.0, cascade_t / 0.42))
+            composite.putalpha(composite.getchannel("A").point(lambda v, f=bg_fade: int(v * f)))
         draw = ImageDraw.Draw(composite)
         show_labels, lbl_fam, lbl_sz, lbl_bold, lbl_italic, lbl_rgb = self._label_style()
         icon_sz, icon_sz_hover = self._icon_sizes()
@@ -527,6 +631,13 @@ class GroupFlyout:
             cx2, cy2 = cx1 + self.cell_w, cy1 + self.cell_h
             self.item_boxes.append((cx1, cy1, cx2, cy2, child))
 
+            ip = 1.0
+            if cascade_t is not None:
+                stagger = min(0.54, (row + col) * 0.055)
+                ip = max(0.0, min(1.0, (cascade_t - stagger) / 0.44))
+                if ip <= 0.01:
+                    continue
+
             is_drag_src = self.is_dragging and (idx == self.pressed_idx)
             is_drag_tgt = self.is_dragging and (idx == self.drag_target_idx) and (idx != self.pressed_idx)
             is_hov = (not self.is_dragging) and (idx == self.hovered_idx)
@@ -544,7 +655,22 @@ class GroupFlyout:
                 iy = cy1 + (8 if is_hov else 11)
             else:
                 iy = cy1 + (self.cell_h - sz) // 2 - (2 if is_hov else 0)
-            if ic is not None:
+            if cascade_t is not None:
+                eased_ip = 1.0 - (1.0 - ip) ** 3
+                pop_sc = 0.66 + 0.34 * (1.0 + 1.35 * ((ip - 1.0) ** 3) + 1.35 * ((ip - 1.0) ** 2))
+                pop_sc = max(0.62, min(1.06, pop_sc))
+                iy += (1.0 - eased_ip) * 14.0
+                fade_ip = min(1.0, ip / 0.65)
+                if ic is not None:
+                    cur_sz = max(8, int(round(sz * pop_sc)))
+                    ic_anim = ic.resize((cur_sz, cur_sz), Image.Resampling.BILINEAR) if cur_sz != sz else ic.copy()
+                    if fade_ip < 0.995:
+                        ic_anim.putalpha(ic_anim.getchannel("A").point(lambda a, f=fade_ip: int(a * f)))
+                    dx_c = (sz - cur_sz) // 2
+                    dy_c = (sz - cur_sz) // 2
+                    composite.alpha_composite(ic_anim, (int(ix + dx_c), int(iy + dy_c)))
+                    del ic_anim
+            elif ic is not None:
                 if is_drag_src:
                     ic_dim = ic.copy()
                     ic_dim.putalpha(ic_dim.getchannel("A").point(lambda a: int(a * 0.35)))
@@ -558,12 +684,17 @@ class GroupFlyout:
             if show_labels:
                 lines, truncated = self._wrap_label(draw, full, item_font, self.cell_w - 10)
                 ly = cy1 + 11 + icon_sz + max(9, int(lbl_sz * 0.75))
-                col_txt = (255, 255, 255, 255) if (is_hov or is_drag_tgt) else ((148, 163, 184, 210) if is_drag_src else (*lbl_rgb, 255))
+                if cascade_t is not None:
+                    ly += (1.0 - (1.0 - (1.0 - ip) ** 3)) * 8.0
+                    lbl_a = int(round(255 * min(1.0, ip / 0.72)))
+                    col_txt = (*lbl_rgb, lbl_a)
+                else:
+                    col_txt = (255, 255, 255, 255) if (is_hov or is_drag_tgt) else ((148, 163, 184, 210) if is_drag_src else (*lbl_rgb, 255))
                 for li, ln in enumerate(lines):
                     draw.text(((cx1 + cx2) / 2.0, ly + li * line_step), ln, fill=col_txt, font=item_font, anchor="mm")
 
             # Subtle running-app indicator dot below cell when open
-            if self.get_item_windows_fn:
+            if self.get_item_windows_fn and cascade_t is None:
                 try:
                     wins, _ = self.get_item_windows_fn(child)
                     if wins:
@@ -639,14 +770,54 @@ class GroupFlyout:
                     shifted = Image.new("RGBA", composite.size, (0, 0, 0, 0))
                     shifted.alpha_composite(composite.crop((0, -dy, w, h)), (0, 0))
                     composite = shifted
+        return composite
 
-        self.window.update_idletasks()
+    def _reveal_layered_window(self, hwnd):
+        if getattr(self, "_revealed_once", False):
+            return
+        self._revealed_once = True
+        if not getattr(self, "_start_hidden", False):
+            try:
+                user32.SetWindowPos(hwnd, -1, 0, 0, 0, 0, 0x0001 | 0x0002 | 0x0010 | 0x0040)
+            except Exception:
+                pass
+
+    def _present_pos_alpha(self, x, y, alpha=255):
+        if getattr(self, "_closing", False) or not self.window or not self.window.winfo_exists():
+            return False
         hwnd = getattr(self, "top_hwnd", None) or user32.GetAncestor(self.window.winfo_id(), 2) or self.window.winfo_id()
-        if not update_layered_pil(hwnd, self.win_x, self.win_y, composite):
-            final_img = flatten_pil_for_colorkey(composite, (1, 2, 3))
-            self.photo_ref = ImageTk.PhotoImage(final_img)
-            self.canvas.delete("all")
-            self.canvas.create_image(0, 0, anchor=tk.NW, image=self.photo_ref)
+        ok = update_layered_pos_alpha(hwnd, x, y, alpha=alpha)
+        if ok:
+            self._reveal_layered_window(hwnd)
+        return ok
+
+    def _present_frame(self, composite, x=None, y=None, alpha=255):
+        if getattr(self, "_closing", False) or not self.window or not self.window.winfo_exists():
+            return False
+        hwnd = getattr(self, "top_hwnd", None) or user32.GetAncestor(self.window.winfo_id(), 2) or self.window.winfo_id()
+        px = self.win_x if x is None else x
+        py = self.win_y if y is None else y
+        if update_layered_pil(hwnd, px, py, composite, alpha=alpha):
+            self._reveal_layered_window(hwnd)
+            return True
+        if not getattr(self, "_revealed_once", False):
+            self._revealed_once = True
+            if not getattr(self, "_start_hidden", False):
+                try:
+                    self.window.deiconify()
+                except Exception:
+                    pass
+        final_img = flatten_pil_for_colorkey(composite, (1, 2, 3))
+        self.photo_ref = ImageTk.PhotoImage(final_img)
+        self.canvas.delete("all")
+        self.canvas.create_image(0, 0, anchor=tk.NW, image=self.photo_ref)
+        return False
+
+    def _render(self, alpha_mult=1.0, rise=0):
+        if getattr(self, "_closing", False) or not self.window or not self.window.winfo_exists():
+            return
+        composite = self._compose_frame(alpha_mult=alpha_mult, rise=rise)
+        self._present_frame(composite)
 
     def _on_motion(self, event):
         x, y = event.x, event.y
@@ -665,15 +836,18 @@ class GroupFlyout:
         if new_hover != self.hovered_idx or new_action != self.hovered_action:
             self.hovered_idx = new_hover
             self.hovered_action = new_action
-            self._render()
+            if not getattr(self, "_open_anim_job", None):
+                self._render()
 
     def _on_leave(self, event):
         if self.hovered_idx != -1 or self.hovered_action is not None:
             self.hovered_idx = -1
             self.hovered_action = None
-            self._render()
+            if not getattr(self, "_open_anim_job", None):
+                self._render()
 
     def _on_press(self, event):
+        self._stop_open_animation(render_final=True)
         x, y = event.x, event.y
         self.press_x = x
         self.press_y = y
@@ -786,6 +960,7 @@ class GroupFlyout:
         self._render()
 
     def _on_right_click(self, event):
+        self._stop_open_animation(render_final=True)
         x, y = event.x, event.y
         clicked_child = None
         for x1, y1, x2, y2, child in self.item_boxes:
@@ -858,6 +1033,32 @@ class GroupFlyout:
             sec_folder.add_command("Restaurar icono original de la carpeta", self._restore_group_icon)
         sec_folder.add_command("Cambiar nombre de la carpeta...", self._rename_group)
         sec_folder.add_command("Desagrupar todos los elementos", self._unpack_group)
+
+        if self.config_mgr is not None:
+            cur_op = round(self._bg_opacity(), 2)
+            sec_op = menu.add_section("Transparencia de carpeta", expanded=False)
+            for pct, val in (("Muy Transparente (20%)", 0.20), ("Cristal Suave (50%)", 0.50), ("Equilibrado (75%)", 0.75), ("Estándar (92%)", 0.92), ("Sólido (100%)", 1.00)):
+                sec_op.add_command(pct, lambda v=val: self._set_bg_opacity(v), checked=(abs(cur_op - val) < 0.08))
+
+            cur_anim = self._open_animation_style()
+            sec_anim = menu.add_section("Animación al desplegar", expanded=False)
+            for a_key, a_lbl in (
+                ("elevacion", "Elevación Seda (Ultra Fluida)"),
+                ("despliegue", "Despliegue Elástico"),
+                ("rebote_suave", "Rebote Elástico"),
+                ("zoom_suave", "Zoom Pop"),
+                ("cascada", "Cascada de Iconos"),
+                ("cortina", "Cortina Desplegable"),
+                ("energia", "Destello Cristal"),
+                ("pulso_borde", "Pulso Luminoso"),
+                ("ninguno", "Sin Animación"),
+            ):
+                sec_anim.add_command(a_lbl, lambda k=a_key: self._set_open_animation(k), checked=(cur_anim == a_key))
+
+            cur_spd = round(self._open_animation_speed(), 1)
+            sec_spd = menu.add_section("Rapidez de animación", expanded=False)
+            for s_val, s_lbl in ((0.5, "Lenta (0.5x)"), (0.8, "Suave (0.8x)"), (1.0, "Normal (1.0x)"), (1.5, "Rápida (1.5x)"), (2.2, "Muy Rápida (2.2x)")):
+                sec_spd.add_command(s_lbl, lambda v=s_val: self._set_open_anim_speed(v), checked=(abs(cur_spd - s_val) < 0.15))
 
         sec_win = menu.add_section("Añadir acción de Windows", expanded=False)
         win_actions = [
@@ -1085,12 +1286,32 @@ class GroupFlyout:
         if self.on_group_modified:
             self.on_group_modified("ungroup", self.group_item.get("id"))
 
+    def _set_bg_opacity(self, value):
+        if self.config_mgr is None:
+            return
+        self.config_mgr.set("appearance", "folder_bg_opacity", round(max(0.0, min(1.0, float(value))), 2))
+        self._bg_cache = None
+        self._render()
+
+    def _set_open_animation(self, style):
+        if self.config_mgr is None:
+            return
+        self.config_mgr.set("appearance", "folder_open_animation", style)
+        self._run_fade_in()
+
+    def _set_open_anim_speed(self, speed):
+        if self.config_mgr is None:
+            return
+        self.config_mgr.set("appearance", "folder_open_anim_speed", round(max(0.3, min(2.5, float(speed))), 1))
+        self._run_fade_in()
+
     def close(self, animate=True):
         if getattr(self, '_closing', False):
             if not animate:
                 self._finish_close()
             return
         self._closing = True
+        self._stop_open_animation(render_final=False)
         callback, self.on_close = self.on_close, None
         if callback:
             try:
@@ -1104,6 +1325,7 @@ class GroupFlyout:
             self._finish_close()
 
     def _finish_close(self):
+        self._stop_open_animation(render_final=False)
         if self._refresh_job:
             self.parent.after_cancel(self._refresh_job)
             self._refresh_job = None

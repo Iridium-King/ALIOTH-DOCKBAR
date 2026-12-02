@@ -138,7 +138,7 @@ class WindowTests(unittest.TestCase):
         self.assertGreater(live['screen_w'], 0)
         self.assertGreater(live['screen_h'], 0)
         self.assertGreaterEqual(live['dpi_scale'], 1.0)
-        self.assertEqual(APP_VERSION, '2.1.0')
+        self.assertEqual(APP_VERSION, '2.2.0')
 
     def test_todo_task_and_notebooks_modals_fit_and_resize(self):
         widgets = DesktopWidgetManager(self.root, self.manager)
@@ -198,6 +198,213 @@ class WindowTests(unittest.TestCase):
 
         todo._close_modal()
         self.pump(.3)
+
+    def test_folder_bg_opacity_controls_card_alpha_and_keeps_hit_test_floor(self):
+        self.manager.set('appearance', 'folder_open_animation', 'ninguno')
+        self.manager.set('appearance', 'folder_bg_opacity', 0.25)
+        folder = GroupFlyout(
+            self.root,
+            {'id': 'grp_op', 'name': 'Apps', 'items': [{'id': 'c1', 'name': 'Uno', 'target': ''}]},
+            (10, 10, 60, 60),
+            config_mgr=self.manager,
+        )
+        self.addCleanup(lambda: folder.close(animate=False))
+        self.pump()
+        bg_low = folder._build_background()
+        center_a_low = bg_low.getpixel((bg_low.width // 2, bg_low.height // 2))[3]
+        self.assertGreaterEqual(center_a_low, 50)
+        self.assertLessEqual(center_a_low, 80)
+
+        self.manager.set('appearance', 'folder_bg_opacity', 0.0)
+        folder.refresh_style()
+        bg_zero = folder._build_background()
+        center_a_zero = bg_zero.getpixel((bg_zero.width // 2, bg_zero.height // 2))[3]
+        self.assertEqual(center_a_zero, 4)
+
+        self.manager.set('appearance', 'folder_bg_opacity', 0.95)
+        folder.refresh_style()
+        bg_high = folder._build_background()
+        center_a_high = bg_high.getpixel((bg_high.width // 2, bg_high.height // 2))[3]
+        self.assertGreaterEqual(center_a_high, 235)
+
+    def test_folder_open_animations_complete_and_release_buffers(self):
+        for style in ('elevacion', 'despliegue', 'rebote_suave', 'zoom_suave', 'cascada', 'cortina', 'energia', 'pulso_borde', 'ninguno'):
+            with self.subTest(style=style):
+                self.manager.set('appearance', 'folder_open_animation', style)
+                self.manager.set('appearance', 'folder_open_anim_speed', 1.4)
+                folder = GroupFlyout(
+                    self.root,
+                    {
+                        'id': f'grp_{style}',
+                        'name': 'Apps',
+                        'items': [
+                            {'id': 'c1', 'name': 'Uno', 'target': ''},
+                            {'id': 'c2', 'name': 'Dos', 'target': ''},
+                        ],
+                    },
+                    (10, 10, 60, 60),
+                    config_mgr=self.manager,
+                )
+                if style != 'ninguno':
+                    self.assertIsNotNone(folder._open_anim_job)
+                self.pump(.38)
+                self.assertIsNone(folder._open_anim_job)
+                self.assertIsNone(folder._anim_snapshot)
+                self.assertTrue(folder.window.winfo_exists())
+                handle = folder.top_hwnd
+                folder.close(animate=False)
+                self.assertIsNone(folder.window)
+                self.assertNotIn(handle, _surface_cache)
+                self.assertFalse(self.root.tk.call('after', 'info'))
+
+    def test_folder_animation_speed_and_frame0_timing(self):
+        self.manager.set('appearance', 'folder_open_animation', 'zoom_suave')
+        self.manager.set('appearance', 'folder_open_anim_speed', 0.5)
+        folder = GroupFlyout(
+            self.root,
+            {'id': 'grp_spd', 'name': 'Apps', 'items': [{'id': 'c1', 'name': 'Uno', 'target': ''}]},
+            (10, 10, 60, 60),
+            config_mgr=self.manager,
+        )
+        self.addCleanup(lambda: folder.close(animate=False))
+        # Immediately after creation, animation MUST be active (never skipped on frame 0)
+        self.assertIsNotNone(folder._open_anim_job)
+        self.pump(.22)
+        # At 0.5x speed (0.60s duration), animation must still be running at 0.22s
+        self.assertIsNotNone(folder._open_anim_job)
+        self.pump(.50)
+        self.assertIsNone(folder._open_anim_job)
+        self.assertIsNone(folder._anim_snapshot)
+
+    def test_widget_manager_dock_lift_promotes_and_restores_pinned_widgets(self):
+        import desktop_widgets as dw
+        widgets = DesktopWidgetManager(self.root, self.manager)
+        self.addCleanup(widgets.close)
+        todo = widgets.widgets['todo_list']
+        todo.show()
+        self.pump()
+        hwnd = todo.top_hwnd
+        self.manager.set('general', 'show_widgets_on_dock_hover', True)
+        with patch.object(dw, 'find_lowest_app_above_desktop', return_value=(456, 0)):
+            widgets.set_dock_lift(True)
+            self.assertTrue(widgets.dock_lift_active)
+            self.assertEqual(todo._last_z_state, ('dock_lift_top', 0))
+            self.assertTrue(dw.user32.GetWindowLongW(hwnd, -20) & 0x00000008)
+            widgets.set_dock_lift(False)
+            self.assertFalse(widgets.dock_lift_active)
+            self.assertEqual(todo._last_z_state, ('below_app', 456))
+
+    def test_custom_launcher_uses_folder_open_animations(self):
+        import app_launcher
+        from PIL import Image
+        saved_catalog = app_launcher._CATALOG_CACHE, app_launcher._CATALOG_TS
+        saved_thumbs = app_launcher._THUMB_CACHE.copy()
+        sample_app = {'name': 'Demo', 'target': 'demo.exe', 'args': '', 'icon_src': ''}
+        app_launcher._CATALOG_CACHE = [sample_app]
+        app_launcher._THUMB_CACHE[('Demo', 'demo.exe')] = Image.new('RGBA', (50, 50), (50, 120, 200, 255))
+
+        def _restore():
+            app_launcher._CATALOG_CACHE, app_launcher._CATALOG_TS = saved_catalog
+            app_launcher._THUMB_CACHE.clear()
+            app_launcher._THUMB_CACHE.update(saved_thumbs)
+
+        self.addCleanup(_restore)
+        with patch.object(app_launcher, 'warm_launcher_cache', new=lambda **_kw: None):
+            for style in ('elevacion', 'despliegue', 'rebote_suave', 'zoom_suave', 'cascada', 'cortina', 'energia', 'pulso_borde', 'ninguno'):
+                with self.subTest(style=style):
+                    self.manager.set('appearance', 'folder_open_animation', style)
+                    self.manager.set('appearance', 'folder_open_anim_speed', 1.6)
+                    launcher = app_launcher.CustomAppLauncher(
+                        self.root,
+                        dock_pos='bottom',
+                        anchor_x=200,
+                        anchor_y=700,
+                        config_mgr=self.manager,
+                        activate_on_open=False,
+                    )
+                    self.assertTrue(launcher.opened_by_hover)
+                    if style == 'ninguno':
+                        bg = launcher._build_bg()
+                        r, g, b, _a = bg.getpixel((launcher.CARD_W // 2, 18))
+                        self.assertGreaterEqual(r, 140)
+                        self.assertGreaterEqual(g, 140)
+                        self.assertGreaterEqual(b, 140)
+                        self.assertLessEqual(abs(r - b), 30)
+                    if style != 'ninguno':
+                        self.assertIsNotNone(launcher._open_anim_job)
+                    self.pump(.34)
+                    self.assertIsNone(launcher._open_anim_job)
+                    self.assertIsNone(launcher._anim_snapshot)
+                    self.assertTrue(launcher.window.winfo_exists())
+                    handle = launcher.top_hwnd
+                    launcher.close(animate=False)
+                    self.assertIsNone(launcher.window)
+                    self.assertNotIn(handle, _surface_cache)
+                    self.assertFalse(self.root.tk.call('after', 'info'))
+
+    def test_wave_across_separator_and_clock_keeps_positions_stable(self):
+        from dock_window import DockWindow
+        self.manager.set('general', 'media_capsule_enabled', False)
+        self.manager.set('appearance', 'base_icon_size', 48)
+        self.manager.set('appearance', 'icon_spacing', 10)
+        self.manager.set('appearance', 'max_zoom', 1.7)
+        self.manager.set('appearance', 'wave_radius', 140)
+        items = [{'id': f'app_{i}', 'type': 'app', 'name': f'App {i}', 'target': ''} for i in range(6)]
+        items.append({'id': 'sep_1', 'type': 'separator'})
+        items.extend({'id': f'app_r_{i}', 'type': 'app', 'name': f'AppR {i}', 'target': ''} for i in range(4))
+        items.append({'id': 'clk_1', 'type': 'clock', 'name': 'Reloj'})
+        self.manager.set_items(items)
+        with patch.object(DockWindow, '_collect_open_windows', return_value=(set(), [], [])):
+            dock = DockWindow(self.manager)
+        self.addCleanup(dock.close)
+        dock.is_revealed = True
+        dock.mouse_inside_dock = True
+        dock._wave_hover_blend = 1.0
+        dock._pill_hover_blend = 1.0
+        dock._render_composite_dock()
+
+        # Sweep from normal icons across the separator: total zoomed width must remain constant (zero tremble)
+        sep_idx = 6
+        left_cx = (dock.item_rects[4][0] + dock.item_rects[4][2]) * 0.5
+        sep_cx = (dock.item_rects[sep_idx][0] + dock.item_rects[sep_idx][2]) * 0.5
+        dock._calculate_wave(left_cx, hover_blend=1.0)
+        sum_normal = sum(dock.target_sizes[i] * dock._item_aspect(dock.items[i]) for i in range(len(dock.items)))
+        dock._calculate_wave(sep_cx, hover_blend=1.0)
+        sum_sep = sum(dock.target_sizes[i] * dock._item_aspect(dock.items[i]) for i in range(len(dock.items)))
+        self.assertAlmostEqual(sum_normal, sum_sep, delta=0.5)
+
+        # Hovering the rightmost clock must NOT pull far-left icons rightward
+        dock._wave_cursor_x = left_cx
+        dock._calculate_wave(left_cx, hover_blend=1.0)
+        dock.current_sizes = list(dock.target_sizes)
+        dock._render_composite_dock()
+        first_icon_x_on_normal = dock.item_rects[0][0]
+
+        clk_cx = (dock.item_rects[-1][0] + dock.item_rects[-1][2]) * 0.5
+        dock._wave_cursor_x = clk_cx
+        dock._calculate_wave(clk_cx, hover_blend=1.0)
+        dock.current_sizes = list(dock.target_sizes)
+        dock._render_composite_dock()
+        first_icon_x_on_clock = dock.item_rects[0][0]
+        self.assertLessEqual(abs(first_icon_x_on_normal - first_icon_x_on_clock), 1)
+
+    def test_normalize_icon_visual_size_preserves_translucent_liquid_glass_icons(self):
+        import icon_extractor
+        from PIL import Image, ImageDraw
+        # Simulate a 128x128 Liquid Glass icon: translucent body (alpha=110) + opaque top-left highlight (alpha=240)
+        im = Image.new('RGBA', (128, 128), (0, 0, 0, 0))
+        d = ImageDraw.Draw(im, 'RGBA')
+        d.rounded_rectangle([6, 6, 122, 122], radius=28, fill=(220, 235, 245, 110))
+        d.arc([10, 10, 58, 68], start=180, end=270, fill=(255, 255, 255, 240), width=4)
+
+        norm = icon_extractor.normalize_icon_visual_size(im, normalize=True, fill_ratio=0.90, scale_mult=1.0)
+        bbox = norm.getchannel('A').point(lambda a: 255 if a >= 64 else 0).getbbox()
+        self.assertIsNotNone(bbox)
+        # Must remain centered and full-sized (~115px), NOT zoomed & cropped to the top-left corner
+        self.assertGreaterEqual(bbox[2] - bbox[0], 105)
+        self.assertGreaterEqual(bbox[3] - bbox[1], 105)
+        self.assertAlmostEqual((bbox[0] + bbox[2]) * 0.5, 64.0, delta=3.0)
+        self.assertAlmostEqual((bbox[1] + bbox[3]) * 0.5, 64.0, delta=3.0)
 
 
 if __name__ == '__main__':

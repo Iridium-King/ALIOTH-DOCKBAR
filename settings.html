@@ -102,25 +102,25 @@
       margin-top: 1px;
     }
 
-    .status-badge {
+    .keep-open-toggle {
       font-size: 12px;
-      padding: 5px 11px;
+      font-weight: 600;
+      padding: 5px 10px 5px 14px;
       border-radius: 20px;
-      background: rgba(16, 185, 129, 0.14);
-      color: var(--success);
-      border: 1px solid rgba(16, 185, 129, 0.28);
-      display: flex;
+      background: rgba(255, 255, 255, 0.05);
+      color: var(--text-muted);
+      border: 1px solid var(--card-border);
+      display: inline-flex;
       align-items: center;
-      gap: 6px;
+      gap: 9px;
+      transition: all 0.2s ease;
+      user-select: none;
     }
 
-    .status-badge::before {
-      content: '';
-      width: 7px;
-      height: 7px;
-      border-radius: 50%;
-      background: var(--success);
-      box-shadow: 0 0 8px var(--success);
+    .keep-open-toggle.active {
+      background: rgba(16, 185, 129, 0.14);
+      color: var(--success);
+      border-color: rgba(16, 185, 129, 0.34);
     }
 
     .nav-tabs {
@@ -1222,7 +1222,13 @@
         <p>Personalización visual y funcional en tiempo real</p>
       </div>
     </div>
-    <div class="status-badge" id="live-indicator">Sincronizado en Vivo</div>
+    <div class="keep-open-toggle" id="keep-open-pill" title="Activado: mantiene abierta la ventana de configuración al interactuar con el Dockbar para probar cambios. Desactivado: se cierra automáticamente al hacer clic en el Dockbar.">
+      <span id="keep-open-label">Mantener abierta</span>
+      <label class="switch" style="transform:scale(0.86); transform-origin:right center;">
+        <input type="checkbox" id="settings_keep_open" onchange="setKeepSettingsOpen(this.checked)">
+        <span class="slider"></span>
+      </label>
+    </div>
   </header>
 
   <nav class="nav-tabs">
@@ -1309,6 +1315,16 @@
               </div>
               <label class="switch">
                 <input type="checkbox" id="autohide" onchange="updateSetting('general', 'autohide', this.checked)">
+                <span class="slider"></span>
+              </label>
+            </div>
+            <div class="setting-row">
+              <div class="setting-info">
+                <span class="setting-label">Mostrar Widgets al Activar la Dockbar con el Mouse</span>
+                <span class="setting-desc">Trae al frente los widgets de escritorio habilitados cuando pasas el cursor sobre la Dockbar (desactívalo para verlos solo en el escritorio)</span>
+              </div>
+              <label class="switch">
+                <input type="checkbox" id="show_widgets_on_dock_hover" onchange="setWidgetsOnDockHover(this.checked)">
                 <span class="slider"></span>
               </label>
             </div>
@@ -1905,13 +1921,50 @@
           <div class="card-title">
             <span class="card-head-left">
               <svg class="ico ico-accent" viewBox="0 0 24 24"><path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"/></svg>
-              Carpetas Desplegables (Iconos y Etiquetas)
+              Carpetas Desplegables (Fondo, Animación, Iconos y Etiquetas)
             </span>
             <span class="card-head-right">
               <svg class="ico collapse-chevron" viewBox="0 0 24 24"><polyline points="6 9 12 15 18 9"/></svg>
             </span>
           </div>
           <div class="card-body">
+          <div class="setting-row">
+            <div class="setting-info">
+              <span class="setting-label">Transparencia / Opacidad del Fondo de Carpetas</span>
+              <span class="setting-desc">Controla qué tan transparente u opaco se ve el panel de fondo al abrir una carpeta (los iconos permanecen 100% nítidos)</span>
+            </div>
+            <div class="slider-container">
+              <input type="range" id="folder_bg_opacity" min="0" max="1" step="0.02" value="0.92" oninput="updateSetting('appearance', 'folder_bg_opacity', parseFloat(this.value)); updateLabel('lbl-folder-bg-op', Math.round(this.value * 100) + '%')">
+              <span class="slider-val" id="lbl-folder-bg-op">92%</span>
+            </div>
+          </div>
+          <div class="setting-row">
+            <div class="setting-info">
+              <span class="setting-label">Animación al Desplegar Carpetas</span>
+              <span class="setting-desc">Elige el efecto visual al abrir o desplegar automáticamente una carpeta</span>
+            </div>
+            <select class="select-input" id="folder_open_animation" onchange="updateSetting('appearance', 'folder_open_animation', this.value)">
+              <option value="elevacion">Elevación Seda (Ultra Fluida)</option>
+              <option value="despliegue">Despliegue Elástico (Recomendado)</option>
+              <option value="rebote_suave">Rebote Elástico</option>
+              <option value="zoom_suave">Zoom Pop Suave</option>
+              <option value="cascada">Cascada de Iconos</option>
+              <option value="cortina">Cortina Desplegable</option>
+              <option value="energia">Destello Cristal</option>
+              <option value="pulso_borde">Pulso Luminoso</option>
+              <option value="ninguno">Sin Animación</option>
+            </select>
+          </div>
+          <div class="setting-row">
+            <div class="setting-info">
+              <span class="setting-label">Rapidez de Animación de Carpetas</span>
+              <span class="setting-desc">Ajusta qué tan lenta o rápida se reproduce la animación al abrir carpetas</span>
+            </div>
+            <div class="slider-container">
+              <input type="range" id="folder_open_anim_speed" min="0.3" max="2.5" step="0.1" value="1.0" oninput="updateSetting('appearance', 'folder_open_anim_speed', parseFloat(this.value)); updateLabel('lbl-folder-anim-speed', parseFloat(this.value).toFixed(1) + 'x')">
+              <span class="slider-val" id="lbl-folder-anim-speed">1.0x</span>
+            </div>
+          </div>
           <div class="setting-row">
             <div class="setting-info">
               <span class="setting-label">Tamaño de Iconos en Carpetas</span>
@@ -2037,6 +2090,19 @@
       <div id="tab-widgets" class="tab-content">
         <div class="widget-toolbar">
           <span style="font-size:12px; color:var(--text-muted);">Pasa el cursor sobre cualquier sección para previsualizarla o haz clic en cualquier parte dentro de ella para dejarla desplegada. Para redimensionar un widget, arrastra sus 8 puntos en el escritorio.</span>
+        </div>
+
+        <div class="card" style="padding:12px 16px; margin-bottom:12px;">
+          <div class="setting-row" style="border-bottom:none; padding:2px 0;">
+            <div class="setting-info">
+              <span class="setting-label">Mostrar Widgets al Activar la Dockbar con el Mouse</span>
+              <span class="setting-desc">Si está activo, al pasar el cursor para revelar la Dockbar también aparecerán al frente tus widgets de escritorio habilitados</span>
+            </div>
+            <label class="switch">
+              <input type="checkbox" id="show_widgets_on_dock_hover_widgets" onchange="setWidgetsOnDockHover(this.checked)">
+              <span class="slider"></span>
+            </label>
+          </div>
         </div>
 
         <!-- 0. CÁPSULA MULTIMEDIA SOBRE DOCKBAR -->
@@ -2737,9 +2803,18 @@
           <svg class="ico ico-accent" viewBox="0 0 24 24"><rect x="3" y="3" width="18" height="18" rx="2"/><circle cx="8.5" cy="8.5" r="1.5"/><polyline points="21 15 16 10 5 21"/></svg>
           <span id="icon-modal-title">Colecciones de Iconos PNG</span>
         </h3>
-        <button class="btn-icon" onclick="closeIconModal()">
-          <svg class="ico" viewBox="0 0 24 24"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>
-        </button>
+        <div style="display:flex; align-items:center; gap:10px;">
+          <div class="keep-open-toggle" id="modal-keep-open-pill" title="Activado: mantiene abierta esta ventana al aplicar o restaurar iconos para seguir probando. Desactivado: se cierra al elegir un icono.">
+            <span>Mantener abierta</span>
+            <label class="switch" style="transform:scale(0.82); transform-origin:right center;">
+              <input type="checkbox" id="modal_settings_keep_open" onchange="setKeepSettingsOpen(this.checked)">
+              <span class="slider"></span>
+            </label>
+          </div>
+          <button class="btn-icon" onclick="closeIconModal()">
+            <svg class="ico" viewBox="0 0 24 24"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>
+          </button>
+        </div>
       </div>
       <div id="icon-suggestions-wrap" style="display:none;">
         <div class="suggestions-label" id="icon-suggestions-label">Sugerencias recomendadas</div>
@@ -3074,6 +3149,28 @@
     }
 
     let _autoExpandCards = (localStorage.getItem('alioth_auto_expand_cards') !== '0');
+    let _keepSettingsOpen = (localStorage.getItem('alioth_settings_keep_open') === '1');
+
+    function _syncKeepOpenUI(enabled) {
+      _keepSettingsOpen = !!enabled;
+      try { localStorage.setItem('alioth_settings_keep_open', _keepSettingsOpen ? '1' : '0'); } catch (e) {}
+      const cb = document.getElementById('settings_keep_open');
+      if (cb) cb.checked = _keepSettingsOpen;
+      const pill = document.getElementById('keep-open-pill');
+      if (pill) pill.classList.toggle('active', _keepSettingsOpen);
+      const mcb = document.getElementById('modal_settings_keep_open');
+      if (mcb) mcb.checked = _keepSettingsOpen;
+      const mpill = document.getElementById('modal-keep-open-pill');
+      if (mpill) mpill.classList.toggle('active', _keepSettingsOpen);
+    }
+
+    function setKeepSettingsOpen(enabled) {
+      _syncKeepOpenUI(enabled);
+      if (currentConfig && currentConfig.general) {
+        currentConfig.general.settings_keep_open = _keepSettingsOpen;
+      }
+      updateSetting('general', 'settings_keep_open', _keepSettingsOpen);
+    }
 
     function _syncAutoExpandUI(enabled) {
       _autoExpandCards = !!enabled;
@@ -3093,6 +3190,7 @@
       if (_hoverCardsInitialized) return;
       _hoverCardsInitialized = true;
       _syncAutoExpandUI(_autoExpandCards);
+      _syncKeepOpenUI(_keepSettingsOpen);
       document.querySelectorAll('.card.collapsible').forEach(card => {
         card.classList.remove('expanded', 'pinned');
         const headRight = card.querySelector(':scope > .card-title .card-head-right');
@@ -3711,6 +3809,11 @@
         el.classList.toggle('selected', el.getAttribute('data-pos') === pos);
       });
       document.getElementById('autohide').checked = gen.autohide !== false;
+      const showWidgetsHover = !!gen.show_widgets_on_dock_hover;
+      const wHoverEl = document.getElementById('show_widgets_on_dock_hover');
+      if (wHoverEl) wHoverEl.checked = showWidgetsHover;
+      const wHoverWEl = document.getElementById('show_widgets_on_dock_hover_widgets');
+      if (wHoverWEl) wHoverWEl.checked = showWidgetsHover;
       const openWinEl = document.getElementById('show_open_windows');
       if (openWinEl) openWinEl.checked = !!gen.show_open_windows;
       const owPos = gen.open_windows_position || 'right';
@@ -3725,6 +3828,11 @@
       });
       if (typeof gen.settings_auto_expand_cards === 'boolean') {
         _syncAutoExpandUI(gen.settings_auto_expand_cards);
+      }
+      if (typeof gen.settings_keep_open === 'boolean') {
+        _syncKeepOpenUI(gen.settings_keep_open);
+      } else {
+        _syncKeepOpenUI(false);
       }
       renderLaunchpadCategoriesEditor(gen.launchpad_categories);
 
@@ -3983,6 +4091,16 @@
       updateLabel('lbl-label-op', Math.round(parseFloat(lBgOp) * 100) + '%');
 
       // Folder icons & shortcut labels
+      const fBgOp = app.folder_bg_opacity ?? 0.92;
+      const fBgOpEl = document.getElementById('folder_bg_opacity');
+      if (fBgOpEl) fBgOpEl.value = fBgOp;
+      updateLabel('lbl-folder-bg-op', Math.round(parseFloat(fBgOp) * 100) + '%');
+      const fOpenAnim = document.getElementById('folder_open_animation');
+      if (fOpenAnim) fOpenAnim.value = app.folder_open_animation || 'despliegue';
+      const fAnimSpd = app.folder_open_anim_speed ?? 1.0;
+      const fAnimSpdEl = document.getElementById('folder_open_anim_speed');
+      if (fAnimSpdEl) fAnimSpdEl.value = fAnimSpd;
+      updateLabel('lbl-folder-anim-speed', parseFloat(fAnimSpd).toFixed(1) + 'x');
       const fIconSz = app.folder_icon_size ?? 56;
       const fIconEl = document.getElementById('folder_icon_size');
       if (fIconEl) fIconEl.value = fIconSz;
@@ -4255,6 +4373,16 @@
           body: JSON.stringify({[section]: {[key]: value}})
         });
       } catch (e) { console.error(e); }
+    }
+
+    function setWidgetsOnDockHover(val) {
+      const checked = !!val;
+      const el1 = document.getElementById('show_widgets_on_dock_hover');
+      if (el1) el1.checked = checked;
+      const el2 = document.getElementById('show_widgets_on_dock_hover_widgets');
+      if (el2) el2.checked = checked;
+      if (currentConfig && currentConfig.general) currentConfig.general.show_widgets_on_dock_hover = checked;
+      updateSetting('general', 'show_widgets_on_dock_hover', checked);
     }
 
     async function updateWidget(wId, settings) {
@@ -4848,6 +4976,7 @@
         if (children[editingChildIdx]) item = children[editingChildIdx];
       }
       document.getElementById('icon-modal-title').innerText = `Elegir Icono — ${item.name || 'Elemento'}`;
+      _syncKeepOpenUI(_keepSettingsOpen);
       document.getElementById('icon-pack-modal').classList.add('open');
       if (!iconPacksCache) {
         const res = await fetch('/api/icon_packs');
@@ -5048,7 +5177,9 @@
       if (editingItemIdx === null) return;
       const idx = editingItemIdx;
       const cIdx = editingChildIdx;
-      closeIconModal();
+      if (!_keepSettingsOpen) {
+        closeIconModal();
+      }
       const bodyObj = {index: idx, icon_path: iconPath};
       if (cIdx !== null) bodyObj.child_index = cIdx;
       const res = await fetch('/api/set_item_icon', {
@@ -5057,7 +5188,10 @@
         body: JSON.stringify(bodyObj)
       });
       const updated = await res.json();
-      if (updated.items) renderItems(updated.items);
+      if (updated.items) {
+        if (currentConfig) currentConfig.items = updated.items;
+        renderItems(updated.items);
+      }
     }
 
     async function pickCustomIconFile() {
@@ -5087,7 +5221,9 @@
       if (editingItemIdx === null) return;
       const idx = editingItemIdx;
       const cIdx = editingChildIdx;
-      closeIconModal();
+      if (!_keepSettingsOpen) {
+        closeIconModal();
+      }
       await resetItemIcon(idx, cIdx);
     }
 

@@ -910,12 +910,23 @@ def normalize_icon_visual_size(pil_img, normalize=True, fill_ratio=0.90, scale_m
             return im
 
         alpha = im.getchannel("A")
-        # Measure the solid visible icon core (ignoring faint drop shadows/glows with alpha < 165)
-        core_bbox = alpha.point(lambda a: 255 if a >= 165 else 0).getbbox()
-        if not core_bbox:
-            core_bbox = alpha.point(lambda a: 255 if a > 24 else 0).getbbox()
+        vis_bbox = alpha.point(lambda a: 255 if a > 24 else 0).getbbox()
+        mid_bbox = alpha.point(lambda a: 255 if a >= 64 else 0).getbbox()
+        solid_bbox = alpha.point(lambda a: 255 if a >= 165 else 0).getbbox()
+
+        core_bbox = solid_bbox or mid_bbox or vis_bbox
         if not core_bbox:
             return im
+
+        # For translucent / Liquid Glass icons, solid highlights (alpha >= 165) can cover only
+        # a corner sheen while the glass body (alpha >= 64) spans the full icon artwork.
+        if mid_bbox and solid_bbox:
+            sw = max(1, solid_bbox[2] - solid_bbox[0])
+            sh = max(1, solid_bbox[3] - solid_bbox[1])
+            mw = max(1, mid_bbox[2] - mid_bbox[0])
+            mh = max(1, mid_bbox[3] - mid_bbox[1])
+            if mw > sw * 1.15 or mh > sh * 1.15:
+                core_bbox = mid_bbox
 
         cx1, cy1, cx2, cy2 = core_bbox
         core_w = max(1, cx2 - cx1)
@@ -923,18 +934,21 @@ def normalize_icon_visual_size(pil_img, normalize=True, fill_ratio=0.90, scale_m
         core_cx = (cx1 + cx2) * 0.5
         core_cy = (cy1 + cy2) * 0.5
 
+        vx1, vy1, vx2, vy2 = vis_bbox or core_bbox
+        vis_w = max(core_w, vx2 - vx1)
+        vis_h = max(core_h, vy2 - vy1)
+
         if normalize:
             target_h = h * max(0.55, min(0.96, float(fill_ratio))) * scale_mult
-            # Match visual height so icons align cleanly along horizontal dock guides,
-            # clamping only if width would exceed the horizontal canvas margin
+            # Match visual height while never cropping visible translucent artwork beyond the canvas
             ratio = target_h / float(core_h)
-            max_w_ratio = (w - 4.0) / float(core_w)
-            max_h_ratio = (h - 4.0) / float(core_h)
+            max_w_ratio = (w - 4.0) / float(vis_w)
+            max_h_ratio = (h - 4.0) / float(vis_h)
             ratio = min(ratio, max_w_ratio, max_h_ratio)
         else:
             ratio = scale_mult
-            max_w_ratio = (w - 4.0) / float(core_w)
-            max_h_ratio = (h - 4.0) / float(core_h)
+            max_w_ratio = (w - 4.0) / float(vis_w)
+            max_h_ratio = (h - 4.0) / float(vis_h)
             ratio = min(ratio, max_w_ratio, max_h_ratio)
 
         # Resize the full artwork (keeping soft shadows/antialiased edges intact!)

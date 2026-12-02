@@ -117,6 +117,14 @@ def run_dock():
 
     dock = DockWindow(config_mgr, on_open_settings=open_settings)
     dock_ref[0] = dock
+    dock._widget_lift_cb = lambda active: (
+        widgets_ref[0].set_dock_lift(active, dock_hwnd=dock.hwnd)
+        if (widgets_ref[0] and widgets_ref[0].active) else None
+    )
+    dock._widget_state_cb = lambda x, y: (
+        widgets_ref[0].get_interaction_state(x, y)
+        if (widgets_ref[0] and widgets_ref[0].active) else (False, False)
+    )
     def _before_close():
         _stop_widgets()
         if ui_job[0]:
