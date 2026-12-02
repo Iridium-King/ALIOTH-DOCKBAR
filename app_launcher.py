@@ -30,6 +30,7 @@ from window_utils import (
     alpha_ellipse,
     alpha_line,
     flatten_pil_for_colorkey,
+    force_window_foreground,
     release_layered_surface,
     resolve_styled_font,
     set_tool_window,
@@ -224,6 +225,7 @@ class CustomAppLauncher:
         self.search_var = tk.StringVar(master=parent)
         self._search_trace = None
         self._focus_job = None
+        self._focus_job2 = None
         self._open_anim_job = None
         self._anim_snapshot = None
         self._revealed_once = False
@@ -295,7 +297,7 @@ class CustomAppLauncher:
             self.window,
             owner_hwnd=self.parent.winfo_id(),
             layered=True,
-            no_activate=(not self.activate_on_open),
+            no_activate=False,
         )
 
         sw = self.parent.winfo_screenwidth()
@@ -354,6 +356,8 @@ class CustomAppLauncher:
         self.canvas.bind("<MouseWheel>", self._on_scroll)
         self.window.bind("<MouseWheel>", self._on_scroll)
         self.window.bind("<Escape>", lambda _e: self.close())
+        self.window.bind("<Key>", self._on_fallback_key)
+        self.canvas.bind("<Key>", self._on_fallback_key)
         self.window.bind("<Destroy>", self._on_window_destroy)
         self.search_entry.bind("<Escape>", lambda _e: self.close())
         self.search_entry.bind("<Return>", lambda _e: self._launch_first())
@@ -362,34 +366,63 @@ class CustomAppLauncher:
 
         self.window.update_idletasks()
         self._run_open_animation()
-        if self.activate_on_open:
-            self._focus_job = self.window.after(25, self._focus_search_now)
+        self._focus_job = self.window.after(25, self._focus_search_now)
+        self._focus_job2 = self.window.after(90, self._focus_search_now)
         self._poll_outside_click()
         self._blink_caret()
 
     def _focus_search_now(self):
-        self._focus_job = None
-        if self._closed or not self.window or not self.window.winfo_exists():
+        if self._closed or getattr(self, "_closing", False) or not self.window or not self.window.winfo_exists():
             return
+        force_window_foreground(self.window, self.top_hwnd, self.search_entry)
         try:
-            self.window.focus_force()
-            if self.search_entry:
-                self.search_entry.focus_set()
+            if self.search_entry and self.search_entry.winfo_exists():
+                self.search_entry.icursor(tk.END)
+            self._caret_visible = True
         except Exception:
             pass
+
+    def _on_fallback_key(self, event):
+        """Routes any keystroke received by the launcher window straight into search_entry."""
+        if self._closed or not self.search_entry or not self.search_entry.winfo_exists():
+            return
+        try:
+            if self.window and self.window.focus_get() == self.search_entry:
+                return
+        except Exception:
+            pass
+        keysym = getattr(event, "keysym", "")
+        if keysym == "Return":
+            self._launch_first()
+            return "break"
+        if keysym == "BackSpace":
+            self._stop_open_animation(render_final=False)
+            self._focus_search_now()
+            cur = self.search_var.get() or ""
+            if cur:
+                self.search_var.set(cur[:-1])
+                try:
+                    self.search_entry.icursor(tk.END)
+                except Exception:
+                    pass
+            return "break"
+        ch = getattr(event, "char", "")
+        if ch and ch.isprintable():
+            self._stop_open_animation(render_final=False)
+            self._focus_search_now()
+            try:
+                self.search_entry.insert(tk.END, ch)
+                self.search_entry.icursor(tk.END)
+            except Exception:
+                self.search_var.set((self.search_var.get() or "") + ch)
+            self._on_caret_activity()
+            return "break"
 
     def activate_for_typing(self):
         if self._closed or not self.window or not self.window.winfo_exists():
             return
         self.opened_by_hover = False
         self.activate_on_open = True
-        if self.top_hwnd:
-            try:
-                ex = user32.GetWindowLongW(self.top_hwnd, GWL_EXSTYLE)
-                if ex & WS_EX_NOACTIVATE:
-                    user32.SetWindowLongW(self.top_hwnd, GWL_EXSTYLE, ex & ~WS_EX_NOACTIVATE)
-            except Exception:
-                pass
         self._focus_search_now()
         self._on_caret_activity()
 
@@ -931,6 +964,7 @@ class CustomAppLauncher:
                 user32.SetWindowPos(hwnd, -1, 0, 0, 0, 0, 0x0001 | 0x0002 | 0x0010 | 0x0040)
             except Exception:
                 pass
+        self._focus_search_now()
 
     def _present_pos_alpha(self, x, y, alpha=255):
         if self._closed or getattr(self, "_closing", False) or not self.window or not self.window.winfo_exists():
@@ -1003,6 +1037,14 @@ class CustomAppLauncher:
                 pass
             self._open_anim_job = None
         self._anim_snapshot = None
+        for attr in ("_focus_job", "_focus_job2"):
+            job = getattr(self, attr, None)
+            if job and self.window:
+                try:
+                    self.window.after_cancel(job)
+                except Exception:
+                    pass
+                setattr(self, attr, None)
         for attr in ("_caret_job", "_check_job"):
             job = getattr(self, attr, None)
             if job and self.parent:
@@ -1020,9 +1062,16 @@ class CustomAppLauncher:
         self._stop_open_animation(render_final=False)
         if self.window:
             cancel_window_animation(self.window)
-            if self._focus_job:
-                self.window.after_cancel(self._focus_job)
+            for attr in ("_focus_job", "_focus_job2"):
+                job = getattr(self, attr, None)
+                if job:
+                    try:
+                        self.window.after_cancel(job)
+                    except Exception:
+                        pass
+                    setattr(self, attr, None)
         self._focus_job = None
+        self._focus_job2 = None
         if self.search_var is not None and self._search_trace:
             self.search_var.trace_remove("write", self._search_trace)
         self._search_trace = None

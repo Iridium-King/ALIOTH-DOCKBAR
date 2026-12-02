@@ -27,6 +27,7 @@ import app_launcher
 import icon_extractor
 from custom_menu import CustomMenu
 from window_utils import (
+    force_window_foreground,
     open_file_location,
     resolve_shortcut_target,
     resolve_styled_font,
@@ -36,25 +37,6 @@ from window_utils import (
 user32 = ctypes.windll.user32
 kernel32 = ctypes.windll.kernel32
 shell32 = ctypes.windll.shell32
-
-HWND_TOPMOST = ctypes.c_void_p(-1).value
-SWP_NOMOVE = 0x0002
-SWP_NOSIZE = 0x0001
-SWP_SHOWWINDOW = 0x0040
-
-# Proper 64-bit ctypes prototypes for safe focus acquisition
-user32.GetForegroundWindow.restype = wintypes.HWND
-user32.GetWindowThreadProcessId.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.DWORD)]
-user32.GetWindowThreadProcessId.restype = wintypes.DWORD
-user32.AttachThreadInput.argtypes = [wintypes.DWORD, wintypes.DWORD, wintypes.BOOL]
-user32.AttachThreadInput.restype = wintypes.BOOL
-user32.BringWindowToTop.argtypes = [wintypes.HWND]
-user32.BringWindowToTop.restype = wintypes.BOOL
-user32.SetForegroundWindow.argtypes = [wintypes.HWND]
-user32.SetForegroundWindow.restype = wintypes.BOOL
-user32.SetFocus.argtypes = [wintypes.HWND]
-user32.SetFocus.restype = wintypes.HWND
-kernel32.GetCurrentThreadId.restype = wintypes.DWORD
 
 # Persistent module-level caches (survive across Launchpad opens for instant <25ms reopen!)
 _PIL_ICON_CACHE = OrderedDict()   # icon_key -> 112x112 RGBA PIL.Image
@@ -75,48 +57,6 @@ BG_HEX = "#1d1e22"
 BG_RGB = (29, 30, 34)
 SEARCH_FILL_HEX = "#2b2d33"
 SEARCH_FILL_RGBA = (43, 45, 51, 255)
-
-
-def force_window_foreground(tk_win, top_hwnd, focus_widget=None):
-    """
-    Reliably grants Win32 foreground & keyboard focus to an overrideredirect tool window
-    even when invoked from a WS_EX_NOACTIVATE dockbar or a background WM_HOTKEY thread.
-    Uses standard Win32 AttachThreadInput (zero hooks).
-    """
-    if not tk_win or not tk_win.winfo_exists():
-        return
-    try:
-        hwnd = top_hwnd or user32.GetAncestor(tk_win.winfo_id(), 2) or tk_win.winfo_id()
-        fg_hwnd = user32.GetForegroundWindow()
-        cur_tid = kernel32.GetCurrentThreadId()
-        fg_tid = user32.GetWindowThreadProcessId(fg_hwnd, None) if fg_hwnd else 0
-
-        attached = False
-        if fg_tid and fg_tid != cur_tid:
-            attached = bool(user32.AttachThreadInput(fg_tid, cur_tid, True))
-        try:
-            user32.SetWindowPos(
-                hwnd, HWND_TOPMOST, 0, 0, 0, 0,
-                SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW
-            )
-            user32.BringWindowToTop(hwnd)
-            user32.SetForegroundWindow(hwnd)
-            user32.SetFocus(hwnd)
-        finally:
-            if attached:
-                user32.AttachThreadInput(fg_tid, cur_tid, False)
-
-        tk_win.lift()
-        tk_win.focus_force()
-        if focus_widget and focus_widget.winfo_exists():
-            focus_widget.focus_set()
-    except Exception:
-        try:
-            tk_win.focus_force()
-            if focus_widget and focus_widget.winfo_exists():
-                focus_widget.focus_set()
-        except Exception:
-            pass
 
 
 def _make_rounded_pill_pil(w, h, radius, fill_rgba, border_rgba=None, border_w=1, bg_rgb=BG_RGB):
@@ -402,7 +342,7 @@ class FullscreenLaunchpad:
         self.window.geometry(f"{sw}x{sh}+0+0")
 
         # Independent hidden owner so Dockbar Z-order/autohide NEVER affects Launchpad!
-        self.top_hwnd = set_tool_window(self.window, owner_hwnd=None, layered=False, no_activate=False)
+        self.top_hwnd = set_tool_window(self.window, owner_hwnd=None, layered=False, no_activate=False, owner_group="launchpad")
 
         self.grid_view_h = max(200, sh - self.HEADER_H - self.footer_h)
         grid_canvas_w = sw - self.RIGHT_BAR_W

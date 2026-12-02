@@ -1481,7 +1481,7 @@ class DockWindow:
 
     def _set_tool_window(self):
         try:
-            top = set_tool_window(self.root, layered=True, no_activate=True)
+            top = set_tool_window(self.root, layered=True, no_activate=True, owner_group="dock")
             if top:
                 self.hwnd = top
                 print(f"[Dock] Layered tool window set successfully on HWND {hex(top)}")
@@ -4281,6 +4281,16 @@ class DockWindow:
             and not widget_over and not widget_busy
         )
 
+        own_popover_hwnds = {self.hwnd}
+        for ov in (self.active_launcher, getattr(self, "active_spotlight", None), self.active_flyout, self.active_preview):
+            if ov and getattr(ov, "window", None):
+                try:
+                    if ov.window.winfo_exists():
+                        ov_hwnd = getattr(ov, "top_hwnd", None) or user32.GetAncestor(ov.window.winfo_id(), 2) or ov.window.winfo_id()
+                        if ov_hwnd:
+                            own_popover_hwnds.add(ov_hwnd)
+                except Exception:
+                    pass
         fg_now = user32.GetForegroundWindow()
         fg_cls = ""
         if fg_now:
@@ -4292,7 +4302,7 @@ class DockWindow:
                 fg_cls = ""
         is_shell_fg = fg_cls in ("Progman", "WorkerW", "Shell_TrayWnd", "Shell_SecondaryTrayWnd")
         fg_changed_outside = (
-            fg_now != 0 and fg_now != self.hwnd and fg_now != self._prev_fg_hwnd
+            fg_now != 0 and fg_now not in own_popover_hwnds and fg_now != self._prev_fg_hwnd
             and not is_shell_fg
             and not cursor_over_dock and not cursor_over_flyout and not cursor_over_preview and not cursor_over_launcher
             and not flyout_dragging and not at_edge

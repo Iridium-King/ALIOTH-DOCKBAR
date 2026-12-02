@@ -6,7 +6,9 @@ import tkinter as tk
 
 user32 = ctypes.windll.user32
 gdi32 = ctypes.windll.gdi32
+kernel32 = ctypes.windll.kernel32
 
+HWND_TOPMOST = ctypes.c_void_p(-1).value
 GA_ROOT = 2
 GWL_EXSTYLE = -20
 GWLP_HWNDPARENT = -8
@@ -77,6 +79,24 @@ user32.SetWindowPos.restype = wintypes.BOOL
 user32.GetWindowRect.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.RECT)]
 user32.GetWindowRect.restype = wintypes.BOOL
 
+user32.GetForegroundWindow.restype = wintypes.HWND
+user32.GetWindowThreadProcessId.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.DWORD)]
+user32.GetWindowThreadProcessId.restype = wintypes.DWORD
+user32.AttachThreadInput.argtypes = [wintypes.DWORD, wintypes.DWORD, wintypes.BOOL]
+user32.AttachThreadInput.restype = wintypes.BOOL
+user32.BringWindowToTop.argtypes = [wintypes.HWND]
+user32.BringWindowToTop.restype = wintypes.BOOL
+user32.SetForegroundWindow.argtypes = [wintypes.HWND]
+user32.SetForegroundWindow.restype = wintypes.BOOL
+user32.SetFocus.argtypes = [wintypes.HWND]
+user32.SetFocus.restype = wintypes.HWND
+user32.IsWindow.argtypes = [wintypes.HWND]
+user32.IsWindow.restype = wintypes.BOOL
+user32.IsWindowVisible.argtypes = [wintypes.HWND]
+user32.IsWindowVisible.restype = wintypes.BOOL
+user32.SwitchToThisWindow.argtypes = [wintypes.HWND, wintypes.BOOL]
+kernel32.GetCurrentThreadId.restype = wintypes.DWORD
+
 class _MONITORINFO(ctypes.Structure):
     _fields_ = [
         ("cbSize", wintypes.DWORD),
@@ -140,33 +160,42 @@ gdi32.DeleteObject.argtypes = [wintypes.HGDIOBJ]
 gdi32.DeleteObject.restype = wintypes.BOOL
 
 _shared_hidden_owner = None
+_hidden_owners = {}
 
-def get_hidden_owner_hwnd():
+def get_hidden_owner_hwnd(group="default"):
     global _shared_hidden_owner
-    if _shared_hidden_owner is None:
-        try:
-            _shared_hidden_owner = user32.CreateWindowExW(
-                0, "Static", "AliothHiddenOwner", 0,
-                0, 0, 0, 0, None, None, None, None
-            )
-        except Exception as e:
-            print(f"[WindowUtils] Error creating hidden owner: {e}")
-            _shared_hidden_owner = 0
-    return _shared_hidden_owner
+    key = str(group or "default")
+    hwnd = _hidden_owners.get(key)
+    if hwnd and user32.IsWindow(hwnd):
+        return hwnd
+    try:
+        hwnd = user32.CreateWindowExW(
+            0, "Static", f"AliothHiddenOwner_{key}", 0,
+            0, 0, 0, 0, None, None, None, None
+        )
+    except Exception as e:
+        print(f"[WindowUtils] Error creating hidden owner ({key}): {e}")
+        hwnd = 0
+    _hidden_owners[key] = hwnd
+    if key == "default":
+        _shared_hidden_owner = hwnd
+    return hwnd
 
-def set_tool_window(tk_win, owner_hwnd=None, layered=False, no_activate=False):
+def set_tool_window(tk_win, owner_hwnd=None, layered=False, no_activate=False, owner_group="default"):
     """
     Guarantees that a Tkinter window NEVER appears in the Windows Taskbar
     or Alt+Tab switcher under Windows 10/11.
     Optionally enables WS_EX_LAYERED for true per-pixel alpha via UpdateLayeredWindow,
     and WS_EX_NOACTIVATE so clicks on floating dock surfaces don't steal foreground focus.
+    Use distinct owner_group names for surfaces that must maintain independent Win32 Z-order
+    (e.g. Dockbar vs individual Desktop Widgets) so TOPMOST/NOTOPMOST on one never drags another.
     """
     try:
         tk_win.update_idletasks()
         inner_hwnd = tk_win.winfo_id()
         top_hwnd = user32.GetAncestor(inner_hwnd, GA_ROOT) or inner_hwnd
 
-        target_owner = owner_hwnd if owner_hwnd else get_hidden_owner_hwnd()
+        target_owner = owner_hwnd if owner_hwnd else get_hidden_owner_hwnd(owner_group)
         if target_owner and top_hwnd != target_owner:
             user32.SetWindowLongPtrW(top_hwnd, GWLP_HWNDPARENT, target_owner)
 
@@ -185,6 +214,58 @@ def set_tool_window(tk_win, owner_hwnd=None, layered=False, no_activate=False):
     except Exception as e:
         print(f"[WindowUtils] Error setting tool window: {e}")
         return None
+
+
+def force_window_foreground(tk_win, top_hwnd=None, focus_widget=None):
+    """
+    Reliably grants Win32 foreground and keyboard focus to an overrideredirect tool window
+    even when opened from a WS_EX_NOACTIVATE dockbar or hover timer.
+    Uses standard Win32 AttachThreadInput (zero hooks).
+    """
+    if not tk_win or not tk_win.winfo_exists():
+        return
+    try:
+        hwnd = top_hwnd or user32.GetAncestor(tk_win.winfo_id(), GA_ROOT) or tk_win.winfo_id()
+        ex = user32.GetWindowLongW(hwnd, GWL_EXSTYLE)
+        if ex & WS_EX_NOACTIVATE:
+            user32.SetWindowLongW(hwnd, GWL_EXSTYLE, ex & ~WS_EX_NOACTIVATE)
+            user32.SetWindowPos(
+                hwnd, 0, 0, 0, 0, 0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_FRAMECHANGED | SWP_NOACTIVATE
+            )
+
+        fg_hwnd = user32.GetForegroundWindow()
+        cur_tid = kernel32.GetCurrentThreadId()
+        fg_tid = user32.GetWindowThreadProcessId(fg_hwnd, None) if fg_hwnd else 0
+
+        attached = False
+        if fg_tid and fg_tid != cur_tid:
+            attached = bool(user32.AttachThreadInput(fg_tid, cur_tid, True))
+        try:
+            user32.SetWindowPos(
+                hwnd, HWND_TOPMOST, 0, 0, 0, 0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW
+            )
+            user32.BringWindowToTop(hwnd)
+            ok = user32.SetForegroundWindow(hwnd)
+            if not ok and fg_hwnd and user32.IsWindowVisible(hwnd):
+                user32.SwitchToThisWindow(hwnd, True)
+            user32.SetFocus(hwnd)
+        finally:
+            if attached:
+                user32.AttachThreadInput(fg_tid, cur_tid, False)
+
+        tk_win.lift()
+        tk_win.focus_force()
+        if focus_widget and focus_widget.winfo_exists():
+            focus_widget.focus_set()
+    except Exception:
+        try:
+            tk_win.focus_force()
+            if focus_widget and focus_widget.winfo_exists():
+                focus_widget.focus_set()
+        except Exception:
+            pass
 
 _surface_cache = {}  # top_hwnd -> (w, h, hdc_mem, hbm, old_bm, bits_ptr)
 
@@ -752,6 +833,9 @@ def find_lowest_app_above_desktop(exclude_hwnds=()):
     excl = {int(h) for h in (exclude_hwnds or ()) if h}
     if _shared_hidden_owner:
         excl.add(int(_shared_hidden_owner))
+    for _oh in _hidden_owners.values():
+        if _oh:
+            excl.add(int(_oh))
 
     dwmapi = ctypes.windll.dwmapi
     sw = max(800, user32.GetSystemMetrics(0))
@@ -1515,7 +1599,7 @@ def ask_styled_text(title, prompt, initialvalue="", parent=None, ok_text="Guarda
     py = metrics["work_top"] + int((metrics["work_h"] - H) * 0.42)
     dlg.geometry(f"{W}x{H}+{px}+{py}")
 
-    top_hwnd = set_tool_window(dlg, owner_hwnd=None, layered=False, no_activate=False)
+    top_hwnd = set_tool_window(dlg, owner_hwnd=None, layered=False, no_activate=False, owner_group="dialog")
 
     canvas = tk.Canvas(dlg, width=W, height=H, bg=KEY_HEX, highlightthickness=0, bd=0)
     canvas.place(x=0, y=0, width=W, height=H)
@@ -1661,24 +1745,8 @@ def ask_styled_text(title, prompt, initialvalue="", parent=None, ok_text="Guarda
     def _focus_now():
         if not dlg.winfo_exists():
             return
+        force_window_foreground(dlg, top_hwnd, entry)
         try:
-            kernel32 = ctypes.windll.kernel32
-            fg = user32.GetForegroundWindow()
-            cur_tid = kernel32.GetCurrentThreadId()
-            fg_tid = user32.GetWindowThreadProcessId(fg, None) if fg else 0
-            attached = bool(user32.AttachThreadInput(fg_tid, cur_tid, True)) if (fg_tid and fg_tid != cur_tid) else False
-            try:
-                hwnd = top_hwnd or user32.GetAncestor(dlg.winfo_id(), GA_ROOT) or dlg.winfo_id()
-                user32.SetForegroundWindow(hwnd)
-            finally:
-                if attached:
-                    user32.AttachThreadInput(fg_tid, cur_tid, False)
-        except Exception:
-            pass
-        try:
-            dlg.lift()
-            dlg.focus_force()
-            entry.focus_set()
             entry.select_range(0, tk.END)
             entry.icursor(tk.END)
         except Exception:

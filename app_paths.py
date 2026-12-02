@@ -5,7 +5,7 @@ Works identically in source mode, portable Python (`runtime/`), and PyInstaller 
 import os
 import sys
 
-APP_VERSION = "2.2.0"
+APP_VERSION = "2.2.1"
 
 
 def is_frozen():

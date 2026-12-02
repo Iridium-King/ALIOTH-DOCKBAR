@@ -603,7 +603,7 @@ class BaseDesktopWidget:
         self.window.config(bg=self.transparent_key)
 
         # Guarantee zero taskbar / Alt+Tab presence + WS_EX_LAYERED true alpha + Z-order independence from Dockbar
-        self.top_hwnd = set_tool_window(self.window, owner_hwnd=None, layered=True)
+        self.top_hwnd = set_tool_window(self.window, owner_hwnd=None, layered=True, owner_group=f"widget:{self.widget_id}")
 
         x, y = self._compute_anchored_pos(self.win_w, self.win_h)
         self.window.geometry(f"{self.win_w}x{self.win_h}+{x}+{y}")
@@ -711,9 +711,21 @@ class BaseDesktopWidget:
 
             if lowest_app:
                 state_sig = ("below_app", int(lowest_app))
-                if self._last_z_state != state_sig or behind_desk:
+                has_topmost = bool(user32.GetWindowLongW(hwnd, -20) & 0x00000008)
+                above_lowest = bool(user32.IsWindow(int(lowest_app)) and not is_hwnd_behind(hwnd, int(lowest_app)))
+                fg_now = user32.GetForegroundWindow()
+                above_fg = False
+                if fg_now and int(fg_now) != int(hwnd) and int(fg_now) not in set(exclude_hwnds or ()):
+                    fg_ex = user32.GetWindowLongW(fg_now, -20)
+                    if (not (fg_ex & 0x00000080)) and (not (fg_ex & 0x00000008)) and user32.IsWindowVisible(fg_now) and not user32.IsIconic(fg_now):
+                        fg_c = ctypes.create_unicode_buffer(32)
+                        user32.GetClassNameW(fg_now, fg_c, 32)
+                        if fg_c.value not in ("Progman", "WorkerW", "Shell_TrayWnd", "Shell_SecondaryTrayWnd"):
+                            above_fg = not is_hwnd_behind(hwnd, int(fg_now))
+                if self._last_z_state != state_sig or behind_desk or has_topmost or above_lowest or above_fg:
                     user32.SetWindowPos(hwnd, HWND_NOTOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE)
-                    user32.SetWindowPos(hwnd, int(lowest_app), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW)
+                    anchor = int(fg_now) if (above_fg and not above_lowest) else int(lowest_app)
+                    user32.SetWindowPos(hwnd, anchor, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW)
                     self._last_z_state = state_sig
             else:
                 # Empty desktop or Windows 'Mostrar escritorio' (raised WorkerW): ALWAYS ensure widget stays above WorkerW!
@@ -1990,7 +2002,7 @@ class TodoListWidget(BaseDesktopWidget):
         win.overrideredirect(True)
         win.attributes("-topmost", True)
         win.config(bg="#010203")
-        hwnd = set_tool_window(win, owner_hwnd=None, layered=True, no_activate=True)
+        hwnd = set_tool_window(win, owner_hwnd=None, layered=True, no_activate=True, owner_group="widget_popup")
         win.geometry(f"{box_w}x{box_h}+{tx}+{ty}")
         win.update_idletasks()
         self._tip_win = win

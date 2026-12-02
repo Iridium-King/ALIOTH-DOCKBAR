@@ -25,13 +25,14 @@ import app_launcher
 import app_search
 import icon_extractor
 from custom_menu import CustomMenu
-from launchpad_window import _PIL_ICON_CACHE, _PIL_LOCK, force_window_foreground
+from launchpad_window import _PIL_ICON_CACHE, _PIL_LOCK
 from window_utils import (
     alpha_rounded_rect,
     copy_files_to_clipboard,
     copy_text_to_clipboard,
     create_desktop_shortcut,
     flatten_pil_for_colorkey,
+    force_window_foreground,
     open_file_location,
     resolve_shortcut_target,
     resolve_styled_font,
@@ -136,7 +137,7 @@ class UniversalSpotlight:
         self.win_y = int(sh * 0.18)
         self.window.geometry(f"{self.WIDTH}x{self.SEARCH_H}+{self.win_x}+{self.win_y}")
 
-        self.top_hwnd = set_tool_window(self.window, owner_hwnd=None, layered=False, no_activate=False)
+        self.top_hwnd = set_tool_window(self.window, owner_hwnd=None, layered=False, no_activate=False, owner_group="spotlight")
 
         self.canvas = tk.Canvas(
             self.window,

@@ -138,7 +138,7 @@ class WindowTests(unittest.TestCase):
         self.assertGreater(live['screen_w'], 0)
         self.assertGreater(live['screen_h'], 0)
         self.assertGreaterEqual(live['dpi_scale'], 1.0)
-        self.assertEqual(APP_VERSION, '2.2.0')
+        self.assertEqual(APP_VERSION, '2.2.1')
 
     def test_todo_task_and_notebooks_modals_fit_and_resize(self):
         widgets = DesktopWidgetManager(self.root, self.manager)
@@ -293,6 +293,60 @@ class WindowTests(unittest.TestCase):
             widgets.set_dock_lift(False)
             self.assertFalse(widgets.dock_lift_active)
             self.assertEqual(todo._last_z_state, ('below_app', 456))
+            self.assertFalse(dw.user32.GetWindowLongW(hwnd, -20) & 0x00000008)
+
+            # Even if a pinned widget somehow retained WS_EX_TOPMOST with matching _last_z_state, sync_z_order clears it
+            dw.user32.SetWindowPos(hwnd, dw.HWND_TOPMOST, 0, 0, 0, 0, dw.SWP_NOMOVE | dw.SWP_NOSIZE | dw.SWP_NOACTIVATE)
+            self.assertTrue(dw.user32.GetWindowLongW(hwnd, -20) & 0x00000008)
+            widgets.sync_z_order()
+            self.assertFalse(dw.user32.GetWindowLongW(hwnd, -20) & 0x00000008)
+
+    def test_dock_and_pinned_widget_have_independent_win32_z_order(self):
+        import desktop_widgets as dw
+        from window_utils import set_tool_window, is_hwnd_behind, GWLP_HWNDPARENT, GWL_EXSTYLE
+        app = tk.Toplevel(self.root)
+        app.geometry('260x200+80+80')
+        self.addCleanup(lambda: app.winfo_exists() and app.destroy())
+        dock_win = tk.Toplevel(self.root)
+        dock_win.overrideredirect(True)
+        dock_win.geometry('240x50+80+320')
+        self.addCleanup(lambda: dock_win.winfo_exists() and dock_win.destroy())
+        dock_hwnd = set_tool_window(dock_win, layered=False, no_activate=True, owner_group='dock')
+
+        self.manager.set('general', 'show_widgets_on_dock_hover', False)
+        widgets = DesktopWidgetManager(self.root, self.manager)
+        self.addCleanup(widgets.close)
+        todo = widgets.widgets['todo_list']
+        todo.show()
+        self.pump()
+        app_hwnd = dw.user32.GetAncestor(app.winfo_id(), 2) or app.winfo_id()
+        w_hwnd = todo.top_hwnd
+
+        # Dock and desktop widgets must NEVER share the same Win32 hidden owner HWND
+        dock_owner = dw.user32.GetWindowLongPtrW(dock_hwnd, GWLP_HWNDPARENT)
+        widget_owner = dw.user32.GetWindowLongPtrW(w_hwnd, GWLP_HWNDPARENT)
+        self.assertTrue(dock_owner)
+        self.assertTrue(widget_owner)
+        self.assertNotEqual(dock_owner, widget_owner)
+
+        with patch.object(dw, 'find_lowest_app_above_desktop', return_value=(app_hwnd, 0)):
+            todo._last_z_state = None
+            widgets.sync_z_order()
+            self.pump()
+            self.assertTrue(is_hwnd_behind(w_hwnd, app_hwnd))
+
+            # Promoting dock to TOPMOST must NOT pull pinned widget above the app
+            dw.user32.SetWindowPos(dock_hwnd, dw.HWND_TOPMOST, 0, 0, 0, 0, dw.SWP_NOMOVE | dw.SWP_NOSIZE | dw.SWP_NOACTIVATE | dw.SWP_SHOWWINDOW)
+            self.pump()
+            self.assertTrue(is_hwnd_behind(w_hwnd, app_hwnd))
+            self.assertTrue(dw.user32.GetWindowLongW(dock_hwnd, GWL_EXSTYLE) & 0x00000008)
+
+            # Re-syncing pinned widget below app must NOT demote dock or cause flicker
+            todo._last_z_state = None
+            widgets.sync_z_order()
+            self.pump()
+            self.assertTrue(dw.user32.GetWindowLongW(dock_hwnd, GWL_EXSTYLE) & 0x00000008)
+            self.assertFalse(is_hwnd_behind(dock_hwnd, app_hwnd))
 
     def test_custom_launcher_uses_folder_open_animations(self):
         import app_launcher

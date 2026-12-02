@@ -356,6 +356,22 @@ class NativeEdgeRevealTests(unittest.TestCase):
                 self.assertTrue(dock.active_launcher.opened_by_hover)
                 self.assertEqual(dock._launcher_owner_id, 'act_launcher')
 
+                # Even when opened by hover, launcher must be keyboard-activatable and focused for immediate typing
+                from window_utils import GWL_EXSTYLE, WS_EX_NOACTIVATE
+                l_hwnd = dock.active_launcher.top_hwnd
+                self.assertFalse(module.user32.GetWindowLongW(l_hwnd, GWL_EXSTYLE) & WS_EX_NOACTIVATE)
+                dock.active_launcher.window.update()
+                self.assertEqual(dock.active_launcher.window.focus_get(), dock.active_launcher.search_entry)
+
+                # Fallback key handler routes typing directly into search_entry if canvas/window had focus
+                dock.active_launcher.window.focus_set()
+                fake_ev = SimpleNamespace(keysym='a', char='a')
+                res = dock.active_launcher._on_fallback_key(fake_ev)
+                self.assertEqual(res, 'break')
+                self.assertEqual(dock.active_launcher.search_var.get(), 'a')
+                self.assertEqual(dock.active_launcher.window.focus_get(), dock.active_launcher.search_entry)
+                dock.active_launcher.search_var.set('')
+
                 # Clicking icon while opened_by_hover promotes to focused instead of toggling closed
                 dock._execute_system_action('app_launcher', anchor_rect=dock.item_rects[0], owner_item=launcher_item)
                 self.assertIsNotNone(dock.active_launcher)

@@ -1280,7 +1280,7 @@ class MediaCapsule:
         self.window = tk.Toplevel(self.root)
         self.window.overrideredirect(True)
         self.window.config(bg=self.transparent_key)
-        self.top_hwnd = set_tool_window(self.window, owner_hwnd=None, layered=True, no_activate=True)
+        self.top_hwnd = set_tool_window(self.window, owner_hwnd=None, layered=True, no_activate=True, owner_group="media_capsule")
         self.hwnd = self.top_hwnd
 
         self.canvas = tk.Canvas(
