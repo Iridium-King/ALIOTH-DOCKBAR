@@ -49,7 +49,7 @@ _SP_ICON_MAX = 128
 _SP_ICON_LOCK = threading.Lock()
 
 
-def trim_caches(keep=16):
+def trim_caches(keep=8):
     """Reduces Spotlight icon cache when closed & idle to save RAM."""
     with _SP_ICON_LOCK:
         while len(_SP_ICON_CACHE) > max(0, int(keep)):

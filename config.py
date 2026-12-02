@@ -251,6 +251,20 @@ DEFAULT_CONFIG = {
                 {"id": "pwa2", "name": "ChatGPT", "url": "https://chatgpt.com"},
                 {"id": "pwa3", "name": "Gemini", "url": "https://gemini.google.com"}
             ]
+        },
+        "desktop_wallpaper": {
+            "enabled": False,
+            "mode": "gradient",
+            "image_path": "",
+            "fit": "cover",
+            "color1": "#0f172a",
+            "color2": "#1e3a5f",
+            "gradient_direction": "diagonal",
+            "gradient_angle": 135,
+            "opacity": 1.0,
+            "dim_opacity": 0.0,
+            "blur_radius": 0.0,
+            "monitor_mode": "all"
         }
     },
     "active_theme": "",

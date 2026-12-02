@@ -1037,6 +1037,26 @@ class SettingsApiHandler(BaseHTTPRequestHandler):
                 self._send_json({"error": str(e)}, 500)
             return
 
+        elif path == "/api/pick_wallpaper_image":
+            try:
+                fpath = _open_native_file_dialog(
+                    title="Seleccionar Imagen para Fondo de Escritorio",
+                    filetypes=[("Imágenes", "*.png;*.jpg;*.jpeg;*.webp;*.bmp"), ("Todos", "*.*")],
+                )
+                if fpath and _config_mgr_ref:
+                    _config_mgr_ref.update_widget("desktop_wallpaper", {
+                        "image_path": fpath,
+                        "mode": "image",
+                    })
+                    if _on_applied_ref:
+                        _on_applied_ref()
+                    self._send_json({"status": "ok", "image_path": fpath, "mode": "image"})
+                else:
+                    self._send_json({"status": "cancelled", "image_path": None})
+            except Exception as e:
+                self._send_json({"error": str(e)}, 500)
+            return
+
         elif path == "/api/todo/add":
             try:
                 import todo_store

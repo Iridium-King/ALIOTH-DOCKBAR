@@ -66,14 +66,17 @@ _THUMB_MAX = 96
 _PLACEHOLDER_CACHE = {} # letter -> 50x50 RGBA PIL.Image
 
 
-def trim_caches(keep=24):
-    """Trims launcher thumbnail caches when closed & idle to minimize RAM."""
+def trim_caches(keep=12):
+    """Trims launcher thumbnail and catalog caches when closed & idle to minimize RAM."""
     if len(_THUMB_CACHE) > max(0, int(keep)):
         drop_n = len(_THUMB_CACHE) - max(0, int(keep))
         for k_old in list(_THUMB_CACHE.keys())[:drop_n]:
             _THUMB_CACHE.pop(k_old, None)
     if len(_PLACEHOLDER_CACHE) > 24:
         _PLACEHOLDER_CACHE.clear()
+    with _CATALOG_LOCK:
+        if not _CATALOG_LOADING and os.path.exists(_CATALOG_DISK_PATH):
+            _CATALOG_CACHE.clear()
 
 
 def open_windows_start_menu():

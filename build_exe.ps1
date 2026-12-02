@@ -30,7 +30,7 @@ if (Test-Path $BuildDir) { Remove-Item -Recurse -Force $BuildDir }
 
 $hidden = @(
     "app_paths", "local_state", "config", "dock_window", "widget_runtime",
-    "desktop_widgets", "settings_server", "settings_window", "app_launcher",
+    "desktop_widgets", "wallpaper_layer", "settings_server", "settings_window", "app_launcher",
     "app_search", "group_flyout", "window_preview", "media_capsule",
     "themes", "todo_store", "custom_menu", "icon_extractor", "window_utils",
     "PIL._tkinter_finder",

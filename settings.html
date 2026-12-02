@@ -2105,6 +2105,126 @@
           </div>
         </div>
 
+        <!-- 00. WIDGET DE FONDO DE ESCRITORIO (DEBAJO DE ICONOS) -->
+        <div class="card collapsible" data-wcard="desktop_wallpaper">
+          <div class="card-title">
+            <span class="card-head-left">
+              <svg class="ico ico-accent" viewBox="0 0 24 24"><rect x="3" y="3" width="18" height="18" rx="2"/><circle cx="8.5" cy="8.5" r="1.5"/><polyline points="21 15 16 10 5 21"/></svg>
+              Widget de Fondo de Escritorio (Debajo de Iconos)
+            </span>
+            <span class="card-head-right">
+              <label class="switch" onclick="event.stopPropagation()" title="Activar / Desactivar Fondo de Escritorio">
+                <input type="checkbox" id="w_wp_enabled" onchange="updateWidget('desktop_wallpaper', {enabled: this.checked})">
+                <span class="slider"></span>
+              </label>
+              <svg class="ico collapse-chevron" viewBox="0 0 24 24"><polyline points="6 9 12 15 18 9"/></svg>
+            </span>
+          </div>
+          <div class="card-body">
+            <div class="setting-row">
+              <div class="setting-info">
+                <span class="setting-label">Tipo de Fondo</span>
+                <span class="setting-desc">Cubre el fondo de Windows sin modificar políticas; tus iconos, accesos directos y menús contextuales siguen funcionando igual</span>
+              </div>
+              <div class="radio-group" id="w_wp_mode_group" style="flex-wrap:wrap;">
+                <div class="radio-option" data-wpmode="gradient" onclick="setWallpaperMode('gradient')">Degradado</div>
+                <div class="radio-option" data-wpmode="solid" onclick="setWallpaperMode('solid')">Color Sólido</div>
+                <div class="radio-option" data-wpmode="image" onclick="setWallpaperMode('image')">Imagen Local</div>
+              </div>
+            </div>
+
+            <div class="setting-row" id="w_wp_image_row">
+              <div class="setting-info">
+                <span class="setting-label">Imagen Personalizada</span>
+                <span class="setting-desc" id="w_wp_img_label">Ninguna imagen seleccionada</span>
+              </div>
+              <div style="display:flex; gap:8px; align-items:center; flex-wrap:wrap; justify-content:flex-end;">
+                <button type="button" class="btn btn-primary" style="padding:6px 12px;" onclick="pickWallpaperImage()">Elegir Imagen...</button>
+                <button type="button" class="btn" style="padding:6px 10px;" onclick="clearWallpaperImage()">Quitar</button>
+              </div>
+            </div>
+
+            <div class="setting-row" id="w_wp_fit_row">
+              <div class="setting-info">
+                <span class="setting-label">Ajuste de Imagen</span>
+                <span class="setting-desc">Cómo adaptar la imagen al tamaño de tu pantalla</span>
+              </div>
+              <div class="radio-group" id="w_wp_fit_group" style="flex-wrap:wrap;">
+                <div class="radio-option" data-wpfit="cover" onclick="setWallpaperFit('cover')">Rellenar</div>
+                <div class="radio-option" data-wpfit="contain" onclick="setWallpaperFit('contain')">Ajustar</div>
+                <div class="radio-option" data-wpfit="stretch" onclick="setWallpaperFit('stretch')">Estirar</div>
+                <div class="radio-option" data-wpfit="center" onclick="setWallpaperFit('center')">Centrar</div>
+              </div>
+            </div>
+
+            <div class="setting-row" id="w_wp_colors_row">
+              <div class="setting-info">
+                <span class="setting-label">Colores de Fondo / Degradado</span>
+                <span class="setting-desc">Color principal (y segundo color para el degradado)</span>
+              </div>
+              <div class="color-btn-wrapper">
+                <input type="color" id="w_wp_c1_input" style="opacity:0; width:0; height:0;" onchange="setWallpaperColor('color1', 'w_wp_c1_swatch', this.value)">
+                <div class="color-swatch" id="w_wp_c1_swatch" title="Color principal" onclick="document.getElementById('w_wp_c1_input').click()"></div>
+                <input type="color" id="w_wp_c2_input" style="opacity:0; width:0; height:0;" onchange="setWallpaperColor('color2', 'w_wp_c2_swatch', this.value)">
+                <div class="color-swatch" id="w_wp_c2_swatch" title="Segundo color (degradado)" onclick="document.getElementById('w_wp_c2_input').click()"></div>
+              </div>
+            </div>
+
+            <div class="setting-row" id="w_wp_gdir_row">
+              <div class="setting-info">
+                <span class="setting-label">Dirección del Degradado</span>
+                <span class="setting-desc">Orientación de la transición entre los dos colores</span>
+              </div>
+              <div class="radio-group" id="w_wp_gdir_group" style="flex-wrap:wrap;">
+                <div class="radio-option" data-wpgdir="diagonal" onclick="setWallpaperGradDir('diagonal')">Diagonal ↘</div>
+                <div class="radio-option" data-wpgdir="diagonal_bl_tr" onclick="setWallpaperGradDir('diagonal_bl_tr')">Diagonal ↗</div>
+                <div class="radio-option" data-wpgdir="vertical" onclick="setWallpaperGradDir('vertical')">Vertical ↓</div>
+                <div class="radio-option" data-wpgdir="horizontal" onclick="setWallpaperGradDir('horizontal')">Horizontal →</div>
+                <div class="radio-option" data-wpgdir="radial" onclick="setWallpaperGradDir('radial')">Radial</div>
+              </div>
+            </div>
+
+            <div class="setting-row">
+              <div class="setting-info">
+                <span class="setting-label">Transparencia (Opacidad de la Capa)</span>
+                <span class="setting-desc">Controla qué tanto cubre el fondo de Windows (100% opaco, menor valor deja ver el fondo original)</span>
+              </div>
+              <div class="slider-container">
+                <input type="range" id="w_wp_opacity" min="0.05" max="1.0" step="0.05" value="1.0" oninput="updateWidget('desktop_wallpaper', {opacity: parseFloat(this.value)}); updateLabel('lbl-w-wp-op', Math.round(this.value*100)+'%')">
+                <span class="slider-val" id="lbl-w-wp-op">100%</span>
+              </div>
+            </div>
+
+            <div class="setting-row">
+              <div class="setting-info">
+                <span class="setting-label">Velo Oscuro y Desenfoque</span>
+                <span class="setting-desc">Mejora la legibilidad de los nombres de iconos y accesos directos del escritorio</span>
+              </div>
+              <div style="display:flex; gap:16px; align-items:center; flex-wrap:wrap; justify-content:flex-end;">
+                <div class="slider-container" style="width:155px;">
+                  <input type="range" id="w_wp_dim" min="0" max="0.85" step="0.05" value="0" oninput="updateWidget('desktop_wallpaper', {dim_opacity: parseFloat(this.value)}); updateLabel('lbl-w-wp-dim', Math.round(this.value*100)+'%')">
+                  <span class="slider-val" id="lbl-w-wp-dim">0%</span>
+                </div>
+                <div class="slider-container" style="width:155px;">
+                  <input type="range" id="w_wp_blur" min="0" max="24" step="1" value="0" oninput="updateWidget('desktop_wallpaper', {blur_radius: parseFloat(this.value)}); updateLabel('lbl-w-wp-blur', this.value + ' px')">
+                  <span class="slider-val" id="lbl-w-wp-blur">0 px</span>
+                </div>
+              </div>
+            </div>
+
+            <div class="setting-row">
+              <div class="setting-info">
+                <span class="setting-label">Cobertura de Pantallas</span>
+                <span class="setting-desc">Se ajusta automáticamente si conectas o desconectas un segundo monitor</span>
+              </div>
+              <div class="radio-group" id="w_wp_mon_group" style="flex-wrap:wrap;">
+                <div class="radio-option" data-wpmon="all" onclick="setWallpaperMonitorMode('all')">Todos los Monitores</div>
+                <div class="radio-option" data-wpmon="primary" onclick="setWallpaperMonitorMode('primary')">Solo Principal</div>
+              </div>
+            </div>
+          </div>
+        </div>
+
         <!-- 0. CÁPSULA MULTIMEDIA SOBRE DOCKBAR -->
         <div class="card collapsible" data-wcard="media_capsule">
           <div class="card-title">
@@ -2976,6 +3096,15 @@
       {id: "shutdown_pc", name: "Apagar Equipo"}
     ];
 
+    let _appSearchLoadedOnce = false;
+    let _pwasLoadedOnce = false;
+
+    function ensurePwasLoaded() {
+      if (_pwasLoadedOnce) return;
+      _pwasLoadedOnce = true;
+      loadInstalledPwas();
+    }
+
     async function loadConfig() {
       try {
         const res = await fetch('/api/config');
@@ -2983,8 +3112,20 @@
         renderConfigUI(currentConfig);
         initHoverExpandCards();
         loadThemes();
-        runAppSearch('');
-        loadInstalledPwas();
+        if (currentConfig && currentConfig.widgets && currentConfig.widgets.pwa_apps && currentConfig.widgets.pwa_apps.enabled) {
+          ensurePwasLoaded();
+        }
+        const pwaCard = document.querySelector('.card.collapsible[data-wcard="pwa_apps"]');
+        if (pwaCard && !pwaCard.dataset.pwaLazyBound) {
+          pwaCard.dataset.pwaLazyBound = '1';
+          pwaCard.addEventListener('mouseenter', ensurePwasLoaded);
+          pwaCard.addEventListener('click', ensurePwasLoaded);
+        }
+        const pwaEn = document.getElementById('w_pwa_enabled');
+        if (pwaEn && !pwaEn.dataset.pwaLazyBound) {
+          pwaEn.dataset.pwaLazyBound = '1';
+          pwaEn.addEventListener('change', () => { if (pwaEn.checked) ensurePwasLoaded(); });
+        }
 
         // If launched directly from "Cambiar icono..." on the Dockbar or inside a folder, jump straight into the Icon Collections Picker
         const params = new URLSearchParams(window.location.search);
@@ -3689,6 +3830,78 @@
       updateWidget('battery', {accent_color: hex});
     }
 
+    function syncWallpaperRowVisibility(mode) {
+      const m = mode || 'gradient';
+      const imgRow = document.getElementById('w_wp_image_row');
+      const fitRow = document.getElementById('w_wp_fit_row');
+      const gdirRow = document.getElementById('w_wp_gdir_row');
+      const c2Sw = document.getElementById('w_wp_c2_swatch');
+      if (imgRow) imgRow.style.display = (m === 'image') ? '' : 'none';
+      if (fitRow) fitRow.style.display = (m === 'image') ? '' : 'none';
+      if (gdirRow) gdirRow.style.display = (m === 'gradient') ? '' : 'none';
+      if (c2Sw) c2Sw.style.display = (m === 'gradient') ? '' : 'none';
+    }
+
+    function setWallpaperMode(mode) {
+      document.querySelectorAll('#w_wp_mode_group .radio-option').forEach(el => {
+        el.classList.toggle('selected', el.getAttribute('data-wpmode') === mode);
+      });
+      syncWallpaperRowVisibility(mode);
+      updateWidget('desktop_wallpaper', {mode: mode});
+    }
+
+    function setWallpaperFit(fit) {
+      document.querySelectorAll('#w_wp_fit_group .radio-option').forEach(el => {
+        el.classList.toggle('selected', el.getAttribute('data-wpfit') === fit);
+      });
+      updateWidget('desktop_wallpaper', {fit: fit});
+    }
+
+    function setWallpaperColor(key, swatchId, hex) {
+      const sw = document.getElementById(swatchId);
+      if (sw) sw.style.backgroundColor = hex;
+      updateWidget('desktop_wallpaper', {[key]: hex});
+    }
+
+    function setWallpaperGradDir(dir) {
+      document.querySelectorAll('#w_wp_gdir_group .radio-option').forEach(el => {
+        el.classList.toggle('selected', el.getAttribute('data-wpgdir') === dir);
+      });
+      updateWidget('desktop_wallpaper', {gradient_direction: dir});
+    }
+
+    function setWallpaperMonitorMode(mon) {
+      document.querySelectorAll('#w_wp_mon_group .radio-option').forEach(el => {
+        el.classList.toggle('selected', el.getAttribute('data-wpmon') === mon);
+      });
+      updateWidget('desktop_wallpaper', {monitor_mode: mon});
+    }
+
+    async function pickWallpaperImage() {
+      try {
+        const res = await fetch('/api/pick_wallpaper_image', {
+          method: 'POST',
+          headers: {'Content-Type': 'application/json'},
+          body: JSON.stringify({})
+        });
+        const data = await res.json();
+        if (data && data.status === 'ok' && data.image_path) {
+          const lbl = document.getElementById('w_wp_img_label');
+          if (lbl) lbl.textContent = data.image_path.split(/[\\/]/).pop() || data.image_path;
+          document.querySelectorAll('#w_wp_mode_group .radio-option').forEach(el => {
+            el.classList.toggle('selected', el.getAttribute('data-wpmode') === 'image');
+          });
+          syncWallpaperRowVisibility('image');
+        }
+      } catch (e) { console.error(e); }
+    }
+
+    function clearWallpaperImage() {
+      const lbl = document.getElementById('w_wp_img_label');
+      if (lbl) lbl.textContent = 'Ninguna imagen seleccionada';
+      updateWidget('desktop_wallpaper', {image_path: ''});
+    }
+
     async function addBatteryToDockbar() {
       try {
         const res = await fetch('/api/add_battery_dock', {
@@ -4126,6 +4339,54 @@
       // Widgets
       mountWidgetTypographyControls();
       const w = cfg.widgets || {};
+      const wwp = w.desktop_wallpaper || {};
+      const wpEn = document.getElementById('w_wp_enabled');
+      if (wpEn) wpEn.checked = !!wwp.enabled;
+      const wpMode = wwp.mode || 'gradient';
+      document.querySelectorAll('#w_wp_mode_group .radio-option').forEach(el => {
+        el.classList.toggle('selected', el.getAttribute('data-wpmode') === wpMode);
+      });
+      syncWallpaperRowVisibility(wpMode);
+      const wpLbl = document.getElementById('w_wp_img_label');
+      if (wpLbl) {
+        const ip = (wwp.image_path || '').trim();
+        wpLbl.textContent = ip ? (ip.split(/[\\/]/).pop() || ip) : 'Ninguna imagen seleccionada';
+      }
+      const wpFit = wwp.fit || 'cover';
+      document.querySelectorAll('#w_wp_fit_group .radio-option').forEach(el => {
+        el.classList.toggle('selected', el.getAttribute('data-wpfit') === wpFit);
+      });
+      const wpC1 = wwp.color1 || '#0f172a';
+      const wpC2 = wwp.color2 || '#1e3a5f';
+      const wpC1Sw = document.getElementById('w_wp_c1_swatch');
+      const wpC1In = document.getElementById('w_wp_c1_input');
+      if (wpC1Sw) wpC1Sw.style.backgroundColor = wpC1;
+      if (wpC1In) wpC1In.value = wpC1;
+      const wpC2Sw = document.getElementById('w_wp_c2_swatch');
+      const wpC2In = document.getElementById('w_wp_c2_input');
+      if (wpC2Sw) wpC2Sw.style.backgroundColor = wpC2;
+      if (wpC2In) wpC2In.value = wpC2;
+      const wpGdir = wwp.gradient_direction || 'diagonal';
+      document.querySelectorAll('#w_wp_gdir_group .radio-option').forEach(el => {
+        el.classList.toggle('selected', el.getAttribute('data-wpgdir') === wpGdir);
+      });
+      const wpOp = wwp.opacity ?? 1.0;
+      const wpOpEl = document.getElementById('w_wp_opacity');
+      if (wpOpEl) wpOpEl.value = wpOp;
+      updateLabel('lbl-w-wp-op', Math.round(parseFloat(wpOp) * 100) + '%');
+      const wpDim = wwp.dim_opacity ?? 0.0;
+      const wpDimEl = document.getElementById('w_wp_dim');
+      if (wpDimEl) wpDimEl.value = wpDim;
+      updateLabel('lbl-w-wp-dim', Math.round(parseFloat(wpDim) * 100) + '%');
+      const wpBlur = wwp.blur_radius ?? 0.0;
+      const wpBlurEl = document.getElementById('w_wp_blur');
+      if (wpBlurEl) wpBlurEl.value = wpBlur;
+      updateLabel('lbl-w-wp-blur', Math.round(parseFloat(wpBlur)) + ' px');
+      const wpMon = wwp.monitor_mode || 'all';
+      document.querySelectorAll('#w_wp_mon_group .radio-option').forEach(el => {
+        el.classList.toggle('selected', el.getAttribute('data-wpmon') === wpMon);
+      });
+
       const wc = w.clock || {};
       document.getElementById('w_clock_enabled').checked = !!wc.enabled;
       document.getElementById('w_clock_24h').checked = wc.format_24h !== false;
@@ -5233,6 +5494,10 @@
       btnEl.classList.add('active');
       document.getElementById('tab-' + tabId).classList.add('active');
       document.querySelector('.scroll-area').scrollTop = 0;
+      if (tabId === 'items' && !_appSearchLoadedOnce) {
+        _appSearchLoadedOnce = true;
+        runAppSearch('');
+      }
     }
 
     function updateLabel(id, text) {

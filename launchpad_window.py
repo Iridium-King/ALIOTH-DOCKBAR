@@ -45,7 +45,7 @@ _PIL_LOCK = threading.Lock()
 _PLACEHOLDER_PIL_CACHE = {}       # (letter, size) -> RGBA PIL.Image
 
 
-def trim_caches(keep=24):
+def trim_caches(keep=12):
     """Reduces Launchpad icon caches when Launchpad is closed & idle to keep RAM low."""
     with _PIL_LOCK:
         while len(_PIL_ICON_CACHE) > max(0, int(keep)):

@@ -5021,6 +5021,31 @@ class BatteryWidget(BaseDesktopWidget):
         menu.show(event.x_root, event.y_root)
 
 
+class _LazyWidgetMap(dict):
+    """Instantiates desktop widgets on demand so disabled widgets consume 0 RAM."""
+    def __init__(self, factories):
+        super().__init__()
+        self._factories = dict(factories)
+
+    def __getitem__(self, key):
+        if dict.__contains__(self, key):
+            return dict.__getitem__(self, key)
+        if key in self._factories:
+            inst = self._factories[key]()
+            dict.__setitem__(self, key, inst)
+            return inst
+        raise KeyError(key)
+
+    def __contains__(self, key):
+        return dict.__contains__(self, key) or (key in self._factories)
+
+    def instantiated_values(self):
+        return list(dict.values(self))
+
+    def is_instantiated(self, key):
+        return dict.__contains__(self, key)
+
+
 class DesktopWidgetManager:
     """Manages lifecycle and live settings synchronization of all desktop widgets."""
     def __init__(self, root, config_mgr, on_open_settings=None):
@@ -5028,30 +5053,42 @@ class DesktopWidgetManager:
         self.config_mgr = config_mgr
         self.on_open_settings = on_open_settings
 
-        self.widgets = {
-            "clock": ClockWidget(root, config_mgr, on_open_settings=on_open_settings),
-            "system_monitor": SysMonitorWidget(root, config_mgr, on_open_settings=on_open_settings),
-            "battery": BatteryWidget(root, config_mgr, on_open_settings=on_open_settings),
-            "desktop_minidock": DesktopMiniDockWidget(root, config_mgr, on_open_settings=on_open_settings),
-            "todo_list": TodoListWidget(root, config_mgr, on_open_settings=on_open_settings),
-            "quick_access": QuickAccessWidget(root, config_mgr, on_open_settings=on_open_settings),
-            "pwa_apps": PwaWidget(root, config_mgr, on_open_settings=on_open_settings)
+        from wallpaper_layer import DesktopWallpaperWidget
+
+        self._widget_factories = {
+            "desktop_wallpaper": lambda: DesktopWallpaperWidget(root, config_mgr, on_open_settings=on_open_settings),
+            "clock": lambda: ClockWidget(root, config_mgr, on_open_settings=on_open_settings),
+            "system_monitor": lambda: SysMonitorWidget(root, config_mgr, on_open_settings=on_open_settings),
+            "battery": lambda: BatteryWidget(root, config_mgr, on_open_settings=on_open_settings),
+            "desktop_minidock": lambda: DesktopMiniDockWidget(root, config_mgr, on_open_settings=on_open_settings),
+            "todo_list": lambda: TodoListWidget(root, config_mgr, on_open_settings=on_open_settings),
+            "quick_access": lambda: QuickAccessWidget(root, config_mgr, on_open_settings=on_open_settings),
+            "pwa_apps": lambda: PwaWidget(root, config_mgr, on_open_settings=on_open_settings),
         }
+        self.widgets = _LazyWidgetMap(self._widget_factories)
         self.dock_lift_active = False
         self.start()
         self._last_configs = copy.deepcopy(self.config_mgr.data.get("widgets", {}))
 
+    @staticmethod
+    def _is_widget_open(widget):
+        if getattr(widget, "is_desktop_background", False):
+            return bool(widget.is_active())
+        return bool(widget.window and widget.window.winfo_exists())
+
     def start(self):
-        for w_id, widget in self.widgets.items():
-            if widget.is_enabled():
+        for w_id in self._widget_factories:
+            if bool(self.config_mgr.get_widget(w_id, "enabled", False)):
                 try:
-                    widget.show()
+                    self.widgets[w_id].show()
                 except Exception as e:
                     print(f"[Widgets] Error showing widget {w_id}: {e}")
 
     def get_all_hwnds(self):
         hwnds = set()
-        for w in self.widgets.values():
+        for w in self.widgets.instantiated_values():
+            if getattr(w, "is_desktop_background", False):
+                continue
             if w.window and w.window.winfo_exists():
                 hw = w.top_hwnd or user32.GetAncestor(w.window.winfo_id(), 2) or w.window.winfo_id()
                 if hw:
@@ -5064,7 +5101,9 @@ class DesktopWidgetManager:
         if lift == getattr(self, "dock_lift_active", False):
             return
         self.dock_lift_active = lift
-        for widget in self.widgets.values():
+        for widget in self.widgets.instantiated_values():
+            if getattr(widget, "is_desktop_background", False):
+                continue
             widget._last_z_state = None
         self.sync_z_order()
         if lift and dock_hwnd:
@@ -5077,7 +5116,9 @@ class DesktopWidgetManager:
         """Returns (cursor_over_any_widget, has_active_modal_drag_or_resize)."""
         over = False
         rect = wintypes.RECT()
-        for w in self.widgets.values():
+        for w in self.widgets.instantiated_values():
+            if getattr(w, "is_desktop_background", False):
+                continue
             if w.window and w.window.winfo_exists():
                 try:
                     hw = w.top_hwnd or user32.GetAncestor(w.window.winfo_id(), 2) or w.window.winfo_id()
@@ -5093,19 +5134,30 @@ class DesktopWidgetManager:
         """
         Single shared Win32 Z-order scan across all active widgets: keeps widgets visible during
         Windows 'Mostrar escritorio' (Taskbar corner, Dockbar button, or Win+D) and cleanly below
-        normal app windows during regular work.
+        normal app windows during regular work. Background wallpaper layers stay strictly below icons.
         """
+        for widget in self.widgets.instantiated_values():
+            if getattr(widget, "is_desktop_background", False) and widget.is_enabled():
+                try:
+                    widget.ensure_attached()
+                except Exception:
+                    pass
+
         excl = self.get_all_hwnds()
         if not excl:
             return
         lift = bool(getattr(self, "dock_lift_active", False) and self.config_mgr.get("general", "show_widgets_on_dock_hover", False))
         if lift:
-            for widget in self.widgets.values():
+            for widget in self.widgets.instantiated_values():
+                if getattr(widget, "is_desktop_background", False):
+                    continue
                 if widget.window and widget.window.winfo_exists():
                     widget._apply_z_order(force_topmost=True)
             return
         lowest_app, desk_cover = find_lowest_app_above_desktop(exclude_hwnds=excl)
-        for widget in self.widgets.values():
+        for widget in self.widgets.instantiated_values():
+            if getattr(widget, "is_desktop_background", False):
+                continue
             if widget.window and widget.window.winfo_exists():
                 widget._apply_z_order(lowest_app_override=lowest_app, desk_cover_override=desk_cover, exclude_hwnds=excl)
 
@@ -5113,33 +5165,48 @@ class DesktopWidgetManager:
         from custom_menu import CustomMenu
         if CustomMenu.has_active_menu():
             return True
-        for w in self.widgets.values():
+        for w in self.widgets.instantiated_values():
             if w.is_resizing or w.is_dragging or getattr(w, "_active_modal", None) is not None:
                 return True
         return False
 
+    def trim_memory(self):
+        for w in self.widgets.instantiated_values():
+            if hasattr(w, "trim_memory"):
+                try:
+                    w.trim_memory()
+                except Exception:
+                    pass
+
     def live_update(self):
         """Called whenever settings change in real-time."""
-        for w_id, widget in self.widgets.items():
+        for w_id in self._widget_factories:
             current = self.config_mgr.data.get("widgets", {}).get(w_id, {})
+            enabled = bool(current.get("enabled", False)) if isinstance(current, dict) else False
+            if not enabled and not self.widgets.is_instantiated(w_id):
+                self._last_configs[w_id] = copy.deepcopy(current)
+                continue
+            widget = self.widgets[w_id]
             previous = self._last_configs.get(w_id)
-            if current == previous and not getattr(widget, "_hiding", False) and widget.window and widget.window.winfo_exists():
+            is_open = self._is_widget_open(widget)
+            if current == previous and not getattr(widget, "_hiding", False) and is_open:
                 continue
             self._last_configs[w_id] = copy.deepcopy(current)
-            enabled = widget.is_enabled()
             if enabled:
-                if not widget.window or not widget.window.winfo_exists() or getattr(widget, "_hiding", False):
+                if not is_open or getattr(widget, "_hiding", False):
                     widget.show()
                 else:
                     widget._last_z_state = None
                     widget._redraw_now()
             else:
-                if widget.window and widget.window.winfo_exists():
+                if is_open:
                     widget.hide()
+                if not self._is_widget_open(widget) and not getattr(widget, "_hiding", False):
+                    dict.pop(self.widgets, w_id, None)
         self.sync_z_order()
 
     def close(self):
-        for widget in self.widgets.values():
+        for widget in self.widgets.instantiated_values():
             try:
                 widget.hide(animate=False)
             except Exception:

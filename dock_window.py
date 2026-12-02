@@ -892,11 +892,12 @@ class DockWindow:
                     if cached_ic is None:
                         while len(self._dynamic_icon_cache) >= 32:
                             self._dynamic_icon_cache.popitem(last=False)
+                        ic_sz = self._optimal_icon_cache_size()
                         if pref_icon and os.path.exists(pref_icon):
-                            cached_ic = icon_extractor.get_or_create_icon(it, size=128)
+                            cached_ic = icon_extractor.get_or_create_icon(it, size=ic_sz)
                         else:
                             cached_ic = icon_extractor.get_window_icon(
-                                hwnd, exe_path=exe_path, aumid=aumid_raw, name=name, size=128
+                                hwnd, exe_path=exe_path, aumid=aumid_raw, name=name, size=ic_sz
                             )
                         self._dynamic_icon_cache[cache_lookup] = cached_ic
                     else:
@@ -1679,10 +1680,19 @@ class DockWindow:
             )
         return pil_img
 
+    def _optimal_icon_cache_size(self):
+        try:
+            base_sz = float(self.config_mgr.get("appearance", "base_icon_size", 48) or 48)
+            max_z = float(self.config_mgr.get("appearance", "max_zoom", 1.7) or 1.7)
+            return max(64, min(160, int(math.ceil(base_sz * max(1.0, max_z) * 1.12))))
+        except Exception:
+            return 128
+
     def reload_items(self):
         """Loads pinned items from config, caches icons (including system actions), and merges dynamic open apps."""
         self.pinned_items = self.config_mgr.get_items()
         base_size = self.config_mgr.get("appearance", "base_icon_size", 48)
+        ic_sz = self._optimal_icon_cache_size()
 
         # Clear and reload icon cache (upgrade legacy pre-v2 cached icons cleanly)
         self.icon_cache.clear()
@@ -1699,7 +1709,7 @@ class DockWindow:
                     bname = os.path.basename(ic_p)
                     if ("cache" in ic_p.lower() and "icons" in ic_p.lower()) and not (bname.startswith("v2_") or bname.startswith("custom_")):
                         it["icon_path"] = ""
-                raw_ic = icon_extractor.get_or_create_icon(it, size=128)
+                raw_ic = icon_extractor.get_or_create_icon(it, size=ic_sz)
                 self.icon_cache[it_id] = self._apply_item_icon_sizing(raw_ic, it)
 
         # Re-attach dynamic icons if show_open_windows is active
