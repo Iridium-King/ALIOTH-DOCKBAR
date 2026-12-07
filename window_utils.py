@@ -927,6 +927,14 @@ def is_hwnd_behind(hwnd, ref_hwnd):
 _WALLPAPER_CACHE = {"path": "", "mtime": 0.0, "size": (0, 0), "img": None}
 
 
+def clear_wallpaper_cache():
+    """Releases cached blurred wallpaper image when trimming idle RAM."""
+    _WALLPAPER_CACHE["path"] = ""
+    _WALLPAPER_CACHE["mtime"] = 0.0
+    _WALLPAPER_CACHE["size"] = (0, 0)
+    _WALLPAPER_CACHE["img"] = None
+
+
 def get_blurred_desktop_backdrop(x, y, w, h, screen_w, screen_h, blur_radius=16):
     """
     Returns an RGBA crop of the user's real Windows wallpaper at screen rect (x, y, w, h)

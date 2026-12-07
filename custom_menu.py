@@ -10,6 +10,7 @@ from window_utils import (
     release_layered_surface,
     flatten_pil_for_colorkey,
     alpha_rounded_rect,
+    get_screen_metrics,
 )
 
 user32 = ctypes.windll.user32
@@ -283,9 +284,9 @@ class CustomMenu:
         s = self.scale
         self.width = self._compute_width()
         if compact_ratio < 1.0:
-            self.item_height = max(int(24 * s), int(self.base_item_height * compact_ratio))
-            self.header_height = max(int(16 * s), int(self.base_header_height * max(0.85, compact_ratio)))
-            self.sep_height = max(int(6 * s), int(self.base_sep_height * max(0.75, compact_ratio)))
+            self.item_height = max(int(22 * s), int(self.base_item_height * compact_ratio))
+            self.header_height = max(int(15 * s), int(self.base_header_height * max(0.82, compact_ratio)))
+            self.sep_height = max(int(5 * s), int(self.base_sep_height * max(0.70, compact_ratio)))
         else:
             self.item_height = self.base_item_height
             self.header_height = self.base_header_height
@@ -402,21 +403,23 @@ class CustomMenu:
         CustomMenu._active_menus.add(self)
         CustomMenu.sync_active_count()
 
-        sw = self.parent.winfo_screenwidth()
-        sh = self.parent.winfo_screenheight()
+        m = get_screen_metrics(self.parent, point=(int(x), int(y)))
+        wl, wt, wr, wb = m["work_left"], m["work_top"], m["work_right"], m["work_bottom"]
+        work_h = max(240, wb - wt)
+        max_h = max(160, work_h - 20)
 
         _, _, h = self._build_layout(compact_ratio=1.0)
-        if h > sh - 44:
-            _, _, h = self._build_layout(compact_ratio=max(0.72, (sh - 44) / h))
+        if h > max_h:
+            _, _, h = self._build_layout(compact_ratio=max(0.62, max_h / h))
 
-        x = min(max(8, int(x)), sw - self.width - 10)
-        if not self._is_submenu and int(y) + h > sh - 12:
+        x = min(max(wl + 8, int(x)), wr - self.width - 8)
+        if not self._is_submenu and int(y) + h > wb - 8:
             self.anchor_bottom = True
-            self.bottom_anchor_y = min(sh - 12, max(int(y), h + 12))
-            win_y = max(10, self.bottom_anchor_y - h)
+            self.bottom_anchor_y = min(wb - 8, max(wt + h + 8, int(y)))
+            win_y = max(wt + 8, self.bottom_anchor_y - h)
         else:
             self.anchor_bottom = False
-            self.anchor_y = max(10, min(int(y), sh - h - 10))
+            self.anchor_y = max(wt + 8, min(int(y), wb - h - 8))
             win_y = self.anchor_y
 
         self.anchor_x = x
@@ -693,33 +696,35 @@ class CustomMenu:
                     checked=ch.get("checked"),
                 )
 
-        sw = self.parent.winfo_screenwidth()
-        sh = self.parent.winfo_screenheight()
+        m = get_screen_metrics(self.parent, point=(int(self._cur_x), int(self._cur_y + row_y1)))
+        wl, wt, wr, wb = m["work_left"], m["work_top"], m["work_right"], m["work_bottom"]
+        work_h = max(240, wb - wt)
+        max_sub_h = max(160, work_h - 20)
         _, _, sub_h = sub._build_layout(compact_ratio=1.0)
-        if sub_h > sh - 44:
-            _, _, sub_h = sub._build_layout(compact_ratio=max(0.72, (sh - 44) / sub_h))
+        if sub_h > max_sub_h:
+            _, _, sub_h = sub._build_layout(compact_ratio=max(0.62, max_sub_h / sub_h))
         sub_w = sub.width
 
         overlap = int(4 * self.scale)
         right_x = self._cur_x + self.width - overlap
-        if right_x + sub_w <= sw - 8:
+        if right_x + sub_w <= wr - 8:
             sub_x = right_x
             self._submenu_side = "right"
         else:
             left_x = self._cur_x - sub_w + overlap
-            if left_x >= 8:
+            if left_x >= wl + 8:
                 sub_x = left_x
                 self._submenu_side = "left"
             else:
                 # Pick side with more room
-                if (sw - (self._cur_x + self.width)) >= self._cur_x:
-                    sub_x = max(8, sw - sub_w - 8)
+                if (wr - (self._cur_x + self.width)) >= (self._cur_x - wl):
+                    sub_x = max(wl + 8, wr - sub_w - 8)
                     self._submenu_side = "right"
                 else:
-                    sub_x = 8
+                    sub_x = wl + 8
                     self._submenu_side = "left"
 
-        sub_y = max(10, min(self._cur_y + int(row_y1) - int(6 * self.scale), sh - sub_h - 10))
+        sub_y = max(wt + 8, min(self._cur_y + int(row_y1) - int(6 * self.scale), wb - sub_h - 8))
 
         self._active_submenu = sub
         self._active_section_ref = sec

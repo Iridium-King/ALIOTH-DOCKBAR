@@ -5,7 +5,6 @@ import hashlib
 import ctypes
 from ctypes import wintypes
 from PIL import Image, ImageDraw, ImageFont
-import win32com.client
 from window_utils import alpha_rounded_rect
 
 user32 = ctypes.windll.user32
@@ -258,6 +257,7 @@ def resolve_target_and_icon(path):
 
     if path.lower().endswith('.lnk'):
         try:
+            import win32com.client
             shell = win32com.client.Dispatch("WScript.Shell")
             shortcut = shell.CreateShortcut(path)
             if shortcut.TargetPath:

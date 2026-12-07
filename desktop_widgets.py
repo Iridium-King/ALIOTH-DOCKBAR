@@ -19,7 +19,7 @@ from window_utils import (
     set_tool_window, update_layered_pil, release_layered_surface, animate_window, cancel_window_animation,
     flatten_pil_for_colorkey, alpha_rounded_rect, alpha_ellipse,
     alpha_line, resolve_styled_font, find_lowest_app_above_desktop,
-    get_battery_status, is_hwnd_behind, get_blurred_desktop_backdrop,
+    get_battery_status, is_hwnd_behind, get_blurred_desktop_backdrop, clear_wallpaper_cache,
     get_screen_metrics, fit_window_to_screen, enable_frameless_resize,
 )
 
@@ -59,6 +59,8 @@ comctl32.DefSubclassProc.argtypes = [wintypes.HWND, wintypes.UINT, wintypes.WPAR
 comctl32.DefSubclassProc.restype = ctypes.c_longlong
 comctl32.SetWindowSubclass.argtypes = [wintypes.HWND, SUBCLASSPROC, ctypes.c_size_t, ctypes.c_size_t]
 comctl32.SetWindowSubclass.restype = wintypes.BOOL
+comctl32.RemoveWindowSubclass.argtypes = [wintypes.HWND, SUBCLASSPROC, ctypes.c_size_t]
+comctl32.RemoveWindowSubclass.restype = wintypes.BOOL
 
 
 # Win32 Memory Status
@@ -240,6 +242,12 @@ class BaseDesktopWidget:
         self.resize_origin_y = 0
         self._last_resize_draw = 0.0
         self.update_job = None
+        self._panel_side = None
+        self._panel_target_w = None
+        self._panel_rect = None
+        self._panel_sleeping = False
+        self._on_panel_layout_dirty = None
+        self._on_remove_from_panel = None
 
         self.win_w, self.win_h = self._compute_dims()
 
@@ -304,6 +312,8 @@ class BaseDesktopWidget:
         return max(34, int(38 * self.dpi_scale))
 
     def _is_collapsed_view(self):
+        if self._panel_side is not None:
+            return False
         if bool(self.get_cfg("minimized", False)):
             return True
         if bool(self.get_cfg("auto_collapse", False)):
@@ -319,7 +329,10 @@ class BaseDesktopWidget:
         cw = self.get_cfg("custom_w", None)
         ch = self.get_cfg("custom_h", None)
         s = self._get_effective_scale()
-        w = max(self._min_w(), int(cw)) if cw is not None else max(self._min_w(), int(self.base_w * s))
+        if self._panel_side is not None and self._panel_target_w is not None:
+            w = max(self._min_w(), int(self._panel_target_w))
+        else:
+            w = max(self._min_w(), int(cw)) if cw is not None else max(self._min_w(), int(self.base_w * s))
         h = max(int(52 * self.dpi_scale), int(ch)) if ch is not None else max(int(52 * self.dpi_scale), int(self.base_h * s))
         return w, h
 
@@ -330,7 +343,9 @@ class BaseDesktopWidget:
         return w, full_h
 
     def _compute_anchored_pos(self, w, h):
-        """Computes exact physical screen (x, y), honoring anchor_preset across collapse/expand/restart."""
+        """Computes exact physical screen (x, y), honoring side-panel docking or anchor_preset."""
+        if self._panel_side is not None and self._panel_rect is not None:
+            return int(self._panel_rect[0]), int(self._panel_rect[1])
         mx1, my1, mx2, my2, wx1, wy1, wx2, wy2 = self._get_screen_and_work_bounds()
         sw = max(320, mx2 - mx1)
         sh = max(240, my2 - my1)
@@ -362,6 +377,7 @@ class BaseDesktopWidget:
             else:
                 x, y = self._compute_anchored_pos(new_w, new_h)
             cur_x, cur_y = self.window.winfo_x(), self.window.winfo_y()
+            old_h = self.win_h
             if new_w != self.win_w or new_h != self.win_h or x != cur_x or y != cur_y:
                 self.win_w = new_w
                 self.win_h = new_h
@@ -373,6 +389,13 @@ class BaseDesktopWidget:
                     )
                 if self.canvas:
                     self.canvas.config(width=new_w, height=new_h)
+                if (
+                    self._panel_side is not None
+                    and new_h != old_h
+                    and self._on_panel_layout_dirty
+                    and not getattr(self, "_in_panel_layout", False)
+                ):
+                    self._on_panel_layout_dirty()
         else:
             self.win_w = new_w
             self.win_h = new_h
@@ -590,11 +613,68 @@ class BaseDesktopWidget:
     def is_enabled(self):
         return bool(self.get_cfg("enabled", True))
 
+    def set_panel_sleeping(self, sleeping):
+        """Pauses periodic timers & hides HWND cleanly while its host Side Panel is closed."""
+        want = bool(sleeping)
+        if want:
+            self._panel_sleeping = True
+            self._hover_inside = False
+            self._hover_resize_dir = None
+            if self._collapse_job:
+                try:
+                    self.root.after_cancel(self._collapse_job)
+                except Exception:
+                    pass
+                self._collapse_job = None
+            if self.update_job:
+                try:
+                    self.root.after_cancel(self.update_job)
+                except Exception:
+                    pass
+                self.update_job = None
+            if hasattr(self, "_hide_task_tooltip"):
+                try:
+                    self._hide_task_tooltip()
+                except Exception:
+                    pass
+            if self.window and self.window.winfo_exists():
+                hwnd = self.top_hwnd or user32.GetAncestor(self.window.winfo_id(), 2) or self.window.winfo_id()
+                if hwnd:
+                    user32.ShowWindow(int(hwnd), 0)
+        else:
+            was = self._panel_sleeping
+            self._panel_sleeping = False
+            if was and self.window and self.window.winfo_exists():
+                hwnd = self.top_hwnd or user32.GetAncestor(self.window.winfo_id(), 2) or self.window.winfo_id()
+                if hwnd:
+                    user32.ShowWindow(int(hwnd), 4)
+                self._start_update_loop()
+
+    def trim_memory(self):
+        """Releases transient rendering caches safely when idle or panel-sleeping."""
+        self._card_bg_cache = None
+        if self._panel_sleeping or self._is_collapsed_view():
+            self._font_cache.clear()
+        elif len(self._font_cache) > 12:
+            self._font_cache.clear()
+        if self._panel_sleeping:
+            for name in ('_qa_icon_cache', '_icon_cache'):
+                cache = getattr(self, name, None)
+                if cache is not None and len(cache) > 12:
+                    cache.clear()
+
     def show(self):
+        if self._panel_sleeping:
+            return False
         if self.window and self.window.winfo_exists():
             self._hiding = False
-            animate_window(self.window, layered_hwnd=self.top_hwnd)
-            return
+            if self._panel_side is None:
+                animate_window(self.window, layered_hwnd=self.top_hwnd)
+            else:
+                hwnd = self.top_hwnd or user32.GetAncestor(self.window.winfo_id(), 2) or self.window.winfo_id()
+                if hwnd and not user32.IsWindowVisible(int(hwnd)):
+                    user32.ShowWindow(int(hwnd), 4)
+            return False
 
         self.win_w, self.win_h = self._compute_dims()
 
@@ -628,7 +708,9 @@ class BaseDesktopWidget:
 
         self._apply_z_order()
         self._start_update_loop()
-        animate_window(self.window, layered_hwnd=self.top_hwnd)
+        if self._panel_side is None:
+            animate_window(self.window, layered_hwnd=self.top_hwnd)
+        return True
 
     def hide(self, animate=True):
         if animate and self.window and self.window.winfo_exists():
@@ -678,7 +760,7 @@ class BaseDesktopWidget:
         and Win+D NEVER hide Clock, Battery, To-Do, or any other desktop widget!).
         When force_topmost=True (e.g. Dockbar hover reveal), promotes widget above open windows without activation.
         """
-        if not self.window or not self.window.winfo_exists():
+        if not self.window or not self.window.winfo_exists() or self._panel_sleeping or self._panel_side is not None:
             return
         try:
             hwnd = self.top_hwnd or user32.GetAncestor(self.window.winfo_id(), 2) or self.window.winfo_id()
@@ -757,7 +839,7 @@ class BaseDesktopWidget:
 
     def _detect_resize_dir(self, x, y):
         """Returns 8-point resize direction ('nw','n','ne','e','se','s','sw','w') or None."""
-        if bool(self.get_cfg("lock_position", False)) or self._is_collapsed_view():
+        if self._panel_side is not None or bool(self.get_cfg("lock_position", False)) or self._is_collapsed_view():
             return None
         if self._hit_min_button(x, y):
             return None
@@ -823,10 +905,10 @@ class BaseDesktopWidget:
         return mb[2] > mb[0] and mb[0] <= x <= mb[2] and mb[1] <= y <= mb[3]
 
     def _on_drag_start(self, event):
-        if self._hit_min_button(event.x, event.y):
+        if self._panel_side is None and self._hit_min_button(event.x, event.y):
             self._toggle_minimized()
             return
-        if bool(self.get_cfg("lock_position", False)):
+        if self._panel_side is not None or bool(self.get_cfg("lock_position", False)):
             self.is_resizing = False
             self.resize_dir = None
             self.is_dragging = False
@@ -963,10 +1045,10 @@ class BaseDesktopWidget:
 
     def _render_to_canvas(self, composite, w, h):
         """Renders true 32-bit per-pixel alpha layered glass card directly to screen."""
-        if not self.window or not self.window.winfo_exists():
+        if not self.window or not self.window.winfo_exists() or self._panel_sleeping:
             return
         # Draw 8-point resize handle dots directly on widget when hovered/resizing & unlocked
-        if w >= 100 and h >= 48 and not bool(self.get_cfg("lock_position", False)) and not self._is_collapsed_view():
+        if self._panel_side is None and w >= 100 and h >= 48 and not bool(self.get_cfg("lock_position", False)) and not self._is_collapsed_view():
             if self._hover_inside or self.is_resizing:
                 active_d = self.resize_dir or self._hover_resize_dir
                 handles = [
@@ -1040,22 +1122,29 @@ class BaseDesktopWidget:
         self._redraw_now()
 
     def _append_common_menu_items(self, menu):
-        is_min = bool(self.get_cfg("minimized", False))
-        menu.add_command("Expandir widget" if is_min else "Minimizar widget (barra compacta)", self._toggle_minimized, checked=is_min)
-        menu.add_command("Auto-desplegar al pasar el mouse", self._toggle_auto_collapse, checked=bool(self.get_cfg("auto_collapse", False)))
-        menu.add_command("Bloquear posición fija", self._toggle_lock_position, checked=bool(self.get_cfg("lock_position", False)))
+        if self._panel_side is not None:
+            if self._on_remove_from_panel:
+                menu.add_command("Sacar del Panel Lateral", self._on_remove_from_panel)
+        else:
+            is_min = bool(self.get_cfg("minimized", False))
+            menu.add_command("Expandir widget" if is_min else "Minimizar widget", self._toggle_minimized, checked=is_min)
 
-        sec_pos = menu.add_section("Posición rápida en pantalla", expanded=False)
-        cur_anc = self.get_cfg("anchor_preset", "")
-        sec_pos.add_command("Superior Izquierda", lambda: self._apply_anchor_preset("top_left"), checked=(cur_anc == "top_left"))
-        sec_pos.add_command("Superior Centro", lambda: self._apply_anchor_preset("top_center"), checked=(cur_anc == "top_center"))
-        sec_pos.add_command("Superior Derecha", lambda: self._apply_anchor_preset("top_right"), checked=(cur_anc == "top_right"))
-        sec_pos.add_command("Inferior Izquierda", lambda: self._apply_anchor_preset("bottom_left"), checked=(cur_anc == "bottom_left"))
-        sec_pos.add_command("Inferior Derecha", lambda: self._apply_anchor_preset("bottom_right"), checked=(cur_anc == "bottom_right"))
-        sec_pos.add_separator()
-        sec_pos.add_command("Restablecer posición inicial", self.reset_position)
+            sec_pos = menu.add_section("Posición y Comportamiento", expanded=False)
+            sec_pos.add_command("Bloquear posición fija", self._toggle_lock_position, checked=bool(self.get_cfg("lock_position", False)))
+            sec_pos.add_command("Fijar al fondo del escritorio", self._toggle_pinned, checked=bool(self.get_cfg("pinned_to_desktop", True)))
+            sec_pos.add_command("Auto-desplegar al pasar el mouse", self._toggle_auto_collapse, checked=bool(self.get_cfg("auto_collapse", False)))
+            sec_pos.add_separator()
+            sec_pos.add_header("Posición Rápida")
+            cur_anc = self.get_cfg("anchor_preset", "")
+            sec_pos.add_command("Superior Izquierda", lambda: self._apply_anchor_preset("top_left"), checked=(cur_anc == "top_left"))
+            sec_pos.add_command("Superior Centro", lambda: self._apply_anchor_preset("top_center"), checked=(cur_anc == "top_center"))
+            sec_pos.add_command("Superior Derecha", lambda: self._apply_anchor_preset("top_right"), checked=(cur_anc == "top_right"))
+            sec_pos.add_command("Inferior Izquierda", lambda: self._apply_anchor_preset("bottom_left"), checked=(cur_anc == "bottom_left"))
+            sec_pos.add_command("Inferior Derecha", lambda: self._apply_anchor_preset("bottom_right"), checked=(cur_anc == "bottom_right"))
+            sec_pos.add_separator()
+            sec_pos.add_command("Restablecer posición inicial", self.reset_position)
 
-        sec_sty = menu.add_section("Estilo y Fondo del Widget", expanded=False)
+        sec_sty = menu.add_section("Estilo y Fondo", expanded=False)
         cur_ws = self.get_cfg("widget_style", "cristal")
         sec_sty.add_command("Cristal Oscuro", lambda: self._set_widget_style("cristal"), checked=(cur_ws == "cristal"))
         sec_sty.add_command("Neón Ciberpunk", lambda: self._set_widget_style("neon"), checked=(cur_ws == "neon"))
@@ -1083,8 +1172,6 @@ class BaseDesktopWidget:
         sec_sz.add_command("Sólido (100%)", lambda: self._set_opacity_preset(1.0), checked=(cur_op >= 0.96))
 
         menu.add_separator()
-        pinned = self.get_cfg("pinned_to_desktop", True)
-        menu.add_command("Fijar al fondo del escritorio", self._toggle_pinned, checked=pinned)
         if self.on_open_settings:
             menu.add_command("Configuración General...", self.on_open_settings)
         menu.add_command("Ocultar este widget", self._hide_widget, danger=True)
@@ -1165,7 +1252,7 @@ class ClockWidget(BaseDesktopWidget):
         extra_h = 0
         if ch is None and not (ap == "square" and style in ("analogico", "analogico_suizo", "analogico_clasico", "analogico_neon")):
             extra_h = max(0, int((f_sc - 1.0) * 58 * s) + int((sp - 1.0) * 28 * s))
-        w = max(self._min_w(), int(cw)) if cw is not None else max(self._min_w(), int(bw * s))
+        w = max(self._min_w(), int(self._panel_target_w)) if (self._panel_side is not None and self._panel_target_w is not None) else (max(self._min_w(), int(cw)) if cw is not None else max(self._min_w(), int(bw * s)))
         h = max(int(56 * self.dpi_scale), int(ch)) if ch is not None else max(int(56 * self.dpi_scale), int(bh * s) + extra_h)
         return w, h
 
@@ -1207,11 +1294,10 @@ class ClockWidget(BaseDesktopWidget):
         menu = CustomMenu(self.window)
         cur_style = self.get_cfg("clock_style", "moderno")
         cur_align = self.get_cfg("alignment", "left")
-        menu.add_header("Opciones del Reloj")
-        menu.add_command("Formato 24 Horas", self._toggle_24h, checked=bool(self.get_cfg("format_24h", True)))
-        menu.add_command("Mostrar Segundero", self._toggle_seconds, checked=bool(self.get_cfg("show_seconds", False)))
-        menu.add_separator()
-        menu.add_header("Estilo Visual del Reloj")
+        cur_ap = (self.get_cfg("aspect_preset", "auto") or "auto").lower()
+
+        sec_style = menu.add_section("Estilo del Reloj", expanded=False)
+        sec_style.add_header("Digital")
         for st_id, st_lbl in (
             ("moderno", "Moderno (Cristal)"),
             ("minimal", "Minimalista"),
@@ -1219,14 +1305,18 @@ class ClockWidget(BaseDesktopWidget):
             ("clasico", "Clásico Editorial"),
             ("flip", "Flip Retro"),
             ("led", "LED Estudio"),
+        ):
+            sec_style.add_command(st_lbl, lambda k=st_id: self._set_style(k), checked=(cur_style == st_id))
+        sec_style.add_header("Analógico")
+        for st_id, st_lbl in (
             ("analogico", "Analógico Cristal"),
             ("analogico_suizo", "Analógico Suizo (Claro)"),
             ("analogico_clasico", "Analógico Cronógrafo"),
             ("analogico_neon", "Analógico Neón"),
         ):
-            menu.add_command(st_lbl, lambda k=st_id: self._set_style(k), checked=(cur_style == st_id))
+            sec_style.add_command(st_lbl, lambda k=st_id: self._set_style(k), checked=(cur_style == st_id))
+
         sec_ap = menu.add_section("Proporción del Reloj", expanded=False)
-        cur_ap = (self.get_cfg("aspect_preset", "auto") or "auto").lower()
         for ap_id, ap_lbl in (
             ("auto", "Automático Estándar"),
             ("wide", "Horizontal (3:1)"),
@@ -1234,13 +1324,18 @@ class ClockWidget(BaseDesktopWidget):
             ("square", "Cuadrado (1:1)"),
         ):
             sec_ap.add_command(ap_lbl, lambda a=ap_id: self._set_aspect_preset(a), checked=(cur_ap == ap_id))
-        menu.add_separator()
-        menu.add_header("Alineación y Colores")
-        menu.add_command("Alinear a la Izquierda", lambda: self._set_alignment("left"), checked=(cur_align == "left"))
-        menu.add_command("Centrado", lambda: self._set_alignment("center"), checked=(cur_align == "center"))
-        menu.add_command("Alinear a la Derecha", lambda: self._set_alignment("right"), checked=(cur_align == "right"))
-        menu.add_command("Color de la Hora...", lambda: self._pick_color("time_color", "Color de la Hora", "#ffffff"))
-        menu.add_command("Color de la Fecha...", lambda: self._pick_color("date_color", "Color de la Fecha", "#cbd5e1"))
+
+        sec_ac = menu.add_section("Alineación y Colores", expanded=False)
+        sec_ac.add_header("Alineación")
+        sec_ac.add_command("Alinear a la Izquierda", lambda: self._set_alignment("left"), checked=(cur_align == "left"))
+        sec_ac.add_command("Centrado", lambda: self._set_alignment("center"), checked=(cur_align == "center"))
+        sec_ac.add_command("Alinear a la Derecha", lambda: self._set_alignment("right"), checked=(cur_align == "right"))
+        sec_ac.add_header("Colores")
+        sec_ac.add_command("Color de la Hora...", lambda: self._pick_color("time_color", "Color de la Hora", "#ffffff"))
+        sec_ac.add_command("Color de la Fecha...", lambda: self._pick_color("date_color", "Color de la Fecha", "#cbd5e1"))
+
+        menu.add_command("Formato 24 Horas", self._toggle_24h, checked=bool(self.get_cfg("format_24h", True)))
+        menu.add_command("Mostrar Segundero", self._toggle_seconds, checked=bool(self.get_cfg("show_seconds", False)))
         menu.add_separator()
         self._append_common_menu_items(menu)
         menu.show(event.x_root, event.y_root)
@@ -1342,7 +1437,7 @@ class ClockWidget(BaseDesktopWidget):
         composite.alpha_composite(dial, (int(round(cx - d_sz / 2.0)), int(round(cy - d_sz / 2.0))))
 
     def _update_clock(self, force_draw=False):
-        if not self.window or not self.canvas:
+        if not self.window or not self.canvas or self._panel_sleeping:
             return
         if self.update_job:
             try:
@@ -1405,7 +1500,7 @@ class ClockWidget(BaseDesktopWidget):
 
         time_rgb = _hex_to_rgb(self.get_cfg("time_color", "#ffffff"), (255, 255, 255))
         date_rgb = _hex_to_rgb(self.get_cfg("date_color", "#cbd5e1"), (203, 213, 225))
-        if self._hover_inside:
+        if self._hover_inside and self._panel_side is None:
             bs = max(16, int(19 * self.dpi_scale))
             self._draw_min_button(composite, draw, w - bs - int(10 * s), int(8 * s), w - int(10 * s), int(8 * s) + bs, is_collapsed=False)
         else:
@@ -1632,16 +1727,16 @@ class SysMonitorWidget(BaseDesktopWidget):
         from custom_menu import CustomMenu
         menu = CustomMenu(self.window)
         cur_int = int(self.get_cfg("update_interval_sec", 2))
-        menu.add_header("Frecuencia de Muestreo")
-        menu.add_command("Cada 1 segundo", lambda: self._set_interval(1), checked=(cur_int == 1))
-        menu.add_command("Cada 2 segundos", lambda: self._set_interval(2), checked=(cur_int == 2))
-        menu.add_command("Cada 5 segundos", lambda: self._set_interval(5), checked=(cur_int == 5))
+        sec_freq = menu.add_section("Frecuencia de Muestreo", expanded=False)
+        sec_freq.add_command("Cada 1 segundo", lambda: self._set_interval(1), checked=(cur_int == 1))
+        sec_freq.add_command("Cada 2 segundos", lambda: self._set_interval(2), checked=(cur_int == 2))
+        sec_freq.add_command("Cada 5 segundos", lambda: self._set_interval(5), checked=(cur_int == 5))
         menu.add_separator()
         self._append_common_menu_items(menu)
         menu.show(event.x_root, event.y_root)
 
     def _update_stats(self):
-        if not self.window or not self.canvas:
+        if not self.window or not self.canvas or self._panel_sleeping:
             return
         if self.update_job:
             try:
@@ -1675,7 +1770,10 @@ class SysMonitorWidget(BaseDesktopWidget):
         pad_x = int(18 * s)
         draw.text((pad_x, int(13 * s)), "RENDIMIENTO DEL SISTEMA", fill=(148, 163, 184, 255), font=f_title)
         bs = max(17, int(19 * s))
-        self._draw_min_button(composite, draw, w - pad_x - bs, int(9 * s), w - pad_x, int(9 * s) + bs, is_collapsed=False)
+        if self._panel_side is None:
+            self._draw_min_button(composite, draw, w - pad_x - bs, int(9 * s), w - pad_x, int(9 * s) + bs, is_collapsed=False)
+        else:
+            self.min_btn_rect = (0, 0, 0, 0)
         t_bb = draw.textbbox((0, 0), "A", font=f_title)
         hdr_div = max(int(30 * s), int(15 * s) + (t_bb[3] - t_bb[1]) + int(5 * s))
         alpha_line(composite, [(pad_x, hdr_div), (w - pad_x, hdr_div)], fill=(255, 255, 255, 25), width=1)
@@ -1779,14 +1877,15 @@ class TodoListWidget(BaseDesktopWidget):
 
     def show(self):
         self._ensure_notebooks()
-        super().show()
-        if self.canvas:
+        created = super().show()
+        if created and self.canvas:
             self.canvas.bind("<Button-1>", self._on_canvas_click)
             self.canvas.bind("<B1-Motion>", self._on_canvas_b1_motion)
             self.canvas.bind("<ButtonRelease-1>", self._on_canvas_b1_release)
             self.canvas.bind("<Motion>", self._on_motion, add="+")
             self.canvas.bind("<Leave>", self._on_leave, add="+")
             self.canvas.bind("<MouseWheel>", self._on_mousewheel)
+        return created
 
     def hide(self, animate=True):
         self._hide_task_tooltip()
@@ -3119,13 +3218,14 @@ class TodoListWidget(BaseDesktopWidget):
                 menu.add_command("Eliminar tarea", lambda k=tid: self._delete_task(k), danger=True)
                 menu.add_separator()
 
-        menu.add_header(f"Cuaderno: {active_nb.get('name', 'Tareas')}")
         menu.add_command("+ Nueva Tarea...", self._open_new_task_modal)
-        menu.add_command("Configuración de Pestañas...", self._open_notebooks_modal)
-        menu.add_command("Ver tareas completadas", lambda: (self.set_cfg("show_completed", not show_comp), self._render()), checked=show_comp)
-        menu.add_command("Alargar automáticamente según lista", lambda: (self.set_cfg("auto_grow", not auto_gr), self._render()), checked=auto_gr)
-        menu.add_command("Importar bandeja Outlook (todo_inbox.json)", self._manual_ingest_inbox)
-        menu.add_command("Limpiar Tareas Completadas", self._clear_completed)
+        sec_nb_opts = menu.add_section(f"Cuaderno: {active_nb.get('name', 'Tareas')}", expanded=False)
+        sec_nb_opts.add_command("Configuración de Pestañas...", self._open_notebooks_modal)
+        sec_nb_opts.add_command("Ver tareas completadas", lambda: (self.set_cfg("show_completed", not show_comp), self._render()), checked=show_comp)
+        sec_nb_opts.add_command("Alargar automáticamente según lista", lambda: (self.set_cfg("auto_grow", not auto_gr), self._render()), checked=auto_gr)
+        sec_nb_opts.add_separator()
+        sec_nb_opts.add_command("Importar bandeja Outlook (todo_inbox.json)", self._manual_ingest_inbox)
+        sec_nb_opts.add_command("Limpiar Tareas Completadas", self._clear_completed)
         if len(notebooks) > 1:
             sec_nb = menu.add_section("Cambiar de Cuaderno", expanded=False)
             for nb in notebooks:
@@ -3190,7 +3290,7 @@ class TodoListWidget(BaseDesktopWidget):
         return lines
 
     def _render(self):
-        if not self.window or not self.canvas:
+        if not self.window or not self.canvas or self._panel_sleeping:
             return
 
         notebooks, active_nb = self._get_active_notebook()
@@ -3257,7 +3357,10 @@ class TodoListWidget(BaseDesktopWidget):
             cur_y = self.window.winfo_y() if (self.window and self.window.winfo_exists()) else int(self.get_cfg("y", self.default_y))
             avail_work_h = max(int(220 * s), int(wy2 - max(wy1, cur_y) - 8))
             cfg_max_auto = self.get_cfg("max_auto_h", None)
-            if cfg_max_auto is not None:
+            if self._panel_side is not None:
+                panel_cap = getattr(self, "_panel_max_auto_h", None)
+                max_auto_h = min(avail_work_h, int(panel_cap) if panel_cap else int(560 * self.dpi_scale))
+            elif cfg_max_auto is not None:
                 max_auto_h = min(avail_work_h, int(float(cfg_max_auto) * self.dpi_scale))
             else:
                 max_auto_h = avail_work_h
@@ -3282,13 +3385,16 @@ class TodoListWidget(BaseDesktopWidget):
         tab_y2 = tab_y1 + tab_h
 
         # Top-right header buttons: [⚙] [—] (the green '+' Nueva Tarea button moved to Row 2 left!)
-        # 1. '—' Minimize button at far right
+        # 1. '—' Minimize button at far right (hidden when docked in a Side Panel)
         mx2 = w - pad_x
-        mx1 = mx2 - btn_s
-        self._draw_min_button(composite, draw, mx1, by1, mx2, by2, is_collapsed=False)
-
+        if self._panel_side is None:
+            mx1 = mx2 - btn_s
+            self._draw_min_button(composite, draw, mx1, by1, mx2, by2, is_collapsed=False)
+            gx2 = mx1 - int(5 * s)
+        else:
+            self.min_btn_rect = (0, 0, 0, 0)
+            gx2 = mx2
         # 2. '⚙' Notebook Settings button next to Minimize
-        gx2 = mx1 - int(5 * s)
         gx1 = gx2 - btn_s
         self.gear_btn_rect = (gx1, by1, gx2, by2)
         hov_gear = (self.hovered_zone == ("btn", "gear"))
@@ -3738,6 +3844,8 @@ class QuickAccessWidget(BaseDesktopWidget):
         self.is_expanded = False
         self._ole_target = None
         self._subclass_ref = None
+        self._drop_bound_hwnd = None
+        self._drop_canvas_hwnd = None
         self._drop_queue = queue.SimpleQueue()
         self._ext_drag_hover = False
         self._last_ext_drag_render = False
@@ -3745,18 +3853,52 @@ class QuickAccessWidget(BaseDesktopWidget):
         self._reorder_target_idx = None
 
     def show(self):
-        super().show()
-        if self.canvas:
+        created = super().show()
+        if created and self.canvas:
             self.canvas.bind("<Motion>", self._on_motion, add="+")
             self.canvas.bind("<Leave>", self._on_leave, add="+")
             self._setup_drop()
+        return created
+
+    def _teardown_drop(self):
+        if self._subclass_ref is not None:
+            if self._drop_bound_hwnd:
+                try:
+                    comctl32.RemoveWindowSubclass(int(self._drop_bound_hwnd), self._subclass_ref, 201)
+                except Exception:
+                    pass
+            if self._drop_canvas_hwnd:
+                try:
+                    comctl32.RemoveWindowSubclass(int(self._drop_canvas_hwnd), self._subclass_ref, 202)
+                except Exception:
+                    pass
+        if self._ole_target is not None:
+            ole_pack = _get_ole_drop_target_cls()
+            if ole_pack:
+                pcom = ole_pack[0]
+                for hw in (self._drop_canvas_hwnd, self._drop_bound_hwnd):
+                    if hw:
+                        try:
+                            pcom.RevokeDragDrop(int(hw))
+                        except Exception:
+                            pass
+
+    def hide(self, animate=True):
+        if not animate:
+            self._teardown_drop()
+        super().hide(animate=animate)
+        if not animate:
+            self._subclass_ref = None
+            self._ole_target = None
+            self._drop_bound_hwnd = None
+            self._drop_canvas_hwnd = None
 
     def _start_update_loop(self):
         self._render()
         self._poll_drops()
 
     def _poll_drops(self):
-        if not self.window or not self.window.winfo_exists():
+        if not self.window or not self.window.winfo_exists() or self._panel_sleeping:
             return
         try:
             while not self._drop_queue.empty():
@@ -3778,6 +3920,10 @@ class QuickAccessWidget(BaseDesktopWidget):
         try:
             top_hwnd = self.top_hwnd or user32.GetAncestor(self.window.winfo_id(), 2) or self.window.winfo_id()
             canvas_hwnd = self.canvas.winfo_id()
+            if not top_hwnd or self._drop_bound_hwnd == int(top_hwnd):
+                return
+            self._drop_bound_hwnd = int(top_hwnd)
+            self._drop_canvas_hwnd = int(canvas_hwnd) if canvas_hwnd else None
             ole_ok = False
             ole_pack = _get_ole_drop_target_cls()
             if ole_pack:
@@ -3873,20 +4019,18 @@ class QuickAccessWidget(BaseDesktopWidget):
                 hit_idx = i
                 break
 
-        menu.add_header("Accesos Rápidos")
         if 0 <= hit_idx < len(items):
             it_name = items[hit_idx].get("name", "Elemento")[:24]
             menu.add_command(f"Abrir {it_name}", lambda it=items[hit_idx]: _launch_target_item(it.get("target", ""), it.get("args", ""), it.get("url", "")))
             menu.add_command(f"Eliminar '{it_name}'", lambda i=hit_idx: self._remove_item_at(i), danger=True)
             menu.add_separator()
         menu.add_command("+ Añadir Archivo o Acceso...", self._add_item_dialog)
+        sec_mode = menu.add_section("Modo de Interacción", expanded=False)
+        sec_mode.add_command("Estático (Siempre visible)", lambda: self._set_mode("static"), checked=(cur_mode == "static"))
+        sec_mode.add_command("Abrir al pasar el mouse", lambda: self._set_mode("hover_open"), checked=(cur_mode == "hover_open"))
+        sec_mode.add_command("Expandir al pasar el mouse", lambda: self._set_mode("hover_expand"), checked=(cur_mode == "hover_expand"))
         if items:
             menu.add_command("Vaciar todos los accesos", self._clear_all_items, danger=True)
-        menu.add_separator()
-        menu.add_header("Modo de Interacción")
-        menu.add_command("Estático (Siempre visible)", lambda: self._set_mode("static"), checked=(cur_mode == "static"))
-        menu.add_command("Abrir al pasar el mouse", lambda: self._set_mode("hover_open"), checked=(cur_mode == "hover_open"))
-        menu.add_command("Expandir al pasar el mouse", lambda: self._set_mode("hover_expand"), checked=(cur_mode == "hover_expand"))
         menu.add_separator()
         self._append_common_menu_items(menu)
         menu.show(event.x_root, event.y_root)
@@ -4009,7 +4153,7 @@ class QuickAccessWidget(BaseDesktopWidget):
             self._apply_z_order()
 
     def _render(self):
-        if not self.window or not self.canvas:
+        if not self.window or not self.canvas or self._panel_sleeping:
             return
 
         items = self.get_cfg("items", [])
@@ -4022,14 +4166,20 @@ class QuickAccessWidget(BaseDesktopWidget):
         sp = self._get_spacing_mult()
         mode = self.get_cfg("mode", "hover_expand")
 
-        collapsed = (mode == "hover_open" and not self.is_expanded and not self.is_resizing and not self._ext_drag_hover)
+        collapsed = (self._panel_side is None and mode == "hover_open" and not self.is_expanded and not self.is_resizing and not self._ext_drag_hover)
         size = int((46 if (mode == "hover_expand" and self.is_expanded) else 40) * s)
         spacing = max(4, int(12 * s * sp))
         pad_x = int(16 * s)
         cw = self.get_cfg("custom_w", None)
         ch = self.get_cfg("custom_h", None)
 
-        if collapsed:
+        if self._panel_side is not None and self._panel_target_w is not None:
+            w = max(self._min_w(), int(self._panel_target_w))
+            cols = max(1, (w - pad_x * 2 + spacing) // (size + spacing))
+            rows = max(1, math.ceil(max(1, len(items)) / cols))
+            need_h = pad_x + rows * size + max(0, rows - 1) * spacing + pad_x
+            h = max(self._min_h(), need_h)
+        elif collapsed:
             w = int(155 * s)
             h = int(46 * s)
         elif cw is not None and ch is not None:
@@ -4120,10 +4270,11 @@ class PwaWidget(BaseDesktopWidget):
                     self.set_cfg("apps", detected[:6])
             except Exception:
                 pass
-        super().show()
-        if self.canvas:
+        created = super().show()
+        if created and self.canvas:
             self.canvas.bind("<Motion>", self._on_motion, add="+")
             self.canvas.bind("<Leave>", self._on_leave, add="+")
+        return created
 
     def _start_update_loop(self):
         self._render()
@@ -4159,17 +4310,16 @@ class PwaWidget(BaseDesktopWidget):
     def _on_context_menu(self, event):
         from custom_menu import CustomMenu
         menu = CustomMenu(self.window)
-        menu.add_header("Aplicaciones Web / PWA")
         try:
             import app_search
             installed = app_search.get_installed_pwas()
             cur_apps = self.get_cfg("apps", [])
             cur_keys = {a.get("id") for a in cur_apps} | {(a.get("target", "") + a.get("args", "")).lower() for a in cur_apps if a.get("target")}
-            for pwa in installed[:8]:
-                is_on = (pwa["id"] in cur_keys) or ((pwa["target"] + pwa.get("args", "")).lower() in cur_keys)
-                menu.add_command(pwa["name"][:32], lambda p=pwa: self._toggle_installed_pwa(p), checked=is_on)
             if installed:
-                menu.add_separator()
+                sec_pwas = menu.add_section("PWAs Instaladas", expanded=False)
+                for pwa in installed[:12]:
+                    is_on = (pwa["id"] in cur_keys) or ((pwa["target"] + pwa.get("args", "")).lower() in cur_keys)
+                    sec_pwas.add_command(pwa["name"][:32], lambda p=pwa: self._toggle_installed_pwa(p), checked=is_on)
         except Exception:
             pass
         menu.add_command("+ Añadir Web App (URL)...", self._add_pwa_dialog)
@@ -4266,7 +4416,7 @@ class PwaWidget(BaseDesktopWidget):
         return ic
 
     def _render(self):
-        if not self.window or not self.canvas:
+        if not self.window or not self.canvas or self._panel_sleeping:
             return
 
         apps = self.get_cfg("apps", [])
@@ -4283,7 +4433,13 @@ class PwaWidget(BaseDesktopWidget):
         pad_x = int(16 * s)
         cw = self.get_cfg("custom_w", None)
         ch = self.get_cfg("custom_h", None)
-        if cw is not None and ch is not None:
+        if self._panel_side is not None and self._panel_target_w is not None:
+            w = max(self._min_w(), int(self._panel_target_w))
+            cols = max(1, (w - pad_x * 2 + spacing) // (app_w + spacing))
+            rows = max(1, math.ceil(num_apps / cols))
+            need_h = pad_x + rows * app_w + max(0, rows - 1) * spacing + pad_x
+            h = max(self._min_h(), need_h)
+        elif cw is not None and ch is not None:
             w = max(self._min_w(), int(cw))
             cols = max(1, (w - pad_x * 2 + spacing) // (app_w + spacing))
             rows = max(1, math.ceil(num_apps / cols))
@@ -4351,11 +4507,13 @@ class DesktopMiniDockWidget(BaseDesktopWidget):
         self.action_icons = {}
 
     def show(self):
-        self._load_icons()
-        super().show()
-        if self.canvas:
+        if not self.action_icons:
+            self._load_icons()
+        created = super().show()
+        if created and self.canvas:
             self.canvas.bind("<Motion>", self._on_motion, add="+")
             self.canvas.bind("<Leave>", self._on_leave, add="+")
+        return created
 
     def _load_icons(self):
         import icon_extractor
@@ -4438,12 +4596,8 @@ class DesktopMiniDockWidget(BaseDesktopWidget):
             print(f"[MiniDock] Error executing action {act_id}: {e}")
 
     def _render(self):
-        if not self.window or not self.canvas:
+        if not self.window or not self.canvas or self._panel_sleeping:
             return
-
-        if self._is_collapsed_view():
-            self.btn_rects = []
-            self._render_collapsed_pill("Mini-Dock", f"{len(self.buttons)} acciones")
             return
 
         if not self.is_resizing:
@@ -4505,11 +4659,21 @@ class BatteryWidget(BaseDesktopWidget):
     def __init__(self, root, config_mgr, on_open_settings=None):
         super().__init__(root, config_mgr, "battery", default_x=320, default_y=50, default_w=246, default_h=102, on_open_settings=on_open_settings)
         self._last_bat_sig = None
+        self._bat_base_cache = None
         self._pct_hit_rect = (0, 0, 0, 0)
         self._press_x = 0
         self._press_y = 0
         self._press_moved = False
         self._pressed_on_pct = False
+
+    def trim_memory(self):
+        self._bat_base_cache = None
+        super().trim_memory()
+
+    def hide(self, animate=True):
+        self._bat_base_cache = None
+        self._last_bat_sig = None
+        super().hide(animate=animate)
 
     def _open_power_settings(self):
         for uri in ("ms-settings:powersleep", "ms-settings:batterysaver"):
@@ -4649,7 +4813,7 @@ class BatteryWidget(BaseDesktopWidget):
         composite.alpha_composite(frosted_fill)
 
     def _render(self):
-        if not self.window or not self.window.winfo_exists():
+        if not self.window or not self.window.winfo_exists() or self._panel_sleeping:
             return
         bat = get_battery_status()
         has_bat = bat.get("has_battery", False)
@@ -4684,28 +4848,42 @@ class BatteryWidget(BaseDesktopWidget):
             self._set_window_size_live(fw, fh)
 
         w, h = self.win_w, self.win_h
-        s = min(w / 246.0, h / 102.0) if self.get_cfg("custom_w") else self._get_effective_scale()
+        s = min(w / 246.0, h / 102.0) if (self.get_cfg("custom_w") or self._panel_side is not None) else self._get_effective_scale()
         w_style = self.get_cfg("widget_style", "cristal") or "cristal"
         show_sub = bool(self.get_cfg("show_status_text", True))
         wx_cur = self.window.winfo_x() if (self.window and self.window.winfo_exists()) else 0
         wy_cur = self.window.winfo_y() if (self.window and self.window.winfo_exists()) else 0
-        sig = (
+        base_sig = (
             w, h, wx_cur, wy_cur, has_bat, pct, charging, saver, life_min, style, accent_rgb, show_sub,
             w_style, self.get_cfg("opacity", 0.88), self.get_cfg("bg_color", ""),
             self.get_cfg("bg_image", ""), self.get_cfg("font_family", ""),
-            self.get_cfg("font_scale", 1.0), bool(self._hover_inside),
-            self._hover_resize_dir, self.is_resizing, bool(self.get_cfg("lock_position", False)),
+            self.get_cfg("font_scale", 1.0), self.get_cfg("item_spacing", 1.0),
+        )
+        sig = (
+            base_sig, bool(self._hover_inside), self._hover_resize_dir,
+            self.is_resizing, bool(self.get_cfg("lock_position", False)), self._panel_side,
         )
         if sig == self._last_bat_sig:
             return
         self._last_bat_sig = sig
 
-        composite = self._build_card_surface(w, h, accent_rgb=accent_rgb)
-        draw = ImageDraw.Draw(composite, "RGBA")
-
         pad = max(8, int(12 * s))
         btn_s = max(16, int(18 * s))
-        self._draw_min_button(composite, draw, w - pad - btn_s, pad - 2, w - pad, pad - 2 + btn_s, is_collapsed=False)
+
+        # Reuse cached frosted-glass card + telemetry when ONLY hover/resize overlay state changed
+        if self._bat_base_cache is not None and self._bat_base_cache[0] == base_sig:
+            composite = self._bat_base_cache[1].copy()
+            self._pct_hit_rect = self._bat_base_cache[2]
+            if self._panel_side is None:
+                draw_ov = ImageDraw.Draw(composite, "RGBA")
+                self._draw_min_button(composite, draw_ov, w - pad - btn_s, pad - 2, w - pad, pad - 2 + btn_s, is_collapsed=False)
+            else:
+                self.min_btn_rect = (0, 0, 0, 0)
+            self._render_to_canvas(composite, w, h)
+            return
+
+        composite = self._build_card_surface(w, h, accent_rgb=accent_rgb)
+        draw = ImageDraw.Draw(composite, "RGBA")
 
         if not has_bat:
             st_label = "Corriente AC"
@@ -4990,6 +5168,11 @@ class BatteryWidget(BaseDesktopWidget):
             by = pad + btn_s // 2 - 2
             draw.polygon([(bx + 2, by - 5), (bx - 3, by + 1), (bx + 1, by + 1), (bx - 2, by + 6), (bx + 4, by - 1), (bx, by - 1)], fill=(250, 204, 21, 245))
 
+        self._bat_base_cache = (base_sig, composite.copy(), self._pct_hit_rect)
+        if self._panel_side is None:
+            self._draw_min_button(composite, draw, w - pad - btn_s, pad - 2, w - pad, pad - 2 + btn_s, is_collapsed=False)
+        else:
+            self.min_btn_rect = (0, 0, 0, 0)
         self._render_to_canvas(composite, w, h)
 
     def _set_style(self, style_name):
@@ -5046,6 +5229,12 @@ class _LazyWidgetMap(dict):
         return dict.__contains__(self, key)
 
 
+def _create_wallpaper_widget(root, config_mgr, on_open_settings=None):
+    # Lazy import keeps d3d11.dll/dxgi.dll unloaded unless custom desktop wallpaper is enabled
+    from wallpaper_layer import DesktopWallpaperWidget
+    return DesktopWallpaperWidget(root, config_mgr, on_open_settings=on_open_settings)
+
+
 class DesktopWidgetManager:
     """Manages lifecycle and live settings synchronization of all desktop widgets."""
     def __init__(self, root, config_mgr, on_open_settings=None):
@@ -5053,10 +5242,10 @@ class DesktopWidgetManager:
         self.config_mgr = config_mgr
         self.on_open_settings = on_open_settings
 
-        from wallpaper_layer import DesktopWallpaperWidget
+        from side_panels import SidePanelController
 
         self._widget_factories = {
-            "desktop_wallpaper": lambda: DesktopWallpaperWidget(root, config_mgr, on_open_settings=on_open_settings),
+            "desktop_wallpaper": lambda: _create_wallpaper_widget(root, config_mgr, on_open_settings=on_open_settings),
             "clock": lambda: ClockWidget(root, config_mgr, on_open_settings=on_open_settings),
             "system_monitor": lambda: SysMonitorWidget(root, config_mgr, on_open_settings=on_open_settings),
             "battery": lambda: BatteryWidget(root, config_mgr, on_open_settings=on_open_settings),
@@ -5066,9 +5255,11 @@ class DesktopWidgetManager:
             "pwa_apps": lambda: PwaWidget(root, config_mgr, on_open_settings=on_open_settings),
         }
         self.widgets = _LazyWidgetMap(self._widget_factories)
+        self.side_panels = SidePanelController(root, config_mgr, self, on_open_settings=on_open_settings)
         self.dock_lift_active = False
         self.start()
         self._last_configs = copy.deepcopy(self.config_mgr.data.get("widgets", {}))
+        self._last_side_panels = copy.deepcopy(self.config_mgr.data.get("side_panels", {}))
 
     @staticmethod
     def _is_widget_open(widget):
@@ -5076,11 +5267,21 @@ class DesktopWidgetManager:
             return bool(widget.is_active())
         return bool(widget.window and widget.window.winfo_exists())
 
+    def _wire_panel_callbacks(self, w_id, widget):
+        widget._on_remove_from_panel = lambda wid=w_id: self.side_panels.remove_widget_from_panel(wid)
+
     def start(self):
+        self.side_panels.sync_with_config()
         for w_id in self._widget_factories:
+            if self.side_panels.get_assigned_side(w_id) is not None:
+                if self.widgets.is_instantiated(w_id):
+                    self._wire_panel_callbacks(w_id, self.widgets[w_id])
+                continue
             if bool(self.config_mgr.get_widget(w_id, "enabled", False)):
                 try:
-                    self.widgets[w_id].show()
+                    w = self.widgets[w_id]
+                    self._wire_panel_callbacks(w_id, w)
+                    w.show()
                 except Exception as e:
                     print(f"[Widgets] Error showing widget {w_id}: {e}")
 
@@ -5088,6 +5289,8 @@ class DesktopWidgetManager:
         hwnds = set()
         for w in self.widgets.instantiated_values():
             if getattr(w, "is_desktop_background", False):
+                continue
+            if getattr(w, "_panel_side", None) is not None:
                 continue
             if w.window and w.window.winfo_exists():
                 hw = w.top_hwnd or user32.GetAncestor(w.window.winfo_id(), 2) or w.window.winfo_id()
@@ -5102,7 +5305,7 @@ class DesktopWidgetManager:
             return
         self.dock_lift_active = lift
         for widget in self.widgets.instantiated_values():
-            if getattr(widget, "is_desktop_background", False):
+            if getattr(widget, "is_desktop_background", False) or getattr(widget, "_panel_side", None) is not None:
                 continue
             widget._last_z_state = None
         self.sync_z_order()
@@ -5117,7 +5320,7 @@ class DesktopWidgetManager:
         over = False
         rect = wintypes.RECT()
         for w in self.widgets.instantiated_values():
-            if getattr(w, "is_desktop_background", False):
+            if getattr(w, "is_desktop_background", False) or getattr(w, "_panel_sleeping", False):
                 continue
             if w.window and w.window.winfo_exists():
                 try:
@@ -5128,7 +5331,8 @@ class DesktopWidgetManager:
                             break
                 except Exception:
                     pass
-        return over, self.has_open_modals_or_resizing()
+        sp_over, sp_busy = self.side_panels.get_hover_and_busy_state(pt_x, pt_y)
+        return (over or sp_over), (self.has_open_modals_or_resizing() or sp_busy)
 
     def sync_z_order(self):
         """
@@ -5144,22 +5348,23 @@ class DesktopWidgetManager:
                     pass
 
         excl = self.get_all_hwnds()
-        if not excl:
-            return
-        lift = bool(getattr(self, "dock_lift_active", False) and self.config_mgr.get("general", "show_widgets_on_dock_hover", False))
-        if lift:
-            for widget in self.widgets.instantiated_values():
-                if getattr(widget, "is_desktop_background", False):
-                    continue
-                if widget.window and widget.window.winfo_exists():
-                    widget._apply_z_order(force_topmost=True)
-            return
-        lowest_app, desk_cover = find_lowest_app_above_desktop(exclude_hwnds=excl)
-        for widget in self.widgets.instantiated_values():
-            if getattr(widget, "is_desktop_background", False):
-                continue
-            if widget.window and widget.window.winfo_exists():
-                widget._apply_z_order(lowest_app_override=lowest_app, desk_cover_override=desk_cover, exclude_hwnds=excl)
+        if excl:
+            lift = bool(getattr(self, "dock_lift_active", False) and self.config_mgr.get("general", "show_widgets_on_dock_hover", False))
+            if lift:
+                for widget in self.widgets.instantiated_values():
+                    if getattr(widget, "is_desktop_background", False) or getattr(widget, "_panel_side", None) is not None:
+                        continue
+                    if widget.window and widget.window.winfo_exists():
+                        widget._apply_z_order(force_topmost=True)
+            else:
+                lowest_app, desk_cover = find_lowest_app_above_desktop(exclude_hwnds=excl)
+                for widget in self.widgets.instantiated_values():
+                    if getattr(widget, "is_desktop_background", False) or getattr(widget, "_panel_side", None) is not None:
+                        continue
+                    if widget.window and widget.window.winfo_exists():
+                        widget._apply_z_order(lowest_app_override=lowest_app, desk_cover_override=desk_cover, exclude_hwnds=excl)
+
+        self.side_panels.sync_z_order()
 
     def has_open_modals_or_resizing(self):
         from custom_menu import CustomMenu
@@ -5177,16 +5382,37 @@ class DesktopWidgetManager:
                     w.trim_memory()
                 except Exception:
                     pass
+        self.side_panels.trim_memory()
+        clear_wallpaper_cache()
+
+    def preview_side_panel_zone(self, side, start_pct=20, end_pct=80, thickness_px=6, color="#38bdf8"):
+        self.side_panels.preview_zone(side, start_pct, end_pct, thickness_px, color)
 
     def live_update(self):
         """Called whenever settings change in real-time."""
+        self.side_panels.sync_with_config()
+        self._last_side_panels = copy.deepcopy(self.config_mgr.data.get("side_panels", {}))
+
         for w_id in self._widget_factories:
             current = self.config_mgr.data.get("widgets", {}).get(w_id, {})
+            assigned_side = self.side_panels.get_assigned_side(w_id)
+            if assigned_side is not None:
+                if self.widgets.is_instantiated(w_id):
+                    widget = self.widgets[w_id]
+                    self._wire_panel_callbacks(w_id, widget)
+                    previous = self._last_configs.get(w_id)
+                    if current != previous and not getattr(widget, "_panel_sleeping", False):
+                        widget._redraw_now()
+                        self.side_panels.relayout_if_open(assigned_side)
+                self._last_configs[w_id] = copy.deepcopy(current)
+                continue
+
             enabled = bool(current.get("enabled", False)) if isinstance(current, dict) else False
             if not enabled and not self.widgets.is_instantiated(w_id):
                 self._last_configs[w_id] = copy.deepcopy(current)
                 continue
             widget = self.widgets[w_id]
+            self._wire_panel_callbacks(w_id, widget)
             previous = self._last_configs.get(w_id)
             is_open = self._is_widget_open(widget)
             if current == previous and not getattr(widget, "_hiding", False) and is_open:
@@ -5206,6 +5432,7 @@ class DesktopWidgetManager:
         self.sync_z_order()
 
     def close(self):
+        self.side_panels.close()
         for widget in self.widgets.instantiated_values():
             try:
                 widget.hide(animate=False)

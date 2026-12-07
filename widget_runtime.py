@@ -5,7 +5,12 @@ from local_state import create_instance_mutex, close_instance_mutex, desktop_nam
 
 
 def any_widget_enabled(config):
-    return any(isinstance(value, dict) and value.get('enabled') for value in config.data.get('widgets', {}).values())
+    if any(isinstance(value, dict) and value.get('enabled') for value in config.data.get('widgets', {}).values()):
+        return True
+    sp = config.data.get('side_panels', {})
+    if isinstance(sp, dict):
+        return any(isinstance(v, dict) and v.get('enabled') for v in sp.values())
+    return False
 
 
 class WidgetRuntime:
@@ -69,6 +74,14 @@ class WidgetRuntime:
         if self.active and self.manager:
             return self.manager.get_hover_and_busy_state(pt_x, pt_y)
         return False, False
+
+    def trim_memory(self):
+        if self.active and self.manager:
+            self.manager.trim_memory()
+
+    def preview_side_panel_zone(self, side, start_pct=20, end_pct=80, thickness_px=6, color="#38bdf8"):
+        if self.active and self.manager and hasattr(self.manager, "preview_side_panel_zone"):
+            self.manager.preview_side_panel_zone(side, start_pct, end_pct, thickness_px, color)
 
     def _watch(self):
         self.job = None

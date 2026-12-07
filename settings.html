@@ -1196,6 +1196,95 @@
       border-color: var(--accent);
     }
 
+    .sp-monitor-preview {
+      display: flex;
+      align-items: center;
+      gap: 16px;
+      padding: 12px 14px;
+      margin-bottom: 10px;
+      border-radius: 12px;
+      background: rgba(12, 17, 29, 0.72);
+      border: 1px solid rgba(148, 163, 184, 0.16);
+      flex-wrap: wrap;
+    }
+
+    .sp-screen-mock {
+      position: relative;
+      width: 170px;
+      height: 104px;
+      border-radius: 8px;
+      background: linear-gradient(145deg, #0f172a 0%, #1e293b 100%);
+      border: 2px solid rgba(148, 163, 184, 0.35);
+      box-shadow: inset 0 0 20px rgba(0, 0, 0, 0.45);
+      flex-shrink: 0;
+      overflow: hidden;
+    }
+
+    .sp-screen-taskbar {
+      position: absolute;
+      left: 0;
+      right: 0;
+      bottom: 0;
+      height: 10px;
+      background: rgba(15, 23, 42, 0.92);
+      border-top: 1px solid rgba(255, 255, 255, 0.08);
+    }
+
+    .sp-zone-mock {
+      position: absolute;
+      border-radius: 3px;
+      background: rgba(56, 189, 248, 0.48);
+      border: 1px solid #38bdf8;
+      transition: all 0.12s ease;
+    }
+
+    .sp-guide-mock {
+      position: absolute;
+      border-radius: 99px;
+      transition: all 0.12s ease;
+    }
+
+    .sp-widget-list {
+      display: flex;
+      flex-direction: column;
+      gap: 7px;
+      margin-top: 8px;
+    }
+
+    .sp-widget-row {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      padding: 9px 12px;
+      border-radius: 10px;
+      background: rgba(255, 255, 255, 0.03);
+      border: 1px solid rgba(148, 163, 184, 0.14);
+      transition: background 0.15s ease, border-color 0.15s ease;
+    }
+
+    .sp-widget-row.active {
+      background: rgba(59, 130, 246, 0.10);
+      border-color: rgba(59, 130, 246, 0.34);
+    }
+
+    .sp-badge {
+      font-size: 10.5px;
+      font-weight: 600;
+      padding: 2px 8px;
+      border-radius: 999px;
+      background: rgba(56, 189, 248, 0.14);
+      color: #7dd3fc;
+      border: 1px solid rgba(56, 189, 248, 0.32);
+      white-space: nowrap;
+    }
+
+    .sp-badge.other {
+      background: rgba(245, 158, 11, 0.13);
+      color: #fcd34d;
+      border-color: rgba(245, 158, 11, 0.30);
+    }
+
     footer {
       flex-shrink: 0;
       padding: 13px 28px;
@@ -1247,6 +1336,10 @@
     <button class="tab-btn" onclick="switchTab('widgets', this)">
       <svg class="ico" viewBox="0 0 24 24"><rect x="2" y="3" width="20" height="14" rx="2"/><line x1="8" y1="21" x2="16" y2="21"/><line x1="12" y1="17" x2="12" y2="21"/></svg>
       Widgets de Escritorio
+    </button>
+    <button class="tab-btn" onclick="switchTab('sidepanels', this)">
+      <svg class="ico" viewBox="0 0 24 24"><rect x="3" y="3" width="18" height="18" rx="2"/><line x1="9" y1="3" x2="9" y2="21"/><line x1="15" y1="3" x2="15" y2="21"/></svg>
+      Paneles Laterales
     </button>
     <div style="margin-left:auto; display:flex; align-items:center; gap:9px; padding-right:4px;" title="Activado: despliega secciones automáticamente al pasar el mouse. Desactivado: solo al hacer clic manual.">
       <span id="auto-expand-label" style="font-size:12px; font-weight:600; color:var(--text-muted); white-space:nowrap;">Despliegue: Automático</span>
@@ -2912,6 +3005,21 @@
           </div>
         </div>
       </div>
+
+      <!-- TAB 5: PANELES LATERALES AUTO-DESPLEGABLES -->
+      <div id="tab-sidepanels" class="tab-content">
+        <div class="card" style="padding:14px 18px;">
+          <div style="display:flex; align-items:center; justify-content:space-between; gap:12px; flex-wrap:wrap;">
+            <div>
+              <div class="setting-label">Paneles Laterales Auto-Desplegables</div>
+              <div class="setting-desc">Agrupa widgets en el borde izquierdo o derecho para mantener tu escritorio limpio. Al cerrar el panel, sus widgets pausan animaciones y ahorran RAM.</div>
+            </div>
+            <span class="sp-badge">Sin hooks globales • Seguro corporativo</span>
+          </div>
+        </div>
+
+        <div id="side-panels-cards-mount" style="display:flex; flex-direction:column; gap:16px;"></div>
+      </div>
     </main>
   </div>
 
@@ -4471,6 +4579,9 @@
       syncWidgetTypographyUI('quick_access', wq);
       syncWidgetTypographyUI('pwa_apps', wp);
 
+      renderSidePanelsUI(cfg.side_panels || {});
+      syncWidgetSidePanelBadges(cfg.side_panels || {});
+
       renderItems(cfg.items || []);
     }
 
@@ -4654,6 +4765,479 @@
           body: JSON.stringify({widget_id: wId, settings: settings})
         });
       } catch (e) { console.error(e); }
+    }
+
+    const SIDE_PANEL_WIDGET_DEFS = [
+      {id: 'clock', label: 'Reloj y Fecha', desc: 'Hora, formato 24h y fecha en vivo'},
+      {id: 'todo_list', label: 'Lista de Tareas (To-Do)', desc: 'Cuadernos con pestañas y Outlook'},
+      {id: 'battery', label: 'Batería', desc: 'Porcentaje y estado de energía'},
+      {id: 'system_monitor', label: 'Rendimiento (CPU / RAM / Disco)', desc: 'Métricas del sistema en tiempo real'},
+      {id: 'quick_access', label: 'Accesos Rápidos', desc: 'Apps y archivos frecuentes (Drag & Drop)'},
+      {id: 'pwa_apps', label: 'Web Apps / PWAs', desc: 'Accesos a aplicaciones web fijadas'},
+      {id: 'desktop_minidock', label: 'Mini-Dock de Acciones', desc: 'Escritorio, Bloqueo, Papelera, Recortes'}
+    ];
+    let _spMountBuilt = false;
+    let _spPreviewTimer = null;
+
+    function _getSidePanelCfg(side) {
+      const def = {
+        enabled: false, widgets: [],
+        act_start_pct: 20, act_end_pct: 80, act_thickness_px: 6, open_delay_ms: 120,
+        guide_enabled: true, guide_opacity: 0.45, guide_color: '#38bdf8', guide_width_px: 4,
+        panel_width: 320, panel_style: 'cristal', panel_opacity: 0.90, pinned_open: false
+      };
+      const cur = (currentConfig && currentConfig.side_panels && currentConfig.side_panels[side]) || {};
+      return {...def, ...cur, widgets: Array.isArray(cur.widgets) ? [...cur.widgets] : []};
+    }
+
+    function ensureSidePanelsScaffold() {
+      const mount = document.getElementById('side-panels-cards-mount');
+      if (!mount || _spMountBuilt) return;
+      _spMountBuilt = true;
+      ['left', 'right'].forEach(side => {
+        const isLeft = side === 'left';
+        const title = isLeft ? 'Panel Lateral Izquierdo' : 'Panel Lateral Derecho';
+        const sideDesc = isLeft ? 'Borde izquierdo del monitor principal' : 'Borde derecho del monitor principal';
+        const card = document.createElement('div');
+        card.className = 'card collapsible';
+        card.setAttribute('data-spcard', side);
+        card.innerHTML = `
+          <div class="card-title">
+            <span class="card-head-left">
+              <svg class="ico ico-accent" viewBox="0 0 24 24"><rect x="3" y="3" width="18" height="18" rx="2"/>${isLeft ? '<line x1="9" y1="3" x2="9" y2="21"/>' : '<line x1="15" y1="3" x2="15" y2="21"/>'}</svg>
+              ${title}
+              <span class="sp-badge" id="sp_${side}_summary" style="display:none;"></span>
+            </span>
+            <span class="card-head-right">
+              <label class="switch" onclick="event.stopPropagation()" title="Activar / Desactivar ${title}">
+                <input type="checkbox" id="sp_${side}_enabled" onchange="updateSidePanel('${side}', {enabled: this.checked})">
+                <span class="slider"></span>
+              </label>
+              <svg class="ico collapse-chevron" viewBox="0 0 24 24"><polyline points="6 9 12 15 18 9"/></svg>
+            </span>
+          </div>
+          <div class="card-body">
+            <div class="sp-monitor-preview">
+              <div class="sp-screen-mock" id="sp_${side}_mock">
+                <div class="sp-zone-mock" id="sp_${side}_zone_mock"></div>
+                <div class="sp-guide-mock" id="sp_${side}_guide_mock"></div>
+                <div class="sp-screen-taskbar"></div>
+              </div>
+              <div style="flex:1; min-width:200px; display:flex; flex-direction:column; gap:8px;">
+                <div class="setting-label">${sideDesc}</div>
+                <div class="setting-desc" id="sp_${side}_zone_desc">Área de activación: 20%–80% vertical (6 px)</div>
+                <div style="display:flex; gap:8px; flex-wrap:wrap; margin-top:2px;">
+                  <button type="button" class="btn btn-primary" style="padding:6px 12px;" onclick="previewSidePanelZone('${side}')">
+                    <svg class="ico ico-sm" viewBox="0 0 24 24"><path d="M1 12s4-8 11-8 11 8 11 8-4 8-11 8-11-8-11-8z"/><circle cx="12" cy="12" r="3"/></svg>
+                    Vista previa en pantalla
+                  </button>
+                </div>
+              </div>
+            </div>
+
+            <div class="widget-typo-heading">Área de Activación en Pantalla y Antirroces</div>
+            <div class="setting-row">
+              <div class="setting-info">
+                <span class="setting-label">Inicio Vertical de Activación</span>
+                <span class="setting-desc">Altura superior desde donde empieza la zona sensible (evita botones X o esquinas)</span>
+              </div>
+              <div class="slider-container">
+                <input type="range" id="sp_${side}_start" min="0" max="95" step="1" value="20" oninput="onSidePanelZoneInput('${side}', 'start', parseInt(this.value))">
+                <span class="slider-val" id="lbl-sp-${side}-start">20%</span>
+              </div>
+            </div>
+            <div class="setting-row">
+              <div class="setting-info">
+                <span class="setting-label">Fin Vertical de Activación</span>
+                <span class="setting-desc">Límite inferior de la zona sensible (evita barra de tareas y esquinas)</span>
+              </div>
+              <div class="slider-container">
+                <input type="range" id="sp_${side}_end" min="5" max="100" step="1" value="80" oninput="onSidePanelZoneInput('${side}', 'end', parseInt(this.value))">
+                <span class="slider-val" id="lbl-sp-${side}-end">80%</span>
+              </div>
+            </div>
+            <div class="setting-row">
+              <div class="setting-info">
+                <span class="setting-label">Grosor del Área de Activación</span>
+                <span class="setting-desc">Píxeles desde el borde físico donde se activa al acercar el cursor</span>
+              </div>
+              <div class="slider-container">
+                <input type="range" id="sp_${side}_thick" min="2" max="32" step="1" value="6" oninput="onSidePanelZoneInput('${side}', 'thick', parseInt(this.value))">
+                <span class="slider-val" id="lbl-sp-${side}-thick">6 px</span>
+              </div>
+            </div>
+            <div class="setting-row">
+              <div class="setting-info">
+                <span class="setting-label">Retardo Anti-Roces al Pasar el Mouse</span>
+                <span class="setting-desc">Tiempo de espera antes de abrir para evitar despliegues accidentales</span>
+              </div>
+              <div class="slider-container">
+                <input type="range" id="sp_${side}_delay" min="0" max="600" step="20" value="120" oninput="updateSidePanel('${side}', {open_delay_ms: parseInt(this.value)}); updateLabel('lbl-sp-${side}-delay', this.value + ' ms')">
+                <span class="slider-val" id="lbl-sp-${side}-delay">120 ms</span>
+              </div>
+            </div>
+
+            <div class="widget-typo-heading" style="margin-top:8px;">Línea / Pestaña Guía en el Borde</div>
+            <div class="setting-row">
+              <div class="setting-info">
+                <span class="setting-label">Mostrar Pestaña / Línea Guía</span>
+                <span class="setting-desc">Indicador discreto no intrusivo que marca exactamente dónde pasar el mouse</span>
+              </div>
+              <label class="switch">
+                <input type="checkbox" id="sp_${side}_guide_en" checked onchange="updateSidePanel('${side}', {guide_enabled: this.checked})">
+                <span class="slider"></span>
+              </label>
+            </div>
+            <div class="setting-row">
+              <div class="setting-info">
+                <span class="setting-label">Transparencia / Opacidad de la Guía</span>
+                <span class="setting-desc">Ajusta la visibilidad de 0% (totalmente invisible) a 100%</span>
+              </div>
+              <div class="slider-container">
+                <input type="range" id="sp_${side}_guide_op" min="0" max="1" step="0.05" value="0.45" oninput="updateSidePanel('${side}', {guide_opacity: parseFloat(this.value)}); updateLabel('lbl-sp-${side}-gop', Math.round(this.value*100)+'%')">
+                <span class="slider-val" id="lbl-sp-${side}-gop">45%</span>
+              </div>
+            </div>
+            <div class="setting-row">
+              <div class="setting-info">
+                <span class="setting-label">Color y Grosor de la Línea Guía</span>
+                <span class="setting-desc">Personaliza el acento visual y ancho en píxeles de la pestaña guía</span>
+              </div>
+              <div style="display:flex; gap:10px; align-items:center; flex-wrap:wrap; justify-content:flex-end;">
+                <input type="color" id="sp_${side}_guide_col" style="opacity:0; width:0; height:0;" onchange="document.getElementById('sp_${side}_guide_sw').style.backgroundColor=this.value; updateSidePanel('${side}', {guide_color: this.value})">
+                <div class="color-swatch" id="sp_${side}_guide_sw" title="Color de la guía" onclick="document.getElementById('sp_${side}_guide_col').click()"></div>
+                <div class="slider-container" style="width:140px;">
+                  <input type="range" id="sp_${side}_guide_w" min="2" max="10" step="1" value="4" oninput="updateSidePanel('${side}', {guide_width_px: parseInt(this.value)}); updateLabel('lbl-sp-${side}-gw', this.value + ' px')">
+                  <span class="slider-val" id="lbl-sp-${side}-gw">4 px</span>
+                </div>
+              </div>
+            </div>
+
+            <div class="widget-typo-heading" style="margin-top:8px;">Apariencia y Fijación del Panel</div>
+            <div class="setting-row">
+              <div class="setting-info">
+                <span class="setting-label">Mantener Panel Fijado Abierto</span>
+                <span class="setting-desc">También puedes alternar el botón Fijar directo en la cabecera del panel</span>
+              </div>
+              <label class="switch">
+                <input type="checkbox" id="sp_${side}_pinned" onchange="updateSidePanel('${side}', {pinned_open: this.checked})">
+                <span class="slider"></span>
+              </label>
+            </div>
+            <div class="setting-row">
+              <div class="setting-info">
+                <span class="setting-label">Ancho del Panel Desplegado</span>
+                <span class="setting-desc">Los widgets se ajustan automáticamente; también puedes arrastrar el borde interior del panel</span>
+              </div>
+              <div class="slider-container">
+                <input type="range" id="sp_${side}_width" min="220" max="640" step="1" value="320" oninput="updateSidePanel('${side}', {panel_width: parseInt(this.value)}); updateLabel('lbl-sp-${side}-w', this.value + ' px')">
+                <span class="slider-val" id="lbl-sp-${side}-w">320 px</span>
+              </div>
+            </div>
+            <div class="setting-row">
+              <div class="setting-info">
+                <span class="setting-label">Estilo Visual y Opacidad del Contenedor</span>
+                <span class="setting-desc">Acabado del panel lateral flotante</span>
+              </div>
+              <div style="display:flex; gap:10px; align-items:center; flex-wrap:wrap; justify-content:flex-end;">
+                <select class="select-input" id="sp_${side}_style" onchange="updateSidePanel('${side}', {panel_style: this.value})">
+                  <option value="cristal">Cristal Oscuro</option>
+                  <option value="neon">Neón</option>
+                  <option value="minimal">Minimalista</option>
+                  <option value="oled">Negro OLED</option>
+                  <option value="acrilico">Acrílico Azul</option>
+                  <option value="editorial">Editorial Dorado</option>
+                </select>
+                <div class="slider-container" style="width:145px;">
+                  <input type="range" id="sp_${side}_opacity" min="0.25" max="1.0" step="0.05" value="0.90" oninput="updateSidePanel('${side}', {panel_opacity: parseFloat(this.value)}); updateLabel('lbl-sp-${side}-op', Math.round(this.value*100)+'%')">
+                  <span class="slider-val" id="lbl-sp-${side}-op">90%</span>
+                </div>
+              </div>
+            </div>
+
+            <div class="widget-typo-heading" style="margin-top:8px;">Widgets Agrupados en Este Panel</div>
+            <div class="setting-desc" style="margin-bottom:6px;">Los widgets marcados vivirán únicamente dentro de este panel (desaparecen del escritorio y se ordenan de arriba hacia abajo).</div>
+            <div class="sp-widget-list" id="sp_${side}_widgets_list"></div>
+          </div>
+        `;
+        mount.appendChild(card);
+      });
+    }
+
+    function _syncSidePanelDiagram(side, cfg) {
+      const st = Math.max(0, Math.min(95, parseInt(cfg.act_start_pct ?? 20, 10)));
+      const en = Math.max(st + 5, Math.min(100, parseInt(cfg.act_end_pct ?? 80, 10)));
+      const th = Math.max(2, Math.min(32, parseInt(cfg.act_thickness_px ?? 6, 10)));
+      const gEn = cfg.guide_enabled !== false;
+      const gOp = Math.max(0, Math.min(1, parseFloat(cfg.guide_opacity ?? 0.45)));
+      const gCol = cfg.guide_color || '#38bdf8';
+      const isLeft = side === 'left';
+
+      const zoneEl = document.getElementById(`sp_${side}_zone_mock`);
+      if (zoneEl) {
+        zoneEl.style.top = st + '%';
+        zoneEl.style.height = Math.max(6, en - st) + '%';
+        zoneEl.style.width = Math.max(5, Math.min(22, Math.round(th * 0.75))) + 'px';
+        zoneEl.style.left = isLeft ? '0px' : 'auto';
+        zoneEl.style.right = isLeft ? 'auto' : '0px';
+      }
+      const guideEl = document.getElementById(`sp_${side}_guide_mock`);
+      if (guideEl) {
+        guideEl.style.display = (gEn && gOp > 0.01) ? 'block' : 'none';
+        guideEl.style.top = st + '%';
+        guideEl.style.height = Math.max(6, en - st) + '%';
+        guideEl.style.width = Math.max(2, Math.min(7, parseInt(cfg.guide_width_px ?? 4, 10))) + 'px';
+        guideEl.style.backgroundColor = gCol;
+        guideEl.style.opacity = String(gOp);
+        guideEl.style.left = isLeft ? '0px' : 'auto';
+        guideEl.style.right = isLeft ? 'auto' : '0px';
+      }
+      const desc = document.getElementById(`sp_${side}_zone_desc`);
+      if (desc) {
+        desc.textContent = `Área de activación: ${st}%–${en}% vertical (${th} px de grosor)`;
+      }
+    }
+
+    function onSidePanelZoneInput(side, kind, val) {
+      const cfg = _getSidePanelCfg(side);
+      let st = parseInt(cfg.act_start_pct ?? 20, 10);
+      let en = parseInt(cfg.act_end_pct ?? 80, 10);
+      let th = parseInt(cfg.act_thickness_px ?? 6, 10);
+      const patch = {};
+      if (kind === 'start') {
+        st = Math.max(0, Math.min(95, val));
+        if (en < st + 5) {
+          en = Math.min(100, st + 5);
+          const endEl = document.getElementById(`sp_${side}_end`);
+          if (endEl) endEl.value = en;
+          updateLabel(`lbl-sp-${side}-end`, en + '%');
+        }
+        updateLabel(`lbl-sp-${side}-start`, st + '%');
+        patch.act_start_pct = st;
+        patch.act_end_pct = en;
+      } else if (kind === 'end') {
+        en = Math.max(5, Math.min(100, val));
+        if (st > en - 5) {
+          st = Math.max(0, en - 5);
+          const stEl = document.getElementById(`sp_${side}_start`);
+          if (stEl) stEl.value = st;
+          updateLabel(`lbl-sp-${side}-start`, st + '%');
+        }
+        updateLabel(`lbl-sp-${side}-end`, en + '%');
+        patch.act_start_pct = st;
+        patch.act_end_pct = en;
+      } else {
+        th = Math.max(2, Math.min(32, val));
+        updateLabel(`lbl-sp-${side}-thick`, th + ' px');
+        patch.act_thickness_px = th;
+      }
+      updateSidePanel(side, patch);
+      clearTimeout(_spPreviewTimer);
+      _spPreviewTimer = setTimeout(() => previewSidePanelZone(side), 40);
+    }
+
+    async function previewSidePanelZone(side) {
+      const cfg = _getSidePanelCfg(side);
+      try {
+        await fetch('/api/preview_side_panel_zone', {
+          method: 'POST',
+          headers: {'Content-Type': 'application/json'},
+          body: JSON.stringify({
+            side: side,
+            start_pct: cfg.act_start_pct ?? 20,
+            end_pct: cfg.act_end_pct ?? 80,
+            thickness_px: cfg.act_thickness_px ?? 6,
+            color: cfg.guide_color || '#38bdf8'
+          })
+        });
+      } catch (e) { console.error(e); }
+    }
+
+    async function updateSidePanel(side, settings) {
+      if (!currentConfig) currentConfig = {};
+      if (!currentConfig.side_panels) currentConfig.side_panels = {};
+      const cur = _getSidePanelCfg(side);
+      Object.assign(cur, settings || {});
+      currentConfig.side_panels[side] = cur;
+      _syncSidePanelDiagram(side, cur);
+      _syncSidePanelSummaryBadge(side, cur);
+      syncWidgetSidePanelBadges(currentConfig.side_panels);
+      try {
+        const res = await fetch('/api/set_side_panel', {
+          method: 'POST',
+          headers: {'Content-Type': 'application/json'},
+          body: JSON.stringify({side: side, settings: settings})
+        });
+        const data = await res.json();
+        if (data && data.side_panels) {
+          currentConfig.side_panels = data.side_panels;
+          renderSidePanelsUI(data.side_panels);
+          syncWidgetSidePanelBadges(data.side_panels);
+        }
+      } catch (e) { console.error(e); }
+    }
+
+    function toggleSidePanelWidget(side, wId, checked) {
+      const cur = _getSidePanelCfg(side);
+      let list = [...cur.widgets];
+      if (checked) {
+        if (!list.includes(wId)) list.push(wId);
+      } else {
+        list = list.filter(x => x !== wId);
+      }
+      updateSidePanel(side, {widgets: list});
+    }
+
+    function moveSidePanelWidget(side, idx, delta) {
+      const cur = _getSidePanelCfg(side);
+      const list = [...cur.widgets];
+      const dst = idx + delta;
+      if (idx < 0 || idx >= list.length || dst < 0 || dst >= list.length) return;
+      const tmp = list[idx];
+      list[idx] = list[dst];
+      list[dst] = tmp;
+      updateSidePanel(side, {widgets: list});
+    }
+
+    function _syncSidePanelSummaryBadge(side, cfg) {
+      const b = document.getElementById(`sp_${side}_summary`);
+      if (!b) return;
+      if (cfg.enabled) {
+        const n = (cfg.widgets || []).length;
+        b.textContent = `${n} widget${n === 1 ? '' : 's'} • Activo`;
+        b.style.display = 'inline-flex';
+      } else {
+        b.style.display = 'none';
+      }
+    }
+
+    function renderSidePanelsUI(sidePanels) {
+      ensureSidePanelsScaffold();
+      if (!currentConfig) currentConfig = {};
+      currentConfig.side_panels = sidePanels || {};
+      ['left', 'right'].forEach(side => {
+        const other = side === 'left' ? 'right' : 'left';
+        const cfg = _getSidePanelCfg(side);
+        const otherCfg = _getSidePanelCfg(other);
+        const otherSet = new Set(otherCfg.widgets || []);
+
+        const enEl = document.getElementById(`sp_${side}_enabled`);
+        if (enEl) enEl.checked = !!cfg.enabled;
+        const stEl = document.getElementById(`sp_${side}_start`);
+        if (stEl) stEl.value = cfg.act_start_pct ?? 20;
+        updateLabel(`lbl-sp-${side}-start`, (cfg.act_start_pct ?? 20) + '%');
+        const endEl = document.getElementById(`sp_${side}_end`);
+        if (endEl) endEl.value = cfg.act_end_pct ?? 80;
+        updateLabel(`lbl-sp-${side}-end`, (cfg.act_end_pct ?? 80) + '%');
+        const thEl = document.getElementById(`sp_${side}_thick`);
+        if (thEl) thEl.value = cfg.act_thickness_px ?? 6;
+        updateLabel(`lbl-sp-${side}-thick`, (cfg.act_thickness_px ?? 6) + ' px');
+        const dlEl = document.getElementById(`sp_${side}_delay`);
+        if (dlEl) dlEl.value = cfg.open_delay_ms ?? 120;
+        updateLabel(`lbl-sp-${side}-delay`, (cfg.open_delay_ms ?? 120) + ' ms');
+
+        const gEn = document.getElementById(`sp_${side}_guide_en`);
+        if (gEn) gEn.checked = cfg.guide_enabled !== false;
+        const gOp = document.getElementById(`sp_${side}_guide_op`);
+        if (gOp) gOp.value = cfg.guide_opacity ?? 0.45;
+        updateLabel(`lbl-sp-${side}-gop`, Math.round((cfg.guide_opacity ?? 0.45) * 100) + '%');
+        const gCol = cfg.guide_color || '#38bdf8';
+        const gSw = document.getElementById(`sp_${side}_guide_sw`);
+        if (gSw) gSw.style.backgroundColor = gCol;
+        const gIn = document.getElementById(`sp_${side}_guide_col`);
+        if (gIn) gIn.value = gCol;
+        const gW = document.getElementById(`sp_${side}_guide_w`);
+        if (gW) gW.value = cfg.guide_width_px ?? 4;
+        updateLabel(`lbl-sp-${side}-gw`, (cfg.guide_width_px ?? 4) + ' px');
+
+        const pinEl = document.getElementById(`sp_${side}_pinned`);
+        if (pinEl) pinEl.checked = !!cfg.pinned_open;
+        const wEl = document.getElementById(`sp_${side}_width`);
+        if (wEl) wEl.value = cfg.panel_width ?? 320;
+        updateLabel(`lbl-sp-${side}-w`, (cfg.panel_width ?? 320) + ' px');
+        const stSel = document.getElementById(`sp_${side}_style`);
+        if (stSel) stSel.value = cfg.panel_style || 'cristal';
+        const opEl = document.getElementById(`sp_${side}_opacity`);
+        if (opEl) opEl.value = cfg.panel_opacity ?? 0.90;
+        updateLabel(`lbl-sp-${side}-op`, Math.round((cfg.panel_opacity ?? 0.90) * 100) + '%');
+
+        _syncSidePanelDiagram(side, cfg);
+        _syncSidePanelSummaryBadge(side, cfg);
+
+        const listBox = document.getElementById(`sp_${side}_widgets_list`);
+        if (!listBox) return;
+        const defMap = new Map(SIDE_PANEL_WIDGET_DEFS.map(d => [d.id, d]));
+        const selectedIds = (cfg.widgets || []).filter(id => defMap.has(id));
+        const selectedSet = new Set(selectedIds);
+        const unselectedDefs = SIDE_PANEL_WIDGET_DEFS.filter(d => !selectedSet.has(d.id));
+        listBox.innerHTML = '';
+
+        selectedIds.forEach((wid, idx) => {
+          const def = defMap.get(wid);
+          const row = document.createElement('div');
+          row.className = 'sp-widget-row active';
+          row.innerHTML = `
+            <label style="display:flex; align-items:center; gap:10px; cursor:pointer; flex:1; min-width:0;">
+              <input type="checkbox" checked onchange="toggleSidePanelWidget('${side}', '${wid}', this.checked)" style="width:16px; height:16px; accent-color:#38bdf8; cursor:pointer;">
+              <div style="min-width:0;">
+                <div class="setting-label">${escapeHtml(def.label)}</div>
+                <div class="setting-desc">${escapeHtml(def.desc)}</div>
+              </div>
+            </label>
+            <div style="display:flex; align-items:center; gap:5px;">
+              ${idx > 0 ? `<button type="button" class="btn-icon" title="Subir" onclick="moveSidePanelWidget('${side}', ${idx}, -1)">${SVG.up}</button>` : ''}
+              ${idx < selectedIds.length - 1 ? `<button type="button" class="btn-icon" title="Bajar" onclick="moveSidePanelWidget('${side}', ${idx}, 1)">${SVG.down}</button>` : ''}
+            </div>
+          `;
+          listBox.appendChild(row);
+        });
+
+        unselectedDefs.forEach(def => {
+          const inOther = otherSet.has(def.id);
+          const otherLbl = other === 'left' ? 'En Panel Izquierdo' : 'En Panel Derecho';
+          const row = document.createElement('div');
+          row.className = 'sp-widget-row';
+          row.innerHTML = `
+            <label style="display:flex; align-items:center; gap:10px; cursor:pointer; flex:1; min-width:0;">
+              <input type="checkbox" onchange="toggleSidePanelWidget('${side}', '${def.id}', this.checked)" style="width:16px; height:16px; accent-color:#38bdf8; cursor:pointer;">
+              <div style="min-width:0;">
+                <div class="setting-label">${escapeHtml(def.label)}</div>
+                <div class="setting-desc">${escapeHtml(def.desc)}</div>
+              </div>
+            </label>
+            ${inOther ? `<span class="sp-badge other" title="Al marcarlo aquí se moverá desde el otro panel">${otherLbl}</span>` : ''}
+          `;
+          listBox.appendChild(row);
+        });
+      });
+    }
+
+    function syncWidgetSidePanelBadges(sidePanels) {
+      const owners = {};
+      ['left', 'right'].forEach(side => {
+        const sp = (sidePanels && sidePanels[side]) || {};
+        if (sp.enabled && Array.isArray(sp.widgets)) {
+          sp.widgets.forEach(wid => {
+            if (!owners[wid]) owners[wid] = side;
+          });
+        }
+      });
+      document.querySelectorAll('#tab-widgets .card[data-wcard]').forEach(card => {
+        const wid = card.getAttribute('data-wcard');
+        const headLeft = card.querySelector(':scope > .card-title .card-head-left');
+        if (!headLeft) return;
+        let badge = headLeft.querySelector('.w-sidepanel-badge');
+        if (owners[wid]) {
+          if (!badge) {
+            badge = document.createElement('span');
+            badge.className = 'sp-badge w-sidepanel-badge';
+            headLeft.appendChild(badge);
+          }
+          badge.textContent = owners[wid] === 'left' ? 'En Panel Izquierdo' : 'En Panel Derecho';
+        } else if (badge) {
+          badge.remove();
+        }
+      });
     }
 
     function setPos(pos) {
@@ -5653,7 +6237,10 @@
         .catch(() => {});
     })();
 
-    window.addEventListener('DOMContentLoaded', loadConfig);
+    window.addEventListener('DOMContentLoaded', () => {
+      ensureSidePanelsScaffold();
+      loadConfig();
+    });
   </script>
 </body>
 </html>

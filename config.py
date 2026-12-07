@@ -267,6 +267,40 @@ DEFAULT_CONFIG = {
             "monitor_mode": "all"
         }
     },
+    "side_panels": {
+        "left": {
+            "enabled": False,
+            "widgets": [],
+            "act_start_pct": 20,
+            "act_end_pct": 80,
+            "act_thickness_px": 6,
+            "open_delay_ms": 120,
+            "guide_enabled": True,
+            "guide_opacity": 0.45,
+            "guide_color": "#38bdf8",
+            "guide_width_px": 4,
+            "panel_width": 320,
+            "panel_style": "cristal",
+            "panel_opacity": 0.90,
+            "pinned_open": False
+        },
+        "right": {
+            "enabled": False,
+            "widgets": [],
+            "act_start_pct": 20,
+            "act_end_pct": 80,
+            "act_thickness_px": 6,
+            "open_delay_ms": 120,
+            "guide_enabled": True,
+            "guide_opacity": 0.45,
+            "guide_color": "#38bdf8",
+            "guide_width_px": 4,
+            "panel_width": 320,
+            "panel_style": "cristal",
+            "panel_opacity": 0.90,
+            "pinned_open": False
+        }
+    },
     "active_theme": "",
     "saved_themes": {},
     "panel_bounds": {
@@ -435,6 +469,42 @@ class ConfigManager:
     def update_widget(self, name, settings):
         self.data.setdefault('widgets', {}).setdefault(name, {}).update(settings)
         self._dirty_widgets.add(name)
+        self.save()
+
+    @_config_write
+    def update_side_panel(self, side, settings):
+        side_key = "left" if str(side).lower() == "left" else "right"
+        other_key = "right" if side_key == "left" else "left"
+        sp = self.data.setdefault("side_panels", {})
+        cur = sp.setdefault(side_key, {})
+        clean = dict(settings or {})
+        if "widgets" in clean and isinstance(clean["widgets"], list):
+            seen = set()
+            deduped = []
+            for wid in clean["widgets"]:
+                ws = str(wid or "").strip()
+                if ws and ws not in seen:
+                    seen.add(ws)
+                    deduped.append(ws)
+            clean["widgets"] = deduped
+            # Ensure a widget never lives in both side panels simultaneously
+            other = sp.get(other_key)
+            if isinstance(other, dict) and isinstance(other.get("widgets"), list):
+                other["widgets"] = [w for w in other["widgets"] if w not in seen]
+        if "act_start_pct" in clean or "act_end_pct" in clean:
+            st = int(clean.get("act_start_pct", cur.get("act_start_pct", 20)))
+            en = int(clean.get("act_end_pct", cur.get("act_end_pct", 80)))
+            st = max(0, min(95, st))
+            en = max(st + 5, min(100, en))
+            clean["act_start_pct"] = st
+            clean["act_end_pct"] = en
+        if "panel_width" in clean:
+            try:
+                clean["panel_width"] = max(220, min(640, int(round(float(clean["panel_width"])))))
+            except Exception:
+                clean.pop("panel_width", None)
+        cur.update(clean)
+        self._dirty_sections.add("side_panels")
         self.save()
 
     def get_items(self):

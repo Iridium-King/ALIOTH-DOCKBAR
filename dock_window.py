@@ -480,6 +480,8 @@ class DockWindow:
         self.last_leave_time = time.time()
         self._widget_lift_cb = None
         self._widget_state_cb = None
+        self._widget_trim_cb = None
+        self._hwnd_meta_cache = {}
         self._widgets_lifted = False
         self._widget_leave_time = 0.0
         self.edge_check_job = None
@@ -664,6 +666,7 @@ class DockWindow:
             "searchhost.exe", "startmenuexperiencehost.exe", "shellexperiencehost.exe",
             "textinputhost.exe", "lockapp.exe", "explorer.exe"
         }
+        live_hwnds = set()
 
         def enum_proc(hwnd, lParam):
             if not user32.IsWindowVisible(hwnd) or hwnd == self.hwnd:
@@ -692,30 +695,46 @@ class DockWindow:
 
             pid = wintypes.DWORD()
             user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
-            if not pid.value or pid.value == my_pid:
+            pid_val = int(pid.value or 0)
+            if not pid_val or pid_val == my_pid:
                 return True
 
-            exe_path = ""
-            hProc = kernel32.OpenProcess(0x1000, False, pid.value)
-            if hProc:
-                try:
-                    buf = ctypes.create_unicode_buffer(1024)
-                    size = wintypes.DWORD(1024)
-                    if kernel32.QueryFullProcessImageNameW(hProc, 0, buf, ctypes.byref(size)):
-                        exe_path = buf.value
-                finally:
-                    kernel32.CloseHandle(hProc)
+            hwnd_i = int(hwnd)
+            live_hwnds.add(hwnd_i)
+            cached = self._hwnd_meta_cache.get(hwnd_i)
+            if cached is not None and cached[0] == pid_val and cached[1] == cls_name:
+                exe_path, exe_base, cls_l, aumid_raw, aumid_l = cached[2:]
+            else:
+                exe_path = ""
+                hProc = kernel32.OpenProcess(0x1000, False, pid_val)
+                if hProc:
+                    try:
+                        buf = ctypes.create_unicode_buffer(1024)
+                        size = wintypes.DWORD(1024)
+                        if kernel32.QueryFullProcessImageNameW(hProc, 0, buf, ctypes.byref(size)):
+                            exe_path = buf.value
+                    finally:
+                        kernel32.CloseHandle(hProc)
 
-            if not exe_path:
-                return True
+                if not exe_path:
+                    return True
 
-            exe_base = os.path.basename(exe_path).lower()
+                exe_base = os.path.basename(exe_path).lower()
+                cls_l = cls_name.lower()
+                aumid_raw = ""
+                if cls_l.startswith("chrome_widgetwin") or exe_base in (
+                    "chrome.exe", "msedge.exe", "brave.exe", "applicationframehost.exe",
+                    "whatsapp.root.exe", "whatsapp.exe", "ms-teams.exe", "claude.exe", "codex.exe", "electron.exe"
+                ):
+                    aumid_raw = _get_window_aumid(hwnd)
+                aumid_l = aumid_raw.lower()
+                self._hwnd_meta_cache[hwnd_i] = (pid_val, cls_name, exe_path, exe_base, cls_l, aumid_raw, aumid_l)
+
             tbuf = ctypes.create_unicode_buffer(title_len + 1)
             user32.GetWindowTextW(hwnd, tbuf, title_len + 1)
             title = tbuf.value.strip()
             if title.startswith("Configuración - Alioth Dockbar"):
                 return True
-            cls_l = cls_name.lower()
 
             # Enumerate inactive/active Windows 11 File Explorer tabs (capped at 20)
             tabs_l = []
@@ -733,17 +752,9 @@ class DockWindow:
                         if ctitle:
                             tabs_l.append(ctitle)
 
-            aumid_raw = ""
-            if cls_l.startswith("chrome_widgetwin") or exe_base in (
-                "chrome.exe", "msedge.exe", "brave.exe", "applicationframehost.exe",
-                "whatsapp.root.exe", "whatsapp.exe", "ms-teams.exe", "claude.exe", "codex.exe", "electron.exe"
-            ):
-                aumid_raw = _get_window_aumid(hwnd)
-            aumid_l = aumid_raw.lower()
-
             win_records.append({
-                "hwnd": int(hwnd),
-                "pid": int(pid.value),
+                "hwnd": hwnd_i,
+                "pid": pid_val,
                 "exe_base": exe_base,
                 "exe_path": exe_path,
                 "title": title or os.path.splitext(exe_base)[0],
@@ -761,6 +772,8 @@ class DockWindow:
 
         WNDENUMPROC = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
         user32.EnumWindows(WNDENUMPROC(enum_proc), 0)
+        for stale_hw in [k for k in self._hwnd_meta_cache if k not in live_hwnds]:
+            del self._hwnd_meta_cache[stale_hw]
 
         if show_open and win_records:
             # Exclude ONLY windows already represented directly as top-level icons on the main dockbar
@@ -3445,11 +3458,15 @@ class DockWindow:
                         sk = (it_id, draw_sz)
                         resized = self._scaled_icon_cache.get(sk)
                         if resized is None:
-                            while len(self._scaled_icon_cache) >= 96:
-                                self._scaled_icon_cache.popitem(last=False)
-                            resamp = Image.Resampling.LANCZOS if draw_sz == int(round(base_size)) else Image.Resampling.BICUBIC
-                            resized = icon_img.resize((draw_sz, draw_sz), resamp)
-                            self._scaled_icon_cache[sk] = resized
+                            is_moving = (i < len(self.target_sizes) and abs(f_size - self.target_sizes[i]) > 0.75)
+                            if is_moving and draw_sz != int(round(base_size)):
+                                resized = icon_img.resize((draw_sz, draw_sz), Image.Resampling.BILINEAR)
+                            else:
+                                while len(self._scaled_icon_cache) >= 192:
+                                    self._scaled_icon_cache.popitem(last=False)
+                                resamp = Image.Resampling.LANCZOS if draw_sz == int(round(base_size)) else Image.Resampling.BICUBIC
+                                resized = icon_img.resize((draw_sz, draw_sz), resamp)
+                                self._scaled_icon_cache[sk] = resized
                         else:
                             self._scaled_icon_cache.move_to_end(sk)
                         dx_ic = int(round(f_icx - draw_sz * 0.5))
@@ -3987,6 +4004,9 @@ class DockWindow:
                 al_mod = sys.modules.get("app_launcher")
                 if al_mod is not None and hasattr(al_mod, "trim_caches"):
                     al_mod.trim_caches()
+            wtrim = getattr(self, "_widget_trim_cb", None)
+            if wtrim:
+                wtrim()
             gc.collect()
             try:
                 trim_val = ctypes.c_size_t(-1).value
@@ -5580,6 +5600,7 @@ class DockWindow:
         self._pill_cache.clear()
         self._pill_9slice_cache.clear()
         self._font_cache.clear()
+        self._hwnd_meta_cache.clear()
         try:
             self.root.quit()
         except Exception:

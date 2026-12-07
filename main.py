@@ -125,6 +125,10 @@ def run_dock():
         widgets_ref[0].get_interaction_state(x, y)
         if (widgets_ref[0] and widgets_ref[0].active) else (False, False)
     )
+    dock._widget_trim_cb = lambda: (
+        widgets_ref[0].trim_memory()
+        if (widgets_ref[0] and widgets_ref[0].active) else None
+    )
     def _before_close():
         _stop_widgets()
         if ui_job[0]:
@@ -162,6 +166,15 @@ def run_dock():
 
     ui_job[0] = dock.root.after(40, _drain_ui_queue)
 
+    def _preview_side_panel(side, start_pct, end_pct, thickness_px, color):
+        def _run():
+            if widgets_ref[0] and widgets_ref[0].active:
+                widgets_ref[0].preview_side_panel_zone(side, start_pct, end_pct, thickness_px, color)
+            elif dock_ref[0]:
+                from side_panels import show_zone_preview_overlay
+                show_zone_preview_overlay(dock_ref[0].root, side, start_pct, end_pct, thickness_px, color)
+        ui_queue.put(_run)
+
     # Pre-start lightweight HTML settings API server in background thread
     try:
         import settings_server
@@ -172,6 +185,7 @@ def run_dock():
             on_reveal=lambda: ui_queue.put("reveal"),
             on_open_settings=lambda: ui_queue.put("open_settings"),
             on_preview_effect=lambda: ui_queue.put("preview_effect"),
+            on_preview_side_panel=_preview_side_panel,
             ui_dispatch=lambda fn: ui_queue.put(fn),
             dock_status_fn=dock.get_debug_status
         )

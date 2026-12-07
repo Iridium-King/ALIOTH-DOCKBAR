@@ -39,7 +39,10 @@ _tk_root_ref = None
 _on_reveal_ref = None
 _on_open_settings_ref = None
 _on_preview_effect_ref = None
+_on_preview_side_panel_ref = None
 _ui_dispatch_ref = None
+_icon_packs_lock = threading.Lock()
+_icon_packs_cache = {"sig": None, "packs": None}
 
 _panel_lock = threading.Lock()
 _active_panel_token = None
@@ -85,6 +88,9 @@ def close_settings_ui(next_token=None, force=True, reason="unspecified"):
             ev.set()
     closed = 0
     if next_token is None and had_panel:
+        with _icon_packs_lock:
+            _icon_packs_cache["sig"] = None
+            _icon_packs_cache["packs"] = None
         app_search_mod = sys.modules.get("app_search")
         if app_search_mod is not None and hasattr(app_search_mod, "clear_caches"):
             try:
@@ -387,28 +393,49 @@ class SettingsApiHandler(BaseHTTPRequestHandler):
         elif path == "/api/icon_packs":
             try:
                 packs_root = _resolve_resource("assets", "icon_packs")
-                packs = []
+                raw_tree = []
+                sig_list = []
                 if os.path.isdir(packs_root):
                     for pack_name in sorted(os.listdir(packs_root)):
                         pack_dir = os.path.join(packs_root, pack_name)
                         if not os.path.isdir(pack_dir):
                             continue
-                        icons = []
+                        entries = []
                         for fname in sorted(os.listdir(pack_dir)):
                             if fname.lower().endswith(".png"):
                                 rel_disk = os.path.join(pack_dir, fname)
-                                mtime = int(os.path.getmtime(rel_disk))
-                                url_path = "/assets/icon_packs/" + urllib.parse.quote(pack_name) + "/" + urllib.parse.quote(fname) + f"?v={mtime}"
-                                with open(rel_disk, "rb") as fh:
-                                    content_hash = hashlib.md5(fh.read()).hexdigest()[:12]
-                                icons.append({
-                                    "name": os.path.splitext(fname)[0],
-                                    "url": url_path,
-                                    "path": rel_disk,
-                                    "hash": content_hash
-                                })
-                        if icons:
-                            packs.append({"name": pack_name, "icons": icons})
+                                try:
+                                    st = os.stat(rel_disk)
+                                    mt_ns, f_sz = int(st.st_mtime_ns), int(st.st_size)
+                                except OSError:
+                                    mt_ns, f_sz = 0, 0
+                                sig_list.append((pack_name, fname, mt_ns, f_sz))
+                                entries.append((fname, rel_disk, int(mt_ns // 1_000_000_000)))
+                        if entries:
+                            raw_tree.append((pack_name, entries))
+                tree_sig = tuple(sig_list)
+                with _icon_packs_lock:
+                    if _icon_packs_cache["sig"] == tree_sig and _icon_packs_cache["packs"] is not None:
+                        self._send_json({"packs": _icon_packs_cache["packs"]})
+                        return
+                packs = []
+                for pack_name, entries in raw_tree:
+                    icons = []
+                    for fname, rel_disk, mtime in entries:
+                        url_path = "/assets/icon_packs/" + urllib.parse.quote(pack_name) + "/" + urllib.parse.quote(fname) + f"?v={mtime}"
+                        with open(rel_disk, "rb") as fh:
+                            content_hash = hashlib.md5(fh.read()).hexdigest()[:12]
+                        icons.append({
+                            "name": os.path.splitext(fname)[0],
+                            "url": url_path,
+                            "path": rel_disk,
+                            "hash": content_hash
+                        })
+                    if icons:
+                        packs.append({"name": pack_name, "icons": icons})
+                with _icon_packs_lock:
+                    _icon_packs_cache["sig"] = tree_sig
+                    _icon_packs_cache["packs"] = packs
                 self._send_json({"packs": packs})
             except Exception as e:
                 self._send_json({"packs": [], "error": str(e)}, 500)
@@ -525,6 +552,10 @@ class SettingsApiHandler(BaseHTTPRequestHandler):
                             else:
                                 _config_mgr_ref.data["widgets"][w_id] = w_vals
                                 _config_mgr_ref.mark_dirty("widgets")
+                    elif section == "side_panels" and isinstance(vals, dict):
+                        for s_key, s_vals in vals.items():
+                            if s_key in ("left", "right") and isinstance(s_vals, dict):
+                                _config_mgr_ref.update_side_panel(s_key, s_vals)
                     elif isinstance(vals, dict):
                         if section not in _config_mgr_ref.data or not isinstance(_config_mgr_ref.data[section], dict):
                             _config_mgr_ref.data[section] = {}
@@ -568,6 +599,38 @@ class SettingsApiHandler(BaseHTTPRequestHandler):
                 self._send_json({"status": "ok"})
             else:
                 self._send_json({"error": "Invalid widget params"}, 400)
+            return
+
+        elif path == "/api/set_side_panel":
+            side = payload.get("side")
+            settings = payload.get("settings", {})
+            if _config_mgr_ref and side in ("left", "right") and isinstance(settings, dict):
+                try:
+                    _config_mgr_ref.load()
+                except Exception:
+                    pass
+                _config_mgr_ref.update_side_panel(side, settings)
+                if _on_applied_ref:
+                    _on_applied_ref()
+                self._send_json({"status": "ok", "side_panels": _config_mgr_ref.data.get("side_panels", {})})
+            else:
+                self._send_json({"error": "Invalid side panel params"}, 400)
+            return
+
+        elif path == "/api/preview_side_panel_zone":
+            side = "left" if str(payload.get("side", "left")).lower() == "left" else "right"
+            st = payload.get("start_pct", 20)
+            en = payload.get("end_pct", 80)
+            th = payload.get("thickness_px", 6)
+            col = payload.get("color", "#38bdf8") or "#38bdf8"
+            if _on_preview_side_panel_ref:
+                _on_preview_side_panel_ref(side, st, en, th, col)
+            elif _ui_dispatch_ref is not None and _tk_root_ref is not None:
+                def _show_prev():
+                    from side_panels import show_zone_preview_overlay
+                    show_zone_preview_overlay(_tk_root_ref, side, st, en, th, col)
+                _ui_dispatch_ref(_show_prev)
+            self._send_json({"status": "ok"})
             return
 
         elif path == "/api/snap_widget":
@@ -1147,8 +1210,8 @@ class SettingsApiHandler(BaseHTTPRequestHandler):
         self.send_error(404, "Unknown API endpoint")
 
 
-def start_server(config_mgr, on_applied=None, tk_root=None, on_reveal=None, on_open_settings=None, on_preview_effect=None, ui_dispatch=None, dock_status_fn=None):
-    global _server_instance, _server_thread, _config_mgr_ref, _on_applied_ref, _tk_root_ref, _on_reveal_ref, _on_open_settings_ref, _on_preview_effect_ref, _ui_dispatch_ref, _server_shutting_down, _dock_status_fn
+def start_server(config_mgr, on_applied=None, tk_root=None, on_reveal=None, on_open_settings=None, on_preview_effect=None, on_preview_side_panel=None, ui_dispatch=None, dock_status_fn=None):
+    global _server_instance, _server_thread, _config_mgr_ref, _on_applied_ref, _tk_root_ref, _on_reveal_ref, _on_open_settings_ref, _on_preview_effect_ref, _on_preview_side_panel_ref, _ui_dispatch_ref, _server_shutting_down, _dock_status_fn
     _server_shutting_down = False
     _config_mgr_ref = config_mgr
     if on_applied is not None:
@@ -1161,6 +1224,8 @@ def start_server(config_mgr, on_applied=None, tk_root=None, on_reveal=None, on_o
         _on_open_settings_ref = on_open_settings
     if on_preview_effect is not None:
         _on_preview_effect_ref = on_preview_effect
+    if on_preview_side_panel is not None:
+        _on_preview_side_panel_ref = on_preview_side_panel
     if ui_dispatch is not None:
         _ui_dispatch_ref = ui_dispatch
     if dock_status_fn is not None:
