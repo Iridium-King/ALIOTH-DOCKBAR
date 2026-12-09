@@ -2879,6 +2879,68 @@
           </div>
         </div>
 
+        <div class="card collapsible" data-wcard="notes">
+          <div class="card-title">
+            <span class="card-head-left">
+              <svg class="ico ico-accent" viewBox="0 0 24 24"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/><path d="M8 13h8M8 17h5"/></svg>
+              Widget de Notas
+            </span>
+            <span class="card-head-right">
+              <label class="switch" onclick="event.stopPropagation()" title="Activar / Desactivar Notas">
+                <input type="checkbox" id="w_notes_enabled" onchange="updateWidget('notes', {enabled: this.checked})">
+                <span class="slider"></span>
+              </label>
+              <svg class="ico collapse-chevron" viewBox="0 0 24 24"><polyline points="6 9 12 15 18 9"/></svg>
+            </span>
+          </div>
+          <div class="card-body">
+            <div class="setting-desc" style="margin-bottom:12px">Edita el título o contenido con un clic sobre la nota. Su botón ⋯ reúne color, opacidad, categoría, etiquetas, grupos y dibujo. Cuadrícula de dos columnas y guardado automático local. Dentro de un panel, Notas aprovecha el espacio libre.</div>
+            <div class="setting-row">
+              <div class="setting-info"><span class="setting-label">Vista de notas</span></div>
+              <select class="select-input" id="w_notes_view" onchange="updateWidget('notes', {view: this.value})">
+                <option value="grid">Cuadrícula</option><option value="list">Lista</option>
+              </select>
+            </div>
+            <div class="setting-row">
+              <div class="setting-info"><span class="setting-label">Tamaño del widget</span></div>
+              <div class="radio-group" id="w_notes_size"></div>
+            </div>
+            <div class="setting-row">
+              <div class="setting-info"><span class="setting-label">Estilo visual</span></div>
+              <select class="select-input" id="w_notes_style" onchange="updateWidget('notes', {widget_style: this.value})">
+                <option value="cristal">Cristal oscuro</option><option value="neon">Neón</option>
+                <option value="minimal">Minimalista</option><option value="oled">Negro OLED</option>
+                <option value="acrilico">Acrílico azul</option><option value="editorial">Editorial dorado</option>
+              </select>
+            </div>
+            <div class="setting-row">
+              <div class="setting-info"><span class="setting-label">Opacidad del widget</span></div>
+              <div class="slider-container">
+                <input type="range" id="w_notes_op" min="0.2" max="1" step="0.02" oninput="updateWidget('notes', {opacity: Number(this.value)}); updateLabel('lbl-w-notes-op', Math.round(this.value*100)+'%')">
+                <span class="slider-val" id="lbl-w-notes-op">88%</span>
+              </div>
+            </div>
+            <div class="widget-typo-heading">Valores para nuevas notas</div>
+            <div class="setting-row">
+              <div class="setting-info"><span class="setting-label">Color inicial</span><span class="setting-desc">Cada nota puede tener su propio color y opacidad.</span></div>
+              <input type="color" id="w_notes_color" aria-label="Color de nuevas notas" onchange="updateWidget('notes', {default_color: this.value})">
+            </div>
+            <div class="setting-row">
+              <div class="setting-info"><span class="setting-label">Opacidad inicial de la nota</span></div>
+              <div class="slider-container">
+                <input type="range" id="w_notes_note_op" min="0.05" max="1" step="0.05" oninput="updateWidget('notes', {default_note_opacity: Number(this.value)}); updateLabel('lbl-w-notes-note-op', Math.round(this.value*100)+'%')">
+                <span class="slider-val" id="lbl-w-notes-note-op">35%</span>
+              </div>
+            </div>
+            <div class="setting-row">
+              <div class="setting-info"><span class="setting-label">Tamaño inicial del texto</span></div>
+              <select class="select-input" id="w_notes_font_size" onchange="updateWidget('notes', {default_font_size: Number(this.value)})">
+                <option>9</option><option>10</option><option>11</option><option>12</option><option>14</option><option>16</option><option>18</option><option>24</option><option>30</option><option>36</option>
+              </select>
+            </div>
+          </div>
+        </div>
+
         <!-- 3. RENDIMIENTO -->
         <div class="card collapsible" data-wcard="system_monitor">
           <div class="card-title">
@@ -2907,6 +2969,137 @@
               </div>
             </div>
             <div class="widget-typo-mount" data-wid="system_monitor"></div>
+          </div>
+        </div>
+
+        <div class="card collapsible" data-wcard="desktop_groups">
+          <div class="card-title">
+            <span class="card-head-left">
+              <svg class="ico ico-accent" viewBox="0 0 24 24"><path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"/></svg>
+              Escritorio +
+            </span>
+            <span class="card-head-right">
+              <label class="switch" onclick="event.stopPropagation()" title="Activar Escritorio +">
+                <input type="checkbox" id="w_desktop_groups_enabled" onchange="updateWidget('desktop_groups', {enabled: this.checked})">
+                <span class="slider"></span>
+              </label>
+              <svg class="ico collapse-chevron" viewBox="0 0 24 24"><polyline points="6 9 12 15 18 9"/></svg>
+            </span>
+          </div>
+          <div class="card-body">
+            <div class="setting-row">
+              <div class="setting-info">
+                <span class="setting-desc">Suelta sobre una carpeta para elegir mover, copiar o crear un grupo. Sobre otro archivo se crea un grupo. Selecciona varios con Ctrl + clic o arrastrando un rectángulo desde una zona vacía.</span>
+              </div>
+            </div>
+            <div class="setting-row">
+              <label class="setting-info" for="w_dg_background">Fondo de los iconos</label>
+              <label class="switch"><input type="checkbox" id="w_dg_background" onchange="updateWidget('desktop_groups', {show_icon_background: this.checked})"><span class="slider"></span></label>
+            </div>
+            <div class="setting-row">
+              <label class="setting-info" for="w_dg_grid">Alinear iconos a la cuadrícula</label>
+              <label class="switch"><input type="checkbox" id="w_dg_grid" onchange="updateWidget('desktop_groups', {align_to_grid: this.checked})"><span class="slider"></span></label>
+            </div>
+            <div class="setting-row">
+              <label class="setting-info" for="w_dg_origin">Orden de llenado de la cuadrícula</label>
+              <select id="w_dg_origin" onchange="updateWidget('desktop_groups', {grid_origin: this.value})">
+                <option value="left">Desde la izquierda</option><option value="right">Desde la derecha</option>
+              </select>
+            </div>
+            <div class="setting-row">
+              <label class="setting-info" for="w_dg_recycle">Mostrar Papelera</label>
+              <label class="switch"><input type="checkbox" id="w_dg_recycle" onchange="updateWidget('desktop_groups', {show_recycle_bin: this.checked})"><span class="slider"></span></label>
+            </div>
+            <div class="setting-row">
+              <label class="setting-info" for="w_dg_extensions">Mostrar extensiones de archivo</label>
+              <label class="switch"><input type="checkbox" id="w_dg_extensions" onchange="updateWidget('desktop_groups', {show_extensions: this.checked})"><span class="slider"></span></label>
+            </div>
+            <div class="setting-row">
+              <label class="setting-info" for="w_dg_width">Ancho mínimo de celda</label>
+              <div class="slider-container">
+                <input type="range" id="w_dg_width" min="64" max="240" value="96" oninput="updateLabel('lbl-dg-width', this.value + ' px')" onchange="updateWidget('desktop_groups', {grid_width: Number(this.value)})">
+                <span class="slider-val" id="lbl-dg-width">96 px</span>
+              </div>
+            </div>
+            <div class="setting-row">
+              <label class="setting-info" for="w_dg_height">Alto mínimo de celda</label>
+              <div class="slider-container">
+                <input type="range" id="w_dg_height" min="64" max="240" value="82" oninput="updateLabel('lbl-dg-height', this.value + ' px')" onchange="updateWidget('desktop_groups', {grid_height: Number(this.value)})">
+                <span class="slider-val" id="lbl-dg-height">82 px</span>
+              </div>
+            </div>
+            <div class="setting-row">
+              <label class="setting-info" for="w_dg_sx">Separación horizontal</label>
+              <div class="slider-container">
+                <input type="range" id="w_dg_sx" min="0" max="96" value="0" oninput="updateLabel('lbl-dg-sx', this.value + ' px')" onchange="updateWidget('desktop_groups', {spacing_x: Number(this.value)})">
+                <span class="slider-val" id="lbl-dg-sx">0 px</span>
+              </div>
+            </div>
+            <div class="setting-row">
+              <label class="setting-info" for="w_dg_sy">Separación vertical</label>
+              <div class="slider-container">
+                <input type="range" id="w_dg_sy" min="0" max="96" value="0" oninput="updateLabel('lbl-dg-sy', this.value + ' px')" onchange="updateWidget('desktop_groups', {spacing_y: Number(this.value)})">
+                <span class="slider-val" id="lbl-dg-sy">0 px</span>
+              </div>
+            </div>
+            <div class="setting-row">
+              <label class="setting-info" for="w_dg_layer">Orden respecto a otros widgets</label>
+              <select id="w_dg_layer" onchange="updateWidget('desktop_groups', {icon_layer: this.value})">
+                <option value="back">Detrás de los widgets</option>
+                <option value="front">Delante de los widgets</option>
+              </select>
+            </div>
+            <div class="setting-row">
+              <label class="setting-info" for="w_dg_size">Tamaño de los iconos</label>
+              <div class="slider-container">
+                <input type="range" id="w_dg_size" min="24" max="64" step="4" value="32" oninput="updateLabel('lbl-dg-size', this.value + ' px')" onchange="updateWidget('desktop_groups', {desktop_icon_size: Number(this.value)})">
+                <span class="slider-val" id="lbl-dg-size">32 px</span>
+              </div>
+            </div>
+            <div class="setting-row">
+              <label class="setting-info" for="w_dg_animation">Animación de los grupos</label>
+              <select id="w_dg_animation" onchange="updateWidget('desktop_groups', {group_animation: this.value})">
+                <option value="expand">Expandir y contraer</option>
+                <option value="fade">Desvanecer</option>
+                <option value="slide">Deslizar</option>
+                <option value="none">Sin animación</option>
+              </select>
+            </div>
+            <div class="setting-row">
+              <label class="setting-info" for="w_dg_group_bg">
+                <span>Color global de los grupos</span>
+                <span class="setting-desc">Se aplica a los grupos que usan el fondo global. Personaliza cada grupo con clic derecho.</span>
+              </label>
+              <input type="color" id="w_dg_group_bg" value="#263953" onchange="updateWidget('desktop_groups', {group_background_color: this.value})">
+            </div>
+            <div class="setting-row">
+              <label class="setting-info" for="w_dg_group_transparency">Transparencia global de los grupos</label>
+              <div class="slider-container">
+                <input type="range" id="w_dg_group_transparency" min="0" max="100" value="0" oninput="updateLabel('lbl-dg-group-transparency', this.value + '%')" onchange="updateWidget('desktop_groups', {group_background_opacity: 1-Number(this.value)/100})">
+                <span class="slider-val" id="lbl-dg-group-transparency">0%</span>
+              </div>
+            </div>
+            <div class="setting-row">
+              <label class="setting-info" for="w_dg_animation_ms">Duración de la animación</label>
+              <div class="slider-container">
+                <input type="range" id="w_dg_animation_ms" min="80" max="400" step="20" value="160" oninput="updateLabel('lbl-dg-animation-ms', this.value + ' ms')" onchange="updateWidget('desktop_groups', {group_animation_ms: Number(this.value)})">
+                <span class="slider-val" id="lbl-dg-animation-ms">160 ms</span>
+              </div>
+            </div>
+            <div class="setting-row">
+              <label class="setting-info" for="w_dg_font">Tamaño de las etiquetas</label>
+              <div class="slider-container">
+                <input type="range" id="w_dg_font" min="7" max="16" value="9" oninput="updateLabel('lbl-dg-font', this.value + ' pt')" onchange="updateWidget('desktop_groups', {label_font_size: Number(this.value)})">
+                <span class="slider-val" id="lbl-dg-font">9 pt</span>
+              </div>
+            </div>
+            <div class="setting-row">
+              <label class="setting-info" for="w_dg_gap">Separación entre icono y etiqueta</label>
+              <div class="slider-container">
+                <input type="range" id="w_dg_gap" min="2" max="16" value="5" oninput="updateLabel('lbl-dg-gap', this.value + ' px')" onchange="updateWidget('desktop_groups', {label_gap: Number(this.value)})">
+                <span class="slider-val" id="lbl-dg-gap">5 px</span>
+              </div>
+            </div>
           </div>
         </div>
 
@@ -4533,12 +4726,51 @@
       updateLabel('lbl-w-todo-op', Math.round((wt.opacity ?? 0.88) * 100) + '%');
       renderSizeRadios('w_todo_size', 'todo_list', wt.size_scale);
 
+      const wn = w.notes || {};
+      document.getElementById('w_notes_enabled').checked = !!wn.enabled;
+      document.getElementById('w_notes_view').value = wn.view || 'grid';
+      document.getElementById('w_notes_style').value = wn.widget_style || 'cristal';
+      document.getElementById('w_notes_op').value = wn.opacity ?? 0.88;
+      updateLabel('lbl-w-notes-op', Math.round((wn.opacity ?? 0.88) * 100) + '%');
+      document.getElementById('w_notes_color').value = wn.default_color || '#3b82f6';
+      document.getElementById('w_notes_note_op').value = wn.default_note_opacity ?? 0.35;
+      updateLabel('lbl-w-notes-note-op', Math.round((wn.default_note_opacity ?? 0.35) * 100) + '%');
+      document.getElementById('w_notes_font_size').value = wn.default_font_size || 12;
+      renderSizeRadios('w_notes_size', 'notes', wn.size_scale);
+
       const ws = w.system_monitor || {};
       document.getElementById('w_sys_enabled').checked = !!ws.enabled;
       document.getElementById('w_sys_op').value = ws.opacity ?? 0.88;
       updateLabel('lbl-w-sys-op', Math.round((ws.opacity ?? 0.88) * 100) + '%');
       renderSizeRadios('w_sys_size', 'system_monitor', ws.size_scale);
 
+      const dg = w.desktop_groups || {};
+      document.getElementById('w_desktop_groups_enabled').checked = !!dg.enabled;
+      document.getElementById('w_dg_background').checked = !!dg.show_icon_background;
+      document.getElementById('w_dg_grid').checked = !!dg.align_to_grid;
+      document.getElementById('w_dg_origin').value = dg.grid_origin === 'right' ? 'right' : 'left';
+      document.getElementById('w_dg_recycle').checked = dg.show_recycle_bin !== false;
+      document.getElementById('w_dg_extensions').checked = dg.show_extensions !== false;
+      document.getElementById('w_dg_animation').value = ['expand', 'fade', 'slide', 'none'].includes(dg.group_animation) ? dg.group_animation : 'expand';
+      document.getElementById('w_dg_group_bg').value = dg.group_background_color || '#263953';
+      const groupTransparency = Math.round((1-(dg.group_background_opacity ?? 1))*100);
+      document.getElementById('w_dg_group_transparency').value = groupTransparency;
+      updateLabel('lbl-dg-group-transparency', groupTransparency + '%');
+      document.getElementById('w_dg_animation_ms').value = dg.group_animation_ms ?? 160;
+      updateLabel('lbl-dg-animation-ms', document.getElementById('w_dg_animation_ms').value + ' ms');
+      for (const [id, value] of [['width', dg.grid_width ?? 96], ['height', dg.grid_height ?? 82],
+                                ['sx', dg.spacing_x ?? 0], ['sy', dg.spacing_y ?? 0]]) {
+        document.getElementById('w_dg_' + id).value = value;
+        updateLabel('lbl-dg-' + id, document.getElementById('w_dg_' + id).value + ' px');
+      }
+      document.getElementById('w_dg_layer').value = dg.icon_layer === 'front' ? 'front' : 'back';
+      for (const [id, value, unit] of [['size', dg.desktop_icon_size ?? 32, 'px'],
+                                       ['font', dg.label_font_size ?? 9, 'pt'],
+                                       ['gap', dg.label_gap ?? 5, 'px']]) {
+        const slider = document.getElementById('w_dg_' + id);
+        slider.value = value;
+        updateLabel('lbl-dg-' + id, slider.value + ' ' + unit);
+      }
       const wq = w.quick_access || {};
       document.getElementById('w_qa_enabled').checked = !!wq.enabled;
       document.getElementById('w_qa_op').value = wq.opacity ?? 0.88;
@@ -4770,6 +5002,7 @@
     const SIDE_PANEL_WIDGET_DEFS = [
       {id: 'clock', label: 'Reloj y Fecha', desc: 'Hora, formato 24h y fecha en vivo'},
       {id: 'todo_list', label: 'Lista de Tareas (To-Do)', desc: 'Cuadernos con pestañas y Outlook'},
+      {id: 'notes', label: 'Notas', desc: 'Categorías, etiquetas, grupos, texto y dibujo'},
       {id: 'battery', label: 'Batería', desc: 'Porcentaje y estado de energía'},
       {id: 'system_monitor', label: 'Rendimiento (CPU / RAM / Disco)', desc: 'Métricas del sistema en tiempo real'},
       {id: 'quick_access', label: 'Accesos Rápidos', desc: 'Apps y archivos frecuentes (Drag & Drop)'},

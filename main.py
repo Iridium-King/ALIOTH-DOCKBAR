@@ -1,5 +1,12 @@
 import os
 import sys
+
+if __name__ == "__main__" and sys.argv[1:] == ["--desktop-group-recovery"]:
+    from desktop_group_recovery import run_recovery
+
+    run_recovery()
+    sys.exit(0)
+
 import time
 import traceback
 import ctypes

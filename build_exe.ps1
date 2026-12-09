@@ -32,7 +32,7 @@ $hidden = @(
     "app_paths", "local_state", "config", "dock_window", "widget_runtime",
     "desktop_widgets", "side_panels", "wallpaper_layer", "settings_server", "settings_window", "app_launcher",
     "app_search", "group_flyout", "window_preview", "media_capsule",
-    "themes", "todo_store", "custom_menu", "icon_extractor", "window_utils",
+    "themes", "todo_store", "notes_widget", "inline_editor", "custom_menu", "icon_extractor", "window_utils",
     "PIL._tkinter_finder",
     "win32com.client", "win32gui", "win32con", "win32api", "win32process",
     "pythoncom", "pywintypes", "pywin32_bootstrap"
@@ -57,6 +57,9 @@ $argsList += (Join-Path $ProjectDir "main.py")
 
 & $PyExe @argsList
 if ($LASTEXITCODE -ne 0) { throw "Error al compilar AliothDockbar.exe con PyInstaller." }
+
+# Separate image name lets detener.bat close Dockbar while the icon recovery finishes.
+Copy-Item -LiteralPath (Join-Path $DistExeDir "AliothDockbar.exe") -Destination (Join-Path $DistExeDir "AliothDesktopRecovery.exe") -Force
 
 Write-Host "[3/4] Copiando recursos externos junto a AliothDockbar.exe..."
 foreach ($f in @("settings.html", "favicon.ico", "detener.bat", "README.md", "POWER_AUTOMATE_OUTLOOK.md", "todo_inbox.example.json")) {

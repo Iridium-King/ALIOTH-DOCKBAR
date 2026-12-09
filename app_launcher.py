@@ -799,30 +799,21 @@ class CustomAppLauncher:
             d.polygon([(cx - 10 * ss, card_top + ss), (cx + 10 * ss, card_top + ss), (cx, ss)], fill=card_fill)
 
         # Soft outer card border composited cleanly on separate layer (preserves full card opacity)
-        border_ov = Image.new("RGBA", (W, H), (0, 0, 0, 0))
-        bd = ImageDraw.Draw(border_ov, "RGBA")
-        bd.rounded_rectangle([2 * ss, card_top, W - 3 * ss, card_bot], radius=24 * ss, outline=(255, 255, 255, 48), width=ss)
-        hi = Image.alpha_composite(hi, border_ov)
+        alpha_rounded_rect(hi, [2 * ss, card_top, W - 3 * ss, card_bot], radius=24 * ss,
+                           outline=(255, 255, 255, 48), width=ss)
 
         # Search bar pill: crisp 2x antialiased solid interior + alpha-composited subtle focus border
         sb_rect = [22 * ss, (18 + y_off) * ss, (w - 22) * ss, (58 + y_off) * ss]
         sb_rad = 20 * ss
-        sb_layer = Image.new("RGBA", (W, H), (0, 0, 0, 0))
-        sbd = ImageDraw.Draw(sb_layer, "RGBA")
-        sbd.rounded_rectangle(sb_rect, radius=sb_rad, fill=(28, 34, 49, 255))
-        hi = Image.alpha_composite(hi, sb_layer)
-
-        sb_border = Image.new("RGBA", (W, H), (0, 0, 0, 0))
-        sb_bd = ImageDraw.Draw(sb_border, "RGBA")
-        sb_bd.rounded_rectangle(sb_rect, radius=sb_rad, outline=(226, 232, 240, 190), width=ss)
-        hi = Image.alpha_composite(hi, sb_border)
+        d.rounded_rectangle(sb_rect, radius=sb_rad, fill=(28, 34, 49, 255))
+        alpha_rounded_rect(hi, sb_rect, radius=sb_rad, outline=(226, 232, 240, 190), width=ss)
 
         # Crisp 2x magnifying glass glyph
-        ic_ov = Image.new("RGBA", (W, H), (0, 0, 0, 0))
+        ic_ov = Image.new("RGBA", (17 * ss + 4, 17 * ss + 4))
         icd = ImageDraw.Draw(ic_ov, "RGBA")
-        icd.ellipse([35 * ss, (30 + y_off) * ss, 49 * ss, (44 + y_off) * ss], outline=(148, 163, 184, 240), width=2 * ss)
-        icd.line([(47 * ss, (42 + y_off) * ss), (52 * ss, (47 + y_off) * ss)], fill=(148, 163, 184, 240), width=2 * ss)
-        hi = Image.alpha_composite(hi, ic_ov)
+        icd.ellipse([0, 0, 14 * ss, 14 * ss], outline=(148, 163, 184, 240), width=2 * ss)
+        icd.line([(12 * ss, 12 * ss), (17 * ss, 17 * ss)], fill=(148, 163, 184, 240), width=2 * ss)
+        hi.alpha_composite(ic_ov, (35 * ss, (30 + y_off) * ss))
 
         bg = hi.resize((w, total_h), Image.Resampling.LANCZOS)
         self._bg_cache = bg

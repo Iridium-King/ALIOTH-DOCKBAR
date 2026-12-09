@@ -1109,6 +1109,7 @@ class MediaCapsule:
         self._drag_mode = None  # "seek" | "volume" | None
         self._drag_seek_ratio = None
         self._last_render_sig = None
+        self._background_cache = None
 
         self._vol_ctrl = _SystemVolumeController()
         self._vol_level = 1.0
@@ -1350,6 +1351,7 @@ class MediaCapsule:
         self.canvas = None
         self.photo_ref = None
         self._last_render_sig = None
+        self._background_cache = None
 
     def _send_smtc_cmd(self, cmd):
         with self._smtc_lock:
@@ -2022,9 +2024,6 @@ class MediaCapsule:
         st = self.media_state
         cur_sec, dur_sec, prog_ratio = self._get_live_progress()
 
-        composite = Image.new("RGBA", (w, h), (0, 0, 0, 0))
-        draw = ImageDraw.Draw(composite, "RGBA")
-
         styles = {
             "cristal": ((18, 22, 32), (255, 255, 255, 58), (0, 120, 212)),
             "neon": ((9, 13, 24), (34, 211, 238, 220), (34, 211, 238)),
@@ -2040,18 +2039,16 @@ class MediaCapsule:
             out_rgba = (*acc_rgb, out_rgba[3])
         bg_rgba = (*bg_rgb, max(20, int(255 * opacity)))
         rad = min(22, int(20 * scale), (h - 4) // 2)
-        # 2x supersampled background pill for silky smooth anti-aliased rounded corners & true alpha
-        ss = 2
-        bg_hi = Image.new("RGBA", (w * ss, h * ss), (0, 0, 0, 0))
-        d_hi = ImageDraw.Draw(bg_hi, "RGBA")
-        d_hi.rounded_rectangle(
-            [2 * ss, 2 * ss, (w - 3) * ss, (h - 3) * ss],
-            radius=rad * ss,
-            fill=bg_rgba,
-            outline=out_rgba,
-            width=(2 if style == "neon" else 1) * ss,
-        )
-        composite = bg_hi.resize((w, h), Image.LANCZOS)
+        border = 2 if style == "neon" else 1
+        key = (w, h, rad, bg_rgba, out_rgba, border)
+        if self._background_cache is None or self._background_cache[0] != key:
+            bg_hi = Image.new("RGBA", (w * 2, h * 2))
+            ImageDraw.Draw(bg_hi).rounded_rectangle(
+                [4, 4, (w - 3) * 2, (h - 3) * 2], radius=rad * 2,
+                fill=bg_rgba, outline=out_rgba, width=border * 2,
+            )
+            self._background_cache = (key, bg_hi.resize((w, h), Image.Resampling.LANCZOS))
+        composite = self._background_cache[1].copy()
         draw = ImageDraw.Draw(composite, "RGBA")
 
         f_title = resolve_styled_font(font_fam, max(9, int(font_sz * scale)), bold=True)

@@ -52,7 +52,7 @@ class GroupFlyout:
     LONG_PRESS_SEC = 0.42
     DRAG_THRESHOLD_PX = 6
 
-    def __init__(self, parent, group_item, item_rect, dock_pos="bottom", on_launch=None, on_group_modified=None, on_close=None, on_pick_child_icon=None, get_item_windows_fn=None, on_activate_window=None, on_close_windows=None, on_kill_process=None, is_locked_fn=None, config_mgr=None):
+    def __init__(self, parent, group_item, item_rect, dock_pos="bottom", on_launch=None, on_group_modified=None, on_close=None, on_pick_child_icon=None, get_item_windows_fn=None, on_activate_window=None, on_close_windows=None, on_kill_process=None, is_locked_fn=None, config_mgr=None, refresh_windows_fn=None):
         self.parent = parent
         self.group_item = group_item
         self.item_rect = item_rect  # (x1, y1, x2, y2)
@@ -62,6 +62,7 @@ class GroupFlyout:
         self.on_close = on_close
         self.on_pick_child_icon = on_pick_child_icon
         self.get_item_windows_fn = get_item_windows_fn
+        self.refresh_windows_fn = refresh_windows_fn
         self.on_activate_window = on_activate_window
         self.on_close_windows = on_close_windows
         self.on_kill_process = on_kill_process
@@ -620,6 +621,9 @@ class GroupFlyout:
         gx0 = ox + (self.card_w - grid_w) // 2
         hovered_tip = None
 
+        if items and cascade_t is None and self.refresh_windows_fn:
+            self.refresh_windows_fn()
+
         if not items:
             draw.text((w / 2.0, grid_top + self.cell_h / 2.0 - 8), "Carpeta vacía", fill=(203, 213, 225, 235), font=self._font("empty"), anchor="mm")
             draw.text((w / 2.0, grid_top + self.cell_h / 2.0 + 12), "Clic derecho para añadir", fill=(148, 163, 184, 220), font=self._font("item"), anchor="mm")
@@ -982,6 +986,8 @@ class GroupFlyout:
             is_action = (clicked_child.get("type") == "action")
             if not is_action and self.get_item_windows_fn:
                 try:
+                    if self.refresh_windows_fn:
+                        self.refresh_windows_fn()
                     wins, can_kill = self.get_item_windows_fn(clicked_child)
                 except Exception:
                     wins, can_kill = [], False

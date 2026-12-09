@@ -386,6 +386,8 @@ class UniversalSpotlight:
         self._apply_results(instant)
 
         def _do_bg_file_search():
+            if self._closed or cur_ver != self._search_ver:
+                return
             try:
                 import pythoncom
                 pythoncom.CoInitialize()
@@ -395,6 +397,8 @@ class UniversalSpotlight:
             try:
                 file_hits = app_search.query_windows_files_index(q, limit=5)
                 for h in file_hits:
+                    if self._closed or cur_ver != self._search_ver:
+                        return
                     fp = h.get("target") or ""
                     is_dir = bool(h.get("is_dir")) or os.path.isdir(fp)
                     entry = {
@@ -416,7 +420,7 @@ class UniversalSpotlight:
                             if pil_ic is not None:
                                 if pil_ic.mode != "RGBA":
                                     pil_ic = pil_ic.convert("RGBA")
-                                base = pil_ic.resize((96, 96), Image.Resampling.LANCZOS)
+                                base = pil_ic if pil_ic.size == (96, 96) else pil_ic.resize((96, 96), Image.Resampling.LANCZOS)
                                 with _SP_ICON_LOCK:
                                     _SP_ICON_CACHE[k] = base
                                     _SP_ICON_CACHE.move_to_end(k)
@@ -434,7 +438,10 @@ class UniversalSpotlight:
                     pass
             if cur_ver == self._search_ver and not self._closed and self.window:
                 try:
-                    self.window.after(0, lambda: self._apply_results(combined))
+                    def publish():
+                        if not self._closed and cur_ver == self._search_ver:
+                            self._apply_results(combined)
+                    self.window.after(0, publish)
                 except Exception:
                     pass
 

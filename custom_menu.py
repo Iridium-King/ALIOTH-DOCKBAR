@@ -22,13 +22,14 @@ class _MenuSection:
     def __init__(self, section_dict):
         self._section = section_dict
 
-    def add_command(self, label, command, danger=False, checked=None):
+    def add_command(self, label, command, danger=False, checked=None, swatch=None):
         self._section["children"].append({
             "type": "item",
             "label": label,
             "command": command,
             "danger": danger,
             "checked": checked,
+            "swatch": swatch,
         })
 
     def add_separator(self):
@@ -39,6 +40,14 @@ class _MenuSection:
             "type": "header",
             "label": title,
         })
+
+    def add_section(self, label, expanded=False, exclusive=True):
+        section = {"type": "section", "label": label, "expanded": bool(expanded),
+                   "exclusive": bool(exclusive), "children": []}
+        self._section["children"].append(section)
+        return _MenuSection(section)
+
+    add_submenu = add_section
 
 
 class CustomMenu:
@@ -196,13 +205,14 @@ class CustomMenu:
         self._layout = []
         self._section_bands = []
 
-    def add_command(self, label, command, danger=False, checked=None):
+    def add_command(self, label, command, danger=False, checked=None, swatch=None):
         self.items.append({
             "type": "item",
             "label": label,
             "command": command,
             "danger": danger,
             "checked": checked,
+            "swatch": swatch,
         })
 
     def add_separator(self):
@@ -273,6 +283,8 @@ class CustomMenu:
                 if it.get("checked") is not None:
                     has_check = True
                 w_txt = probe.textlength(lbl, font=font) + int(44 * s) + (int(18 * s) if it.get("checked") is not None else 0)
+                if it.get("swatch"):
+                    w_txt += int(22 * s)
             if w_txt > max_w:
                 max_w = w_txt
         min_w = int((230 if self._is_submenu else 264) * s)
@@ -354,6 +366,7 @@ class CustomMenu:
                         "command": it.get("command"),
                         "danger": is_d,
                         "checked": it.get("checked"),
+                        "swatch": it.get("swatch"),
                     }))
                     cur_y = y2
             cur_y += band_pad
@@ -536,6 +549,7 @@ class CustomMenu:
         ov = Image.new("RGBA", (w, h), (0, 0, 0, 0))
         draw = ImageDraw.Draw(ov)
         font, font_sec, font_header = self._get_fonts(s)
+        has_swatches = any(row.get("swatch") for _, _, row in self._layout)
 
         for i, (y1, y2, row) in enumerate(self._layout):
             kind = row["kind"]
@@ -621,6 +635,13 @@ class CustomMenu:
                         )
                     label_x = base_lx + int(16 * s)
 
+                if has_swatches:
+                    if row.get("swatch"):
+                        side = int(12 * s)
+                        draw.rounded_rectangle((label_x, mid_y - side / 2, label_x + side, mid_y + side / 2),
+                                               radius=max(2, int(3 * s)), fill=row["swatch"],
+                                               outline=(255, 255, 255, 160), width=1)
+                    label_x += int(22 * s)
                 draw.text((label_x, mid_y), row["label"], fill=text_color, font=font, anchor="lm")
 
         return Image.alpha_composite(img, ov)
@@ -694,6 +715,7 @@ class CustomMenu:
                     ch.get("command"),
                     danger=ch.get("danger", False),
                     checked=ch.get("checked"),
+                    swatch=ch.get("swatch"),
                 )
 
         m = get_screen_metrics(self.parent, point=(int(self._cur_x), int(self._cur_y + row_y1)))

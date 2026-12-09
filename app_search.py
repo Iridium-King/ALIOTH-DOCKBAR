@@ -69,6 +69,8 @@ def _iter_shortcut_files():
 def _norm(s):
     if not s:
         return ""
+    if s.isascii():
+        return s.lower()
     s = unicodedata.normalize("NFKD", s)
     return "".join(c for c in s if not unicodedata.combining(c)).lower()
 
@@ -645,18 +647,17 @@ def search_apps(query="", limit=50, category="all", force=False):
         a_norm = _norm(item.get("args", ""))
         s_norm = _norm(item.get("source", ""))
         combined = f"{n_norm} {t_norm} {a_norm} {s_norm}"
-        combined_compact = combined.replace(" ", "")
-
-        matched = all(tok in combined for tok in tokens) or (q_compact and q_compact in combined_compact)
+        matched = all(tok in combined for tok in tokens) or (q_compact and q_compact in combined.replace(" ", ""))
         if matched:
             score = 0
-            if n_norm == q or n_norm.replace(" ", "") == q_compact:
+            compact_name = n_norm.replace(" ", "")
+            if n_norm == q or compact_name == q_compact:
                 score += 110
-            elif n_norm.startswith(q) or n_norm.replace(" ", "").startswith(q_compact):
+            elif n_norm.startswith(q) or compact_name.startswith(q_compact):
                 score += 70
             elif any(w.startswith(tok) for tok in tokens for w in n_norm.split()):
                 score += 45
-            elif q in n_norm or (q_compact and q_compact in n_norm.replace(" ", "")):
+            elif q in n_norm or (q_compact and q_compact in compact_name):
                 score += 30
             else:
                 score += 10

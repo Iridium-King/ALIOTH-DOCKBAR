@@ -426,6 +426,7 @@ class DockWindow:
         self.root = tk.Tk()
         self.root.title("Alioth Dockbar")
         self.root.overrideredirect(True)
+        self.root.attributes("-toolwindow", True)
         self.transparent_key = "#010203"
         self.root.config(bg=self.transparent_key)
 
@@ -647,13 +648,13 @@ class DockWindow:
                 return True
         return False
 
-    def _collect_open_windows(self):
+    def _collect_open_windows(self, include_dynamic=True):
         """Enumerates visible non-cloaked top-level app windows (including PWAs, UWP apps, and folder apps) via pure Win32."""
         running = set()
         win_records = []
         open_windows = []
         my_pid = os.getpid()
-        show_open = bool(self.config_mgr.get("general", "show_open_windows", False))
+        show_open = include_dynamic and bool(self.config_mgr.get("general", "show_open_windows", False))
         dwmapi = ctypes.windll.dwmapi
 
         ignore_classes = {
@@ -855,9 +856,10 @@ class DockWindow:
 
     def _refresh_open_windows_now(self):
         try:
-            running, win_records, _ = self._collect_open_windows()
+            running, win_records, _ = self._collect_open_windows(include_dynamic=False)
             self.running_exes = running
             self.running_windows = win_records
+            self._indicator_states = None
         except Exception:
             pass
 
@@ -878,14 +880,13 @@ class DockWindow:
             running, win_records, open_windows = self._collect_open_windows()
             self.running_exes = running
             self.running_windows = win_records
+            self._indicator_states = None
             if not show_open:
                 open_windows = []
 
             new_sig = tuple((dkey, name, pic) for _, _, name, _, dkey, pic in open_windows) if show_open else ()
-            new_dot_sig = tuple(self._is_item_running(it) for it in self.items)
             if new_sig != self._last_dynamic_sig:
                 self._last_dynamic_sig = new_sig
-                self._last_running_sig = new_dot_sig
                 dyn_list = []
                 for hwnd, exe_path, name, aumid_raw, dyn_key, pref_icon in open_windows:
                     dyn_id = f"dyn_{abs(hash(dyn_key)) & 0xFFFFFF:x}"
@@ -931,9 +932,6 @@ class DockWindow:
                 self.dynamic_open_items = dyn_list
                 self._rebuild_display_items()
                 self.update_geometry()
-            elif new_dot_sig != self._last_running_sig:
-                self._last_running_sig = new_dot_sig
-                self._dirty = True
             elif show_open:
                 # Refresh live HWND handles even when same open items remain active
                 hwnd_map = {dkey: hw for hw, _, _, _, dkey, _ in open_windows}
@@ -941,6 +939,10 @@ class DockWindow:
                     hw = hwnd_map.get(d_it.get("dyn_key", ""))
                     if hw:
                         d_it["hwnd"] = hw
+            dots = self._running_indicators() if self.config_mgr.get("appearance", "show_running_indicators", True) else ()
+            if dots != self._last_running_sig:
+                self._last_running_sig = dots
+                self._dirty = True
         except Exception:
             pass
         if not getattr(self, "user_wants_exit", False):
@@ -1175,6 +1177,11 @@ class DockWindow:
         matches, _ = self.get_matching_windows(it)
         return bool(matches)
 
+    def _running_indicators(self):
+        if getattr(self, "_indicator_states", None) is None:
+            self._indicator_states = tuple(self._is_item_running(it) for it in self.items)
+        return self._indicator_states
+
     def _display_idx_to_pinned_idx(self, disp_idx):
         if disp_idx is None or not (0 <= disp_idx < len(self._disp_to_pinned)):
             return None
@@ -1264,9 +1271,11 @@ class DockWindow:
             disp_to_pinned = list(range(len(pinned)))
 
         self.items = combined
+        self._indicator_states = None
         self._disp_to_pinned = disp_to_pinned
         self.current_sizes = [prev_sz_by_id.get(it.get("id"), base_size) for it in combined]
         self.target_sizes = [base_size] * len(combined)
+        self._rest_wave_size = None
         self._dirty = True
 
     def _activate_window(self, hwnd, tuck_after=True):
@@ -2382,9 +2391,11 @@ class DockWindow:
             n_items = len(self.items)
             if len(self.current_sizes) != n_items:
                 self.current_sizes = [base_size] * n_items
+                self._rest_wave_size = None
                 self._dirty = True
             if len(self.target_sizes) != n_items:
                 self.target_sizes = [base_size] * n_items
+                self._rest_wave_size = None
                 self._dirty = True
 
             # 5. Frame-rate-independent critically-damped macOS wave physics
@@ -2425,18 +2436,24 @@ class DockWindow:
                     self._wave_hover_blend = 0.0
                     self._wave_cursor_x = None
 
-            self._calculate_wave(self._wave_cursor_x, hover_blend=self._wave_hover_blend)
-
-            alpha_ease = 1.0 - math.exp(-16.0 * dt)
             needs_redraw = abs(self._wave_hover_blend - prev_blend) > 0.002 or self._pill_hover_blend != prev_pill_blend
-            for i in range(n_items):
-                diff = self.target_sizes[i] - self.current_sizes[i]
-                if abs(diff) > 0.22:
-                    self.current_sizes[i] += diff * alpha_ease
-                    needs_redraw = True
-                elif self.current_sizes[i] != self.target_sizes[i]:
-                    self.current_sizes[i] = self.target_sizes[i]
-                    needs_redraw = True
+            at_rest = self._wave_cursor_x is None and self._wave_hover_blend == 0.0
+            if not at_rest or getattr(self, "_rest_wave_size", None) != base_size:
+                self._calculate_wave(self._wave_cursor_x, hover_blend=self._wave_hover_blend)
+                alpha_ease = 1.0 - math.exp(-16.0 * dt)
+                moved = False
+                for i in range(n_items):
+                    diff = self.target_sizes[i] - self.current_sizes[i]
+                    if abs(diff) > 0.22:
+                        self.current_sizes[i] += diff * alpha_ease
+                        moved = True
+                    elif diff:
+                        self.current_sizes[i] = self.target_sizes[i]
+                        moved = True
+                self._rest_wave_size = base_size if at_rest and not moved else None
+                needs_redraw = needs_redraw or moved
+            elif not self.mouse_inside_dock:
+                self.hovered_index = None
 
             if self._toast_text and time.monotonic() >= self._toast_until:
                 self._toast_text = ""
@@ -3250,6 +3267,7 @@ class DockWindow:
 
         # Rest baseline adapts cleanly to independent dock_bg_scale without changing icon sizes
         rest_pad_v = max(4, (dock_pill_h - int(base_size)) // 2)
+        running_dots = self._running_indicators() if self.config_mgr.get("appearance", "show_running_indicators", True) else ()
         for i, it in enumerate(self.items):
             f_size = float(self.current_sizes[i]) if i < len(self.current_sizes) else float(base_size)
             if abs(f_size - base_size) < 0.25:
@@ -3534,32 +3552,30 @@ class DockWindow:
                         self._draw_rounded_orb(composite, px, py, max(2.5, 5.5 * decay), (er, eg, eb), (er_hi, eg_hi, eb_hi), int(245 * decay))
 
                 # Running app indicator (customizable type, color & size)
-                if self.config_mgr.get("appearance", "show_running_indicators", True):
-                    is_open_dot = self._is_item_running(it)
-                    if is_open_dot:
-                        ind_st = (self.config_mgr.get("appearance", "indicator_style", "dot") or "dot").lower()
-                        ind_rgb = hex_to_rgb(self.config_mgr.get("appearance", "indicator_color", "#60a5fa") or "#60a5fa")
-                        ind_sz = max(3, min(12, int(self.config_mgr.get("appearance", "indicator_size", 4) or 4)))
-                        dot_cx = icx
-                        dot_cy = int(pill_y2 - 5 if pos == "bottom" else pill_y1 + 5)
-                        if ind_st == "pill":
-                            hw = max(6, int(ind_sz * 1.8))
-                            hh = max(2, ind_sz // 2)
-                            draw.rounded_rectangle([dot_cx - hw, dot_cy - hh, dot_cx + hw, dot_cy + hh], radius=hh, fill=(*ind_rgb, 245), outline=(255, 255, 255, 175), width=1)
-                        elif ind_st == "line":
-                            hw = max(10, int(size * 0.24 + ind_sz * 1.4))
-                            hh = max(1, ind_sz // 3 + 1)
-                            alpha_line(composite, [(dot_cx - hw, dot_cy), (dot_cx + hw, dot_cy)], fill=(*ind_rgb, 95), width=hh * 3)
-                            draw.rounded_rectangle([dot_cx - hw, dot_cy - hh, dot_cx + hw, dot_cy + hh], radius=hh, fill=(*ind_rgb, 255))
-                        elif ind_st == "ring":
-                            r = max(3, ind_sz // 2 + 1)
-                            draw.ellipse([dot_cx - r, dot_cy - r, dot_cx + r, dot_cy + r], outline=(*ind_rgb, 255), width=2)
-                        elif ind_st == "diamond":
-                            r = max(3, ind_sz // 2 + 1)
-                            draw.polygon([(dot_cx, dot_cy - r), (dot_cx + r, dot_cy), (dot_cx, dot_cy + r), (dot_cx - r, dot_cy)], fill=(*ind_rgb, 245), outline=(255, 255, 255, 190))
-                        else:
-                            r = max(2, ind_sz // 2 + 1)
-                            draw.ellipse([dot_cx - r, dot_cy - r, dot_cx + r, dot_cy + r], fill=(*ind_rgb, 245), outline=(255, 255, 255, 185))
+                if running_dots and running_dots[i]:
+                    ind_st = (self.config_mgr.get("appearance", "indicator_style", "dot") or "dot").lower()
+                    ind_rgb = hex_to_rgb(self.config_mgr.get("appearance", "indicator_color", "#60a5fa") or "#60a5fa")
+                    ind_sz = max(3, min(12, int(self.config_mgr.get("appearance", "indicator_size", 4) or 4)))
+                    dot_cx = icx
+                    dot_cy = int(pill_y2 - 5 if pos == "bottom" else pill_y1 + 5)
+                    if ind_st == "pill":
+                        hw = max(6, int(ind_sz * 1.8))
+                        hh = max(2, ind_sz // 2)
+                        draw.rounded_rectangle([dot_cx - hw, dot_cy - hh, dot_cx + hw, dot_cy + hh], radius=hh, fill=(*ind_rgb, 245), outline=(255, 255, 255, 175), width=1)
+                    elif ind_st == "line":
+                        hw = max(10, int(size * 0.24 + ind_sz * 1.4))
+                        hh = max(1, ind_sz // 3 + 1)
+                        alpha_line(composite, [(dot_cx - hw, dot_cy), (dot_cx + hw, dot_cy)], fill=(*ind_rgb, 95), width=hh * 3)
+                        draw.rounded_rectangle([dot_cx - hw, dot_cy - hh, dot_cx + hw, dot_cy + hh], radius=hh, fill=(*ind_rgb, 255))
+                    elif ind_st == "ring":
+                        r = max(3, ind_sz // 2 + 1)
+                        draw.ellipse([dot_cx - r, dot_cy - r, dot_cx + r, dot_cy + r], outline=(*ind_rgb, 255), width=2)
+                    elif ind_st == "diamond":
+                        r = max(3, ind_sz // 2 + 1)
+                        draw.polygon([(dot_cx, dot_cy - r), (dot_cx + r, dot_cy), (dot_cx, dot_cy + r), (dot_cx - r, dot_cy)], fill=(*ind_rgb, 245), outline=(255, 255, 255, 190))
+                    else:
+                        r = max(2, ind_sz // 2 + 1)
+                        draw.ellipse([dot_cx - r, dot_cy - r, dot_cx + r, dot_cy + r], fill=(*ind_rgb, 245), outline=(255, 255, 255, 185))
 
                 # Notification badge (if any)
                 badge_val = it.get("badge")
@@ -4671,10 +4687,6 @@ class DockWindow:
                     except TypeError:
                         self.on_open_settings()
 
-            def get_child_wins(sub_item):
-                self._refresh_open_windows_now()
-                return self.get_matching_windows(sub_item)
-
             pos = self.config_mgr.get("general", "position", "bottom")
             self.active_flyout = GroupFlyout(
                 self.root,
@@ -4685,7 +4697,8 @@ class DockWindow:
                 on_group_modified=on_modified,
                 on_close=on_close,
                 on_pick_child_icon=on_pick_child_icon,
-                get_item_windows_fn=get_child_wins,
+                get_item_windows_fn=self.get_matching_windows,
+                refresh_windows_fn=self._refresh_open_windows_now,
                 on_activate_window=lambda hw: self._activate_window(hw),
                 on_close_windows=lambda sub: self.close_item_windows(sub),
                 on_kill_process=lambda sub: self.terminate_item_processes(sub),

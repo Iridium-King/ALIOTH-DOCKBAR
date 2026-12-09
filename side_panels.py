@@ -20,6 +20,7 @@ from window_utils import (
     alpha_line,
     resolve_styled_font,
     get_screen_metrics,
+    is_hwnd_behind,
 )
 
 user32 = ctypes.windll.user32
@@ -40,6 +41,7 @@ SW_SHOWNOACTIVATE = 4
 PANEL_WIDGET_IDS = (
     "clock",
     "todo_list",
+    "notes",
     "battery",
     "system_monitor",
     "quick_access",
@@ -299,6 +301,8 @@ class SidePanelController:
             if not self.manager.widgets.is_instantiated(wid):
                 continue
             w = self.manager.widgets[wid]
+            if getattr(w, "_inline_editor", None) is not None or getattr(w, "_editing_note", None) is not None:
+                return True
             modal = getattr(w, "_active_modal", None)
             if modal is not None:
                 try:
@@ -447,22 +451,21 @@ class SidePanelController:
             now = time.monotonic()
             lmb_down = bool(user32.GetAsyncKeyState(0x01) & 0x8000)
 
-            m = get_screen_metrics(point=(0, 0))
+            metrics = None
             for side in ("left", "right"):
                 st = self._panels[side]
                 cfg = self._get_panel_cfg(side)
                 if not bool(cfg.get("enabled", False)):
                     continue
-                ax1, ay1, ax2, ay2, _ = compute_zone_rect(
-                    m, side,
-                    cfg.get("act_start_pct", 20),
-                    cfg.get("act_end_pct", 80),
-                    cfg.get("act_thickness_px", 6),
-                )
-                st["act_rect"] = (ax1, ay1, ax2, ay2)
-                in_act = (ax1 <= px <= ax2 and ay1 <= py <= ay2)
-
                 if not st["is_open"]:
+                    if metrics is None:
+                        metrics = get_screen_metrics(point=(0, 0))
+                    ax1, ay1, ax2, ay2, _ = compute_zone_rect(
+                        metrics, side, cfg.get("act_start_pct", 20), cfg.get("act_end_pct", 80),
+                        cfg.get("act_thickness_px", 6),
+                    )
+                    st["act_rect"] = (ax1, ay1, ax2, ay2)
+                    in_act = ax1 <= px <= ax2 and ay1 <= py <= ay2
                     if in_act and not lmb_down:
                         if st["hover_enter_ts"] <= 0.0:
                             st["hover_enter_ts"] = now
@@ -489,8 +492,7 @@ class SidePanelController:
                         if side == "left"
                         else (dx - 4 <= px <= dx + dw and dy <= py <= dy + dh)
                     )
-                    busy = self.is_panel_busy(side, lmb_down=lmb_down)
-                    if in_drawer or busy:
+                    if in_drawer or self.is_panel_busy(side, lmb_down=lmb_down):
                         st["leave_since"] = 0.0
                     elif lmb_down:
                         st["leave_since"] = 0.0
@@ -937,6 +939,8 @@ class SidePanelController:
             w._panel_side = side
             w._panel_target_w = inner_w
             w._panel_max_auto_h = todo_cap if wid == "todo_list" else None
+            if wid == "notes":
+                w._panel_fill_h = body_h if len(hosted) == 1 else None
             w._in_panel_layout = True
             try:
                 seed_y = w._panel_rect[1] if w._panel_rect is not None else body_top
@@ -947,6 +951,19 @@ class SidePanelController:
             finally:
                 w._in_panel_layout = False
             measured_widgets.append((w, inner_w, max(int(48 * s), int(getattr(w, "win_h", 120) or 120))))
+
+        for index, (widget, width, height) in enumerate(measured_widgets):
+            if widget.widget_id != "notes":
+                continue
+            other_height = sum(wh for w, _, wh in measured_widgets if w is not widget)
+            target_height = max(height, body_h - other_height - gap * max(0, len(measured_widgets) - 1))
+            widget._panel_fill_h = target_height
+            widget._in_panel_layout = True
+            try:
+                widget._redraw_now()
+            finally:
+                widget._in_panel_layout = False
+            measured_widgets[index] = (widget, width, widget.win_h)
 
         stack_h = sum(wh for _, _, wh in measured_widgets) + gap * max(0, len(measured_widgets) - 1)
         st["content_h"] = stack_h
@@ -985,7 +1002,7 @@ class SidePanelController:
                         if whw:
                             user32.SetWindowPos(
                                 int(whw), HWND_TOPMOST, int(new_rect[0]), int(new_rect[1]),
-                                int(w.win_w), int(w.win_h), SWP_NOACTIVATE | SWP_SHOWWINDOW,
+                                int(w.win_w), int(w.win_h), SWP_NOZORDER | SWP_NOACTIVATE | SWP_SHOWWINDOW,
                             )
                         if w.widget_id == "battery":
                             w._redraw_now()
@@ -1177,7 +1194,7 @@ class SidePanelController:
 
         st["drawer_surf"] = surf
         if present:
-            user32.SetWindowPos(hwnd, HWND_TOPMOST, dx, dy, dw, dh, SWP_NOACTIVATE | SWP_SHOWWINDOW)
+            user32.SetWindowPos(hwnd, HWND_TOPMOST, dx, dy, dw, dh, SWP_NOZORDER | SWP_NOACTIVATE | SWP_SHOWWINDOW)
             update_layered_pil(hwnd, dx, dy, surf)
 
     def _apply_panel_z_order(self, side, visible_widgets=None):
@@ -1191,15 +1208,17 @@ class SidePanelController:
                 for wid in st["widgets_hosted"]
                 if self.manager.widgets.is_instantiated(wid)
             ]
-        # Place drawer TOPMOST first, then stack every visible widget above it (HWND_TOPMOST)
-        user32.SetWindowPos(d_hwnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW)
+        flags = SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW
+        if not user32.GetWindowLongW(d_hwnd, GWL_EXSTYLE) & WS_EX_TOPMOST:
+            user32.SetWindowPos(d_hwnd, HWND_TOPMOST, 0, 0, 0, 0, flags)
         for w in visible_widgets:
             if w.window and w.window.winfo_exists() and not getattr(w, "_panel_sleeping", False):
                 wh = w.top_hwnd or user32.GetAncestor(w.window.winfo_id(), 2) or w.window.winfo_id()
                 if wh:
                     if not user32.IsWindowVisible(wh):
                         user32.ShowWindow(wh, SW_SHOWNOACTIVATE)
-                    user32.SetWindowPos(wh, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW)
+                    if not user32.GetWindowLongW(wh, GWL_EXSTYLE) & WS_EX_TOPMOST or is_hwnd_behind(wh, d_hwnd):
+                        user32.SetWindowPos(wh, HWND_TOPMOST, 0, 0, 0, 0, flags)
                     w._last_z_state = ("panel_top", side)
 
     def sync_z_order(self):

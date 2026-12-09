@@ -152,7 +152,7 @@ def hicon_to_pil(hicon, size=128):
         print(f"[IconExtractor] Error converting HICON to PIL: {e}")
         return None
 
-def extract_shell_image_factory(parsing_name, size=128):
+def extract_shell_image_factory(parsing_name, size=128, *, icon_only=False):
     if not parsing_name:
         return None
     initialized = False
@@ -170,7 +170,8 @@ def extract_shell_image_factory(parsing_name, size=128):
         table = ctypes.cast(factory.value, ctypes.POINTER(ctypes.POINTER(ctypes.c_void_p))).contents
         get_image = ctypes.WINFUNCTYPE(ctypes.HRESULT, ctypes.c_void_p, SIZE, ctypes.c_int, ctypes.POINTER(wintypes.HBITMAP))(table[3])
         release = ctypes.WINFUNCTYPE(wintypes.ULONG, ctypes.c_void_p)(table[2])
-        if get_image(factory.value, SIZE(size, size), 0, ctypes.byref(bitmap)) != 0 or not bitmap.value:
+        flags = 0x4 if icon_only else 0  # SIIGBF_ICONONLY
+        if get_image(factory.value, SIZE(size, size), flags, ctypes.byref(bitmap)) != 0 or not bitmap.value:
             return None
         image = _hbitmap_to_pil(bitmap)
         return image.resize((size, size), Image.Resampling.LANCZOS) if image and image.size != (size, size) else image

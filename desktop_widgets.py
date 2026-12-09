@@ -812,8 +812,10 @@ class BaseDesktopWidget:
             else:
                 # Empty desktop or Windows 'Mostrar escritorio' (raised WorkerW): ALWAYS ensure widget stays above WorkerW!
                 has_topmost = bool(user32.GetWindowLongW(hwnd, -20) & 0x00000008)
-                if self._last_z_state != ("desktop_top", 0) or behind_desk or not has_topmost:
-                    user32.SetWindowPos(hwnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW)
+                if self._last_z_state != ("desktop_top", 0) or behind_desk or has_topmost:
+                    if has_topmost:
+                        user32.SetWindowPos(hwnd, HWND_NOTOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE)
+                    user32.SetWindowPos(hwnd, 0, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW)
                     self._last_z_state = ("desktop_top", 0)
         except Exception:
             pass
@@ -1132,6 +1134,8 @@ class BaseDesktopWidget:
             sec_pos = menu.add_section("Posición y Comportamiento", expanded=False)
             sec_pos.add_command("Bloquear posición fija", self._toggle_lock_position, checked=bool(self.get_cfg("lock_position", False)))
             sec_pos.add_command("Fijar al fondo del escritorio", self._toggle_pinned, checked=bool(self.get_cfg("pinned_to_desktop", True)))
+            sec_pos.add_command("Traer al frente de los iconos", lambda: self._set_desktop_icon_layer("front"))
+            sec_pos.add_command("Enviar detrás de los iconos", lambda: self._set_desktop_icon_layer("back"))
             sec_pos.add_command("Auto-desplegar al pasar el mouse", self._toggle_auto_collapse, checked=bool(self.get_cfg("auto_collapse", False)))
             sec_pos.add_separator()
             sec_pos.add_header("Posición Rápida")
@@ -1185,6 +1189,11 @@ class BaseDesktopWidget:
     def _toggle_pinned(self):
         cur = self.get_cfg("pinned_to_desktop", True)
         self.set_cfg("pinned_to_desktop", not cur)
+        self._apply_z_order()
+
+    def _set_desktop_icon_layer(self, layer):
+        self.config_mgr.update_widget(self.widget_id, {"desktop_icon_layer": layer, "pinned_to_desktop": True})
+        self._last_z_state = None
         self._apply_z_order()
 
     def reset_position(self):
@@ -1829,7 +1838,10 @@ class TodoListWidget(BaseDesktopWidget):
     NOTEBOOK_PALETTE = [
         "#3b82f6", "#10b981", "#a855f7", "#f59e0b",
         "#ef4444", "#06b6d4", "#ec4899", "#6366f1",
+        "#94a3b8", "#ffffff", "#facc15",
     ]
+    COLOR_NAMES = ("Azul", "Verde", "Violeta", "Ámbar", "Rojo", "Turquesa", "Rosa", "Índigo",
+                   "Gris", "Blanco", "Amarillo")
     PRIORITY_TAGS = [
         ("", "Sin etiqueta", "#64748b"),
         ("urgente", "Urgente", "#ef4444"),
@@ -1869,6 +1881,13 @@ class TodoListWidget(BaseDesktopWidget):
         self._drag_task_active = False
         self._drag_task_target_slot = None
         self._visible_row_spans = []
+        self._inline_editor = None
+        self._inline_task_id = None
+        self._inline_task_job = None
+        self._inline_new_task = False
+        self._inline_selecting = False
+        self._inline_task_error = ""
+        self._inline_done_rect = (0, 0, 0, 0)
 
     def _max_h(self):
         _mx1, my1, _mx2, my2, _wx1, wy1, _wx2, _wy2 = self._get_screen_and_work_bounds()
@@ -1885,9 +1904,14 @@ class TodoListWidget(BaseDesktopWidget):
             self.canvas.bind("<Motion>", self._on_motion, add="+")
             self.canvas.bind("<Leave>", self._on_leave, add="+")
             self.canvas.bind("<MouseWheel>", self._on_mousewheel)
+            self.canvas.bind("<KeyPress>", self._inline_task_key)
+            self.canvas.bind("<Double-Button-1>", self._inline_task_double)
+            self.canvas.bind("<FocusOut>", lambda _e: self._inline_editor and self._inline_editor.blur())
         return created
 
     def hide(self, animate=True):
+        if not self._finish_inline_task():
+            return
         self._hide_task_tooltip()
         self._close_modal()
         super().hide(animate=animate)
@@ -1939,6 +1963,11 @@ class TodoListWidget(BaseDesktopWidget):
         self._render()
 
     def _on_mousewheel(self, event):
+        if self._inline_editor and self._inline_editor.contains(event.x, event.y):
+            self._inline_editor.wheel(event.delta)
+            return "break"
+        if not self._finish_inline_task():
+            return "break"
         _nbs, nb = self._get_active_notebook()
         tasks = nb.get("tasks", [])
         if not tasks:
@@ -1950,6 +1979,9 @@ class TodoListWidget(BaseDesktopWidget):
             self._render()
 
     def _hit_zone(self, x, y):
+        r = self._inline_done_rect
+        if r[2] > r[0] and r[0] <= x <= r[2] and r[1] <= y <= r[3]:
+            return ("btn", "inline_done")
         if self._hit_min_button(x, y):
             return ("btn", "min")
         ab = self.add_btn_rect
@@ -2113,6 +2145,10 @@ class TodoListWidget(BaseDesktopWidget):
             c.create_image(0, 0, anchor=tk.NW, image=self._tip_photo)
 
     def _on_motion(self, event):
+        if self._inline_editor and self._inline_editor.contains(event.x, event.y):
+            self._hide_task_tooltip()
+            self._set_cursor("xterm")
+            return
         if self._drag_task_active:
             return
         hz = self._hit_zone(event.x, event.y)
@@ -2124,6 +2160,9 @@ class TodoListWidget(BaseDesktopWidget):
                 self._set_cursor("hand2")
             else:
                 self._set_cursor("")
+        if self._inline_editor:
+            self._hide_task_tooltip()
+            return
         if hz and hz[0] in ("task", "check_task", "edit_task", "del_task"):
             t_id = hz[1]
             if t_id != self._tip_tid:
@@ -2144,17 +2183,26 @@ class TodoListWidget(BaseDesktopWidget):
 
     def _on_canvas_click(self, event):
         self._hide_task_tooltip()
+        if self._inline_editor and self._inline_editor.contains(event.x, event.y):
+            self._inline_selecting = True
+            self._inline_editor.pointer(event.x, event.y, extend=bool(event.state & 1))
+            self._inline_editor.focus()
+            return
+        hz = self._hit_zone(event.x, event.y)
+        if not self._finish_inline_task():
+            return
         self._drag_task_id = None
         self._drag_task_active = False
         self._drag_task_target_slot = None
         if self._is_in_resize_zone(event.x, event.y):
             self._on_drag_start(event)
             return
-        hz = self._hit_zone(event.x, event.y)
         if hz is not None:
             kind, val = hz
             if kind == "btn":
-                if val == "min":
+                if val == "inline_done":
+                    self._finish_inline_task()
+                elif val == "min":
                     self._toggle_minimized()
                 elif val == "add":
                     self._open_new_task_modal()
@@ -2187,7 +2235,7 @@ class TodoListWidget(BaseDesktopWidget):
                 self._toggle_task(val)
                 return
             if kind == "edit_task":
-                self._open_edit_task_modal(val)
+                self._inline_task_options(val, event)
                 return
             if kind == "del_task":
                 self._delete_task(val)
@@ -2203,6 +2251,9 @@ class TodoListWidget(BaseDesktopWidget):
         self._on_drag_start(event)
 
     def _on_canvas_b1_motion(self, event):
+        if self._inline_selecting and self._inline_editor:
+            self._inline_editor.pointer(event.x, event.y, extend=True)
+            return
         if self._drag_task_id is not None:
             self._drag_task_cur_y = event.y
             if not self._drag_task_active and abs(event.y - self._drag_task_start_y) > 6:
@@ -2223,6 +2274,9 @@ class TodoListWidget(BaseDesktopWidget):
         self._on_drag_move(event)
 
     def _on_canvas_b1_release(self, event):
+        if self._inline_selecting:
+            self._inline_selecting = False
+            return
         if self._drag_task_id is not None:
             t_id = self._drag_task_id
             was_drag = self._drag_task_active
@@ -2237,7 +2291,7 @@ class TodoListWidget(BaseDesktopWidget):
                 else:
                     self._render()
                 return
-            # Single click on task text opens Edit modal directly!
+            # A click edits the text in its row.
             self._open_edit_task_modal(t_id)
             return
         self._on_drag_end(event)
@@ -2471,380 +2525,157 @@ class TodoListWidget(BaseDesktopWidget):
         return grip
 
     def _open_new_task_modal(self, default_nb_id=None, edit_task=None, edit_nb_id=None):
+        if not self._finish_inline_task():
+            return
         self._close_modal()
-        notebooks, active_nb = self._get_active_notebook()
+        notebooks, active = self._get_active_notebook()
+        notebooks = copy.deepcopy(notebooks)
+        target = next((nb for nb in notebooks if nb["id"] == (edit_nb_id or default_nb_id or active["id"])), notebooks[0])
+        task = next((t for t in target["tasks"] if edit_task and t["id"] == edit_task["id"]), None)
+        self._inline_new_task = task is None
+        if task is None:
+            task = {"id": uuid.uuid4().hex[:12], "text": "", "done": False, "tag": "", "tag_label": "", "tag_color": ""}
+            target["tasks"].insert(0, task)
+            self._save_notebooks(notebooks, target["id"])
+            self.set_cfg("show_completed", False)
+            self.scroll_offset = 0
+        self._inline_task_id = task["id"]
+        visible = [t for t in target["tasks"] if bool(t.get("done", False)) == bool(self.get_cfg("show_completed", False))]
+        self.scroll_offset = next((i for i, t in enumerate(visible) if t["id"] == task["id"]), 0)
+        self._inline_task_error = ""
+        from inline_editor import CanvasTextEditor
+        self._inline_editor = CanvasTextEditor(self, task.get("text", ""),
+                                               on_change=self._schedule_inline_task_save,
+                                               on_finish=self._finish_inline_task, enter_finishes=True)
+        self._render()
+        self._inline_editor.focus()
+
+    def _schedule_inline_task_save(self):
+        if self._inline_task_job:
+            self.root.after_cancel(self._inline_task_job)
+        self._inline_task_job = self.root.after(500, self._flush_inline_task)
+
+    def _flush_inline_task(self, commit=False):
+        if self._inline_task_job:
+            self.root.after_cancel(self._inline_task_job)
+            self._inline_task_job = None
+        if not self._inline_editor:
+            return True
+        text = self._inline_editor.text.strip()
+        notebooks, active = self._get_active_notebook()
         baseline = copy.deepcopy(notebooks)
         notebooks = copy.deepcopy(notebooks)
-        is_edit = edit_task is not None
-        sel_nb_id = [edit_nb_id or default_nb_id or active_nb["id"]]
-        sel_tag = [(edit_task.get("tag") or "") if is_edit else ""]
-        sel_tag_color = [(edit_task.get("tag_color") or "") if is_edit else ""]
-
-        metrics = self._get_modal_metrics()
-        s = metrics["dpi_scale"]
-        min_w = min(int(round(400 * s)), max(280, int(metrics["work_w"] * 0.85)))
-        min_h = min(int(round(340 * s)), max(260, int(metrics["work_h"] * 0.82)))
-        pad_x = int(round(20 * s))
-        pad_y = int(round(14 * s))
-        gap_x = max(6, int(round(7 * s)))
-        gap_y = max(5, int(round(6 * s)))
-
-        modal = tk.Toplevel(self.root)
-        self._active_modal = modal
-        modal.overrideredirect(True)
-        modal.attributes("-topmost", True)
-        modal.configure(bg="#243044")
-
-        outer = tk.Frame(modal, bg="#111622", highlightthickness=1, highlightbackground="#2b3952")
-        outer.pack(fill=tk.BOTH, expand=True)
-
-        # Pack header (top) and footer (bottom) BEFORE scrollable body so buttons/grip NEVER clip
-        hdr_h = max(44, int(round(48 * s)))
-        hdr = tk.Frame(outer, bg="#151c2c", height=hdr_h)
-        hdr.pack(side=tk.TOP, fill=tk.X)
-        hdr.pack_propagate(False)
-
-        init_nb = next((nb for nb in notebooks if nb.get("id") == sel_nb_id[0]), active_nb)
-        dot_lbl = tk.Label(hdr, text="●", fg=init_nb.get("color", "#3b82f6"), bg="#151c2c", font=("Segoe UI", 13, "bold"))
-        dot_lbl.pack(side=tk.LEFT, padx=(int(round(18 * s)), int(round(8 * s))))
-        title_txt = "Editar Tarea" if is_edit else "Nueva Tarea"
-        title_lbl = tk.Label(hdr, text=title_txt, fg="#f8fafc", bg="#151c2c", font=("Segoe UI", 13, "bold"))
-        title_lbl.pack(side=tk.LEFT)
-
-        close_btn = self._make_rounded_btn(
-            hdr, "×", self._close_modal,
-            bg="#1e293b", fg="#cbd5e1", hover_bg="#ef4444", border_col="#334155",
-            radius=9, pad_x=11, pad_y=3, font_spec=("Segoe UI", 12, "bold"), parent_bg="#151c2c", scale=s
-        )
-        close_btn.pack(side=tk.RIGHT, padx=(0, int(round(12 * s))), pady=max(4, int(round(6 * s))))
-
-        foot = tk.Frame(outer, bg="#151c2c", padx=int(round(18 * s)), pady=int(round(11 * s)))
-        foot.pack(side=tk.BOTTOM, fill=tk.X)
-
-        _host, _body_canvas, body, sync_scroll = self._create_scrollable_body(
-            outer, bg="#111622", pad_x=pad_x, pad_y=pad_y, stretch_height=True, wheel_root=modal
-        )
-
-        desc_lbl = tk.Label(
-            body,
-            text="Descripción de la tarea  (Enter para guardar, Shift+Enter para salto de línea)",
-            fg="#cbd5e1", bg="#111622", font=("Segoe UI", 9, "bold"),
-            anchor="w", justify=tk.LEFT, wraplength=max(260, int(round(520 * s))),
-        )
-        desc_lbl.pack(fill=tk.X, anchor="w")
-
-        entry_wrap = tk.Frame(
-            body, bg="#0b0e16", highlightthickness=1, highlightbackground="#3b82f6",
-            padx=int(round(12 * s)), pady=int(round(9 * s))
-        )
-        entry_wrap.pack(fill=tk.BOTH, expand=True, pady=(int(round(6 * s)), int(round(12 * s))))
-        text_box = tk.Text(
-            entry_wrap, bg="#0b0e16", fg="#f8fafc", height=3, wrap=tk.WORD,
-            insertbackground="#34d399", relief=tk.FLAT, bd=0, font=("Segoe UI", 11)
-        )
-        text_box.pack(fill=tk.BOTH, expand=True)
-        if is_edit and edit_task.get("text"):
-            text_box.insert("1.0", edit_task.get("text", ""))
-
-        # Notebook selector rounded pills (dynamically wrapped so none ever clip)
-        nb_hdr = tk.Frame(body, bg="#111622")
-        nb_hdr.pack(fill=tk.X)
-        tk.Label(nb_hdr, text="Cuaderno / Pestaña", fg="#cbd5e1", bg="#111622", font=("Segoe UI", 9, "bold")).pack(side=tk.LEFT)
-        manage_lnk = tk.Label(nb_hdr, text="Editar pestañas", fg="#60a5fa", bg="#111622", font=("Segoe UI", 9, "bold"), cursor="hand2")
-        manage_lnk.pack(side=tk.RIGHT)
-        manage_lnk.bind("<Button-1>", lambda _e: self._open_notebooks_modal())
-
-        nb_grid = tk.Frame(body, bg="#111622")
-        nb_grid.pack(fill=tk.X, pady=(int(round(6 * s)), int(round(12 * s))))
-        nb_grid.pack_propagate(False)
-        nb_btns = {}
-        nb_ordered_pills = []
-
-        def _refresh_nb_pills():
-            for nb in notebooks:
-                nid = nb["id"]
-                b = nb_btns.get(nid)
-                if not b:
+        changed = False
+        for nb in notebooks:
+            for task in list(nb["tasks"]):
+                if task["id"] != self._inline_task_id:
                     continue
-                is_sel = (nid == sel_nb_id[0])
-                col = nb.get("color", "#3b82f6")
-                b.set_pill_style(
-                    new_bg=col if is_sel else "#1a2234",
-                    new_fg="#ffffff" if is_sel else "#cbd5e1",
-                    new_hover=col if is_sel else "#25324a",
-                    new_border=col if is_sel else "#30405a",
-                )
-                if is_sel:
-                    dot_lbl.configure(fg=col)
-
-        for nb in notebooks[:8]:
-            nid = nb["id"]
-            col = nb.get("color", "#3b82f6")
-            pill = self._make_rounded_btn(
-                nb_grid, f"● {nb.get('name', 'Lista')[:14]}",
-                command=lambda k=nid: (sel_nb_id.__setitem__(0, k), _refresh_nb_pills()),
-                bg="#1a2234", fg="#cbd5e1", hover_bg="#25324a", border_col=col,
-                radius=12, pad_x=12, pad_y=5, font_spec=("Segoe UI", 9, "bold"), parent_bg="#111622", scale=s
-            )
-            nb_btns[nid] = pill
-            nb_ordered_pills.append(pill)
-        _refresh_nb_pills()
-
-        # Optional Priority / Color Tag selector + Custom Color Picker
-        tk.Label(body, text="Etiqueta y color personalizado (opcional)", fg="#cbd5e1", bg="#111622", font=("Segoe UI", 9, "bold")).pack(anchor="w")
-        tag_grid = tk.Frame(body, bg="#111622")
-        tag_grid.pack(fill=tk.X, pady=(int(round(6 * s)), int(round(6 * s))))
-        tag_grid.pack_propagate(False)
-        tag_btns = {}
-        tag_ordered_pills = []
-
-        tag_color_swatches = [
-            "#ef4444", "#f97316", "#f59e0b", "#10b981", "#06b6d4",
-            "#3b82f6", "#6366f1", "#a855f7", "#ec4899", "#e11d48",
-        ]
-        swatch_canvases = {}
-        sw_sz = max(22, int(round(24 * s)))
-
-        def _active_tag_color():
-            if sel_tag_color[0]:
-                return sel_tag_color[0]
-            for tk_id, _tl, tc in self.PRIORITY_TAGS:
-                if tk_id == sel_tag[0] and tk_id:
-                    return tc
-            return ""
-
-        def _refresh_tag_pills():
-            cur_col = _active_tag_color()
-            for t_key, _t_lbl, t_col in self.PRIORITY_TAGS:
-                b = tag_btns.get(t_key)
-                if not b:
-                    continue
-                is_sel = (t_key == sel_tag[0]) or (t_key == "" and sel_tag[0] == "" and not cur_col)
-                fill_c = (cur_col or t_col) if (is_sel and t_key) else (t_col if is_sel else "#182030")
-                b.set_pill_style(
-                    new_bg=fill_c,
-                    new_fg="#ffffff" if is_sel else "#cbd5e1",
-                    new_hover=fill_c if is_sel else "#243047",
-                    new_border=(cur_col or t_col) if is_sel else "#2c3a52",
-                )
-            for sw_hex, sw_c in swatch_canvases.items():
-                sw_c.delete("all")
-                is_sw_sel = (cur_col.lower() == sw_hex.lower())
-                if is_sw_sel:
-                    sw_c.create_oval(2, 2, sw_sz - 2, sw_sz - 2, fill=sw_hex, outline="#ffffff", width=max(2, int(round(2 * s))))
-                else:
-                    pad_sw = max(3, int(round(4 * s)))
-                    sw_c.create_oval(pad_sw, pad_sw, sw_sz - pad_sw, sw_sz - pad_sw, fill=sw_hex, outline="#334155", width=1)
-            if cur_col:
-                color_preview.configure(bg=cur_col)
-            else:
-                color_preview.configure(bg="#263246")
-
-        def _select_tag(k):
-            sel_tag[0] = k
-            if not k:
-                sel_tag_color[0] = ""
-            else:
-                for tk_id, _tl, tc in self.PRIORITY_TAGS:
-                    if tk_id == k:
-                        sel_tag_color[0] = tc
-                        break
-            _refresh_tag_pills()
-
-        def _select_tag_color(hex_c):
-            sel_tag_color[0] = hex_c
-            if not sel_tag[0]:
-                sel_tag[0] = "custom"
-            _refresh_tag_pills()
-
-        def _pick_custom_tag_color():
-            from tkinter import colorchooser
-            init_c = _active_tag_color() or "#3b82f6"
-            res = colorchooser.askcolor(color=init_c, title="Color de la etiqueta", parent=modal)
-            if res and res[1]:
-                _select_tag_color(res[1])
-
-        for t_key, t_lbl, t_col in self.PRIORITY_TAGS:
-            txt = "Sin etiqueta" if not t_key else f"● {t_lbl}"
-            tp = self._make_rounded_btn(
-                tag_grid, txt,
-                command=lambda k=t_key: _select_tag(k),
-                bg="#182030", fg="#cbd5e1", hover_bg="#243047", border_col=t_col,
-                radius=11, pad_x=12, pad_y=5, font_spec=("Segoe UI", 9, "bold"), parent_bg="#111622", scale=s
-            )
-            tag_btns[t_key] = tp
-            tag_ordered_pills.append(tp)
-
-        # Color palette row for tags (10 preset swatches + custom color wheel button)
-        col_row = tk.Frame(body, bg="#111622")
-        col_row.pack(fill=tk.X, pady=(int(round(4 * s)), int(round(4 * s))))
-        col_row.pack_propagate(False)
-        swatches_grp = tk.Frame(col_row, bg="#111622")
-        tk.Label(swatches_grp, text="Color:", fg="#94a3b8", bg="#111622", font=("Segoe UI", 8, "bold")).pack(side=tk.LEFT, padx=(0, int(round(6 * s))))
-        for sw_hex in tag_color_swatches:
-            sw_c = tk.Canvas(swatches_grp, width=sw_sz, height=sw_sz, bg="#111622", highlightthickness=0, bd=0, cursor="hand2")
-            sw_c.pack(side=tk.LEFT, padx=max(1, int(round(2 * s))))
-            sw_c.bind("<ButtonRelease-1>", lambda _e, hx=sw_hex: _select_tag_color(hx))
-            swatch_canvases[sw_hex] = sw_c
-
-        pv_sz = max(14, int(round(14 * s)))
-        color_preview = tk.Frame(swatches_grp, width=pv_sz, height=pv_sz, bg="#263246", highlightthickness=1, highlightbackground="#64748b")
-        color_preview.pack(side=tk.LEFT, padx=(int(round(8 * s)), int(round(4 * s))))
-
-        pick_col_btn = self._make_rounded_btn(
-            col_row, "Más colores...", _pick_custom_tag_color,
-            bg="#1e293b", fg="#e2e8f0", hover_bg="#334155", border_col="#475569",
-            radius=10, pad_x=10, pad_y=4, font_spec=("Segoe UI", 8, "bold"), parent_bg="#111622", scale=s
-        )
-        _refresh_tag_pills()
-
-        def _submit(_event=None):
-            txt = text_box.get("1.0", "end-1c").strip()
-            if not txt:
-                text_box.focus_set()
-                return "break"
-            tag_color = _active_tag_color()
-            tag_label = ""
-            for tk_id, tl, _tc in self.PRIORITY_TAGS:
-                if tk_id == sel_tag[0] and tk_id:
-                    tag_label = tl
-                    break
-            if not tag_label and tag_color:
-                tag_label = "Etiqueta"
-            target_nb_id = sel_nb_id[0]
-            if is_edit:
-                orig_tid = edit_task.get("id")
-                orig_nb_id = edit_nb_id or active_nb["id"]
-                if target_nb_id == orig_nb_id:
-                    for nb in notebooks:
-                        if nb.get("id") == orig_nb_id:
-                            for t in nb.get("tasks", []):
-                                if t.get("id") == orig_tid:
-                                    t["text"] = txt
-                                    t["tag"] = sel_tag[0]
-                                    t["tag_label"] = tag_label
-                                    t["tag_color"] = tag_color
-                                    break
-                            break
-                else:
-                    moved_obj = None
-                    for nb in notebooks:
-                        if nb.get("id") == orig_nb_id:
-                            for idx_k, t in enumerate(nb.get("tasks", [])):
-                                if t.get("id") == orig_tid:
-                                    moved_obj = nb["tasks"].pop(idx_k)
-                                    break
-                            break
-                    if moved_obj is None:
-                        moved_obj = {"id": orig_tid or str(uuid.uuid4())[:8], "done": False}
-                    moved_obj["text"] = txt
-                    moved_obj["tag"] = sel_tag[0]
-                    moved_obj["tag_label"] = tag_label
-                    moved_obj["tag_color"] = tag_color
-                    for nb in notebooks:
-                        if nb.get("id") == target_nb_id:
-                            nb.setdefault("tasks", []).append(moved_obj)
-                            break
-            else:
-                for nb in notebooks:
-                    if nb.get("id") == target_nb_id:
-                        nb.setdefault("tasks", []).append({
-                            "id": str(uuid.uuid4())[:8],
-                            "text": txt,
-                            "done": False,
-                            "tag": sel_tag[0],
-                            "tag_label": tag_label,
-                            "tag_color": tag_color,
-                        })
-                        break
-            self._save_notebooks(notebooks, active_id=target_nb_id, baseline=baseline)
-            self._close_modal()
+                if text and task.get("text") != text:
+                    task["text"] = text
+                    changed = True
+                elif not text and commit and self._inline_new_task:
+                    nb["tasks"].remove(task)
+                    changed = True
+        try:
+            if changed:
+                self._save_notebooks(notebooks, active["id"], baseline)
+            if text:
+                self._inline_new_task = False
+            self._inline_task_error = ""
+            return True
+        except Exception as exc:
+            self._inline_task_error = "No se pudo guardar"
+            print(f"[TodoWidget] Inline save error: {exc}")
             self._render()
+            return False
+
+    def _finish_inline_task(self):
+        if self._inline_editor is None or getattr(self, "_finishing_inline", False):
+            return True
+        self._finishing_inline = True
+        try:
+            if not self._flush_inline_task(commit=True):
+                return False
+            self._inline_editor.close()
+            self._inline_editor = None
+            self._inline_task_id = None
+            self._inline_selecting = False
+            self._render()
+            return True
+        finally:
+            self._finishing_inline = False
+
+    def _inline_task_key(self, event):
+        if self._inline_editor:
+            if event.state & 4 and event.keysym.lower() == "s":
+                self._flush_inline_task()
+                return "break"
+            return self._inline_editor.key(event)
+
+    def _inline_task_double(self, event):
+        if self._inline_editor and self._inline_editor.contains(event.x, event.y):
+            self._inline_editor.pointer(event.x, event.y, word=True)
             return "break"
 
-        grip = self._make_resize_grip(foot, bg="#151c2c", scale=s)
-        grip.pack(side=tk.RIGHT, padx=(int(round(8 * s)), 0), anchor="se")
+    def _change_inline_task(self, task_id, target_notebook=None, **changes):
+        if not self._finish_inline_task():
+            return
+        notebooks, active = self._get_active_notebook()
+        baseline = copy.deepcopy(notebooks)
+        notebooks = copy.deepcopy(notebooks)
+        for nb in notebooks:
+            for task in list(nb["tasks"]):
+                if task["id"] == task_id:
+                    task.update(changes)
+                    if target_notebook and target_notebook != nb["id"]:
+                        target = next((n for n in notebooks if n["id"] == target_notebook), None)
+                        if target:
+                            nb["tasks"].remove(task)
+                            target["tasks"].append(task)
+                    self._save_notebooks(notebooks, target_notebook or active["id"], baseline)
+                    self.scroll_offset = 0
+                    self._render()
+                    return
 
-        cancel_btn = self._make_rounded_btn(
-            foot, "Cancelar", self._close_modal,
-            bg="#222b3d", fg="#cbd5e1", hover_bg="#334155", border_col="#3b4963",
-            radius=13, pad_x=16, pad_y=7, font_spec=("Segoe UI", 9, "bold"), parent_bg="#151c2c", scale=s
-        )
-        cancel_btn.pack(side=tk.RIGHT, padx=(int(round(8 * s)), 0))
+    def _append_inline_task_options(self, menu, task, notebook_id):
+        tid = task["id"]
+        labels = menu.add_section("Etiqueta")
+        for key, label, color in self.PRIORITY_TAGS:
+            labels.add_command(label, lambda k=key, l=label, c=color: self._change_inline_task(
+                tid, tag=k, tag_label=l if k else "", tag_color=c if k else ""),
+                checked=task.get("tag", "") == key, swatch=color if key else None)
+        colors = menu.add_section("Color")
+        for color, label in zip(self.NOTEBOOK_PALETTE, self.COLOR_NAMES):
+            colors.add_command(label, lambda c=color: self._change_inline_task(
+                tid, tag=task.get("tag") or "custom", tag_label=task.get("tag_label") or "Etiqueta", tag_color=c),
+                checked=task.get("tag_color") == color, swatch=color)
+        colors.add_command("Sin color", lambda: self._change_inline_task(tid, tag="", tag_label="", tag_color=""),
+                           checked=not bool(task.get("tag_color")))
+        text_colors = menu.add_section("Color de fuente (etiqueta)")
+        for color, label in ((None, "Automático"), ("#000000", "Negro"), ("#ffffff", "Blanco")):
+            text_colors.add_command(label, lambda c=color: self._change_inline_task(tid, tag_text_color=c),
+                                    checked=task.get("tag_text_color") == color, swatch=color)
+        notebooks, _ = self._get_active_notebook()
+        tabs = menu.add_section("Cuaderno")
+        for nb in notebooks:
+            tabs.add_command(nb["name"], lambda n=nb["id"]: self._change_inline_task(tid, target_notebook=n),
+                             checked=nb["id"] == notebook_id)
 
-        save_lbl = "Guardar Cambios" if is_edit else "+ Guardar Tarea"
-        save_btn = self._make_rounded_btn(
-            foot, save_lbl, _submit,
-            bg="#10b981", fg="#ffffff", hover_bg="#059669", border_col="#34d399",
-            radius=13, pad_x=18, pad_y=7, font_spec=("Segoe UI", 9, "bold"), parent_bg="#151c2c", scale=s
-        )
-        save_btn.pack(side=tk.RIGHT)
-
-        def _reflow_for_width(win_w):
-            avail = max(200, int(win_w) - pad_x * 2 - int(round(20 * s)))
-            try:
-                desc_lbl.configure(wraplength=avail)
-                self._relayout_pills(nb_grid, nb_ordered_pills, avail, gap_x=gap_x, gap_y=gap_y)
-                self._relayout_pills(tag_grid, tag_ordered_pills, avail, gap_x=gap_x, gap_y=gap_y)
-                self._relayout_pills(col_row, (swatches_grp, pick_col_btn), avail, gap_x=gap_x, gap_y=gap_y)
-            except Exception:
-                pass
-
-        # Measure real layout requirements at target DPI scale before showing
-        probe_w = max(min_w, int(round(580 * s)))
-        _reflow_for_width(probe_w)
-        modal.update_idletasks()
-        nb_max_row_w = sum(int(p.cget("width")) + gap_x for p in nb_ordered_pills[:4]) + pad_x * 2 + int(round(24 * s))
-        tag_max_row_w = sum(int(p.cget("width")) + gap_x for p in tag_ordered_pills[:3]) + pad_x * 2 + int(round(24 * s))
-        col_row_req_w = swatches_grp.winfo_reqwidth() + int(pick_col_btn.cget("width")) + pad_x * 2 + int(round(32 * s))
-        foot_req_w = foot.winfo_reqwidth() + int(round(16 * s))
-        req_w = max(probe_w, nb_max_row_w, tag_max_row_w, col_row_req_w, foot_req_w)
-
-        _reflow_for_width(req_w)
-        modal.update_idletasks()
-        req_h = max(int(round(505 * s)), hdr.winfo_reqheight() + body.winfo_reqheight() + foot.winfo_reqheight() + int(round(12 * s)))
-
-        saved_w = self.get_cfg("task_modal_w", None)
-        saved_h = self.get_cfg("task_modal_h", None)
-        init_w = max(req_w, int(saved_w)) if saved_w else req_w
-        init_h = max(req_h, int(saved_h)) if saved_h else req_h
-        mw, mh = fit_window_to_screen(init_w, init_h, metrics=metrics, max_w_ratio=0.92, max_h_ratio=0.88, min_w=min_w, min_h=min_h)
-        _reflow_for_width(mw)
-        self._position_modal(modal, mw, mh, metrics=metrics)
-        modal.update_idletasks()
-        sync_scroll()
-
-        def _on_modal_resize(nw, _nh):
-            _reflow_for_width(nw)
-            sync_scroll()
-
-        def _on_modal_resize_end(nw, nh):
-            self.set_cfg("task_modal_w", int(nw))
-            self.set_cfg("task_modal_h", int(nh))
-
-        enable_frameless_resize(
-            modal,
-            min_w=min_w,
-            min_h=min_h,
-            max_w=int(metrics["work_w"] * 0.96),
-            max_h=int(metrics["work_h"] * 0.94),
-            grip=grip,
-            drag_widgets=(hdr, dot_lbl, title_lbl),
-            on_resize=_on_modal_resize,
-            on_resize_end=_on_modal_resize_end,
-            margin=max(7, int(round(8 * s))),
-        )
-
-        def _on_text_return(e):
-            if e.state & 0x0001:  # Shift+Enter inserts newline
-                return None
-            return _submit(e)
-
-        text_box.bind("<Return>", _on_text_return)
-        modal.bind("<Escape>", lambda _e: self._close_modal())
-        _apply_win11_rounded_modal(modal)
-        animate_window(modal)
-        modal.after(30, lambda: (modal.focus_force(), text_box.focus_set(), text_box.mark_set(tk.INSERT, tk.END)))
+    def _inline_task_options(self, task_id, event=None):
+        if not self._finish_inline_task():
+            return
+        from custom_menu import CustomMenu
+        _, active = self._get_active_notebook()
+        task = next((t for t in active["tasks"] if t["id"] == task_id), None)
+        if not task:
+            return
+        menu = CustomMenu(self.window)
+        menu.add_command("Editar texto", lambda: self._open_edit_task_modal(task_id))
+        self._append_inline_task_options(menu, task, active["id"])
+        menu.add_command("Eliminar tarea", lambda: self._delete_task(task_id), danger=True)
+        x = event.x_root if event else self.window.winfo_rootx() + self.win_w - 30
+        y = event.y_root if event else self.window.winfo_rooty() + 80
+        menu.show(x, y)
 
     @staticmethod
     def _make_trash_btn(parent, command, parent_bg="#171f30", scale=1.0):
@@ -3197,13 +3028,15 @@ class TodoListWidget(BaseDesktopWidget):
 
     def _on_context_menu(self, event):
         from custom_menu import CustomMenu
+        hz = self._hit_zone(event.x, event.y)
+        if not self._finish_inline_task():
+            return
         self._hide_task_tooltip()
         menu = CustomMenu(self.window)
         notebooks, active_nb = self._get_active_notebook()
         show_comp = bool(self.get_cfg("show_completed", False))
         auto_gr = bool(self.get_cfg("auto_grow", True))
 
-        hz = self._hit_zone(event.x, event.y)
         if hz and hz[0] in ("task", "check_task", "edit_task", "del_task"):
             tid = hz[1]
             t_obj = self._task_map.get(tid)
@@ -3211,6 +3044,7 @@ class TodoListWidget(BaseDesktopWidget):
                 t_prev = (t_obj.get("text") or "Tarea")[:26]
                 menu.add_header(f"Tarea: {t_prev}")
                 menu.add_command("Editar tarea...", lambda k=tid: self._open_edit_task_modal(k))
+                self._append_inline_task_options(menu, t_obj, active_nb["id"])
                 menu.add_command("Mover arriba", lambda k=tid: self._move_task_step(k, -1))
                 menu.add_command("Mover abajo", lambda k=tid: self._move_task_step(k, 1))
                 tog_lbl = "Marcar como pendiente" if t_obj.get("done") else "Marcar como completada"
@@ -3349,6 +3183,8 @@ class TodoListWidget(BaseDesktopWidget):
         for t in filtered_tasks:
             t_lines = self._wrap_task_lines(tmp_d, t.get("text", ""), f_item, est_txt_w, max_lines=3)
             rh = max(base_row_h, len(t_lines) * line_h + row_pad_v)
+            if t.get("id") == self._inline_task_id:
+                rh = max(rh, int(96 * s))
             pre_heights.append(rh)
 
         # Auto-elongation (auto_grow) so the widget expands vertically with multi-line tasks up to taskbar/screen bottom, then scrolls
@@ -3369,6 +3205,9 @@ class TodoListWidget(BaseDesktopWidget):
             h = max(min_auto_h, min(max_auto_h, desired_h))
         else:
             h = self.win_h if self.is_resizing else fh
+
+        if self._inline_editor:
+            h = max(h, header_block_h + int(116 * s))
 
         self._set_window_size_live(w, h)
         w, h = self.win_w, self.win_h
@@ -3566,6 +3405,7 @@ class TodoListWidget(BaseDesktopWidget):
         self._visible_row_spans = []
         self.scroll_up_rect = (0, 0, 0, 0)
         self.scroll_dn_rect = (0, 0, 0, 0)
+        self._inline_done_rect = (0, 0, 0, 0)
         list_top_y = div_y + int(5 * s)
         avail_list_h = max(base_row_h, h - list_top_y - int(8 * s))
 
@@ -3585,6 +3425,8 @@ class TodoListWidget(BaseDesktopWidget):
                 tag_pill_w = int(draw.textlength(t_tag_lbl, font=f_tag)) + int(12 * s) + int(6 * s)
             t_lines = self._wrap_task_lines(draw, t.get("text", ""), f_item, max(48, avail_txt_w - tag_pill_w), max_lines=3)
             rh = max(base_row_h, len(t_lines) * line_h + row_pad_v)
+            if t.get("id") == self._inline_task_id:
+                rh = max(rh, int(96 * s))
             row_layouts.append((t, t_lines, rh, tag_pill_w))
 
         total_h_exact = sum(r[2] for r in row_layouts)
@@ -3638,6 +3480,10 @@ class TodoListWidget(BaseDesktopWidget):
 
             # Align checkbox vertically with the first line (centered for 1-line rows)
             first_line_cy = cur_y + (rh / 2.0 if len(t_lines) == 1 else (row_pad_v / 2.0 + line_h / 2.0))
+            if t_id == self._inline_task_id:
+                edit_font = resolve_styled_font("Segoe UI", max(9, int(11.5 * self._get_font_scale() * s)))
+                ascent, descent = edit_font.getmetrics()
+                first_line_cy = cur_y + int(3 * s) + max(4, int(4 * s)) + (ascent + descent) / 2
             cb_y1 = int(round(first_line_cy - cb_s / 2.0))
             cb_rect = [pad_x, cb_y1, pad_x + cb_s, cb_y1 + cb_s]
             hov_cb = (self.hovered_zone == ("check_task", t_id))
@@ -3663,25 +3509,49 @@ class TodoListWidget(BaseDesktopWidget):
                 tp_w = int(draw.textlength(tag_lbl, font=f_tag)) + int(10 * s)
                 tp_y1 = int(round(first_line_cy - tp_h / 2.0))
                 tp_y2 = tp_y1 + tp_h
+                tag_ink = t.get("tag_text_color")
+                solid = tag_hex.lower() in ("#94a3b8", "#ffffff", "#facc15") or tag_ink == "#000000"
+                tag_alpha = (230 if not is_done else 190) if solid else (68 if not is_done else 38)
                 alpha_rounded_rect(
                     composite, [text_x, tp_y1, text_x + tp_w, tp_y2],
-                    radius=tp_h // 2, fill=(*tc_rgb, 68 if not is_done else 38),
+                    radius=tp_h // 2, fill=(*tc_rgb, tag_alpha),
                     outline=(*tc_rgb, 215 if not is_done else 110), width=1
                 )
-                draw.text((text_x + tp_w / 2.0, (tp_y1 + tp_y2) / 2.0), tag_lbl, fill=(248, 250, 252, 250 if not is_done else 160), font=f_tag, anchor="mm")
+                if tag_ink in ("#000000", "#ffffff"):
+                    tag_rgb = _hex_to_rgb(tag_ink)
+                else:
+                    background = composite.getpixel((max(0, min(w - 1, int(text_x + tp_w / 2))),
+                                                     max(0, min(h - 1, int(first_line_cy)))))[:3]
+                    light = sum(c * weight for c, weight in zip(background, (0.2126, 0.7152, 0.0722))) > 155
+                    tag_rgb = (0, 0, 0) if light else (248, 250, 252)
+                draw.text((text_x + tp_w / 2.0, (tp_y1 + tp_y2) / 2.0), tag_lbl,
+                          fill=(*tag_rgb, 250 if not is_done else 160), font=f_tag, anchor="mm")
                 text_x += tp_w + int(6 * s)
 
             # Render up to 3 wrapped lines cleanly
             total_text_h = len(t_lines) * line_h
             block_y0 = cur_y + (rh - total_text_h) / 2.0
-            for li, ln_txt in enumerate(t_lines):
+            for li, ln_txt in enumerate([] if t_id == self._inline_task_id else t_lines):
                 ly_mid = block_y0 + li * line_h + line_h / 2.0
                 draw.text((text_x, ly_mid), ln_txt, fill=text_color, font=f_item, anchor="lm")
                 if is_done and ln_txt:
                     tw_done = draw.textlength(ln_txt, font=f_item)
                     draw.line([(text_x, ly_mid), (text_x + tw_done, ly_mid)], fill=(148, 163, 184, 195), width=1)
 
-            # Row hover action icons: crisp vector Edit Pencil + vector Delete '×'
+            if t_id == self._inline_task_id and self._inline_editor:
+                edit_rect = (text_x - max(4, int(4 * s)), cur_y + int(3 * s),
+                             row_right - action_gutter, cur_y + rh - int(27 * s))
+                draw.rounded_rectangle(edit_rect, radius=int(5 * s), fill=(15, 23, 42, 245), outline=(59, 130, 246, 190))
+                self._inline_editor.draw(composite, edit_rect, size=11.5 * self._get_font_scale(), scale=s)
+                status = self._inline_task_error or "Enter: listo · Shift+Enter: salto"
+                draw.text((edit_rect[0], cur_y + rh - int(12 * s)), status, font=f_tag,
+                          fill=(248, 113, 113, 255) if self._inline_task_error else (148, 163, 184, 230), anchor="lm")
+                self._inline_done_rect = (row_right - int(48 * s), cur_y + rh - int(23 * s), row_right, cur_y + rh - int(3 * s))
+                alpha_rounded_rect(composite, self._inline_done_rect, radius=int(6 * s), fill=(16, 185, 129, 220))
+                draw.text(((self._inline_done_rect[0] + self._inline_done_rect[2]) / 2,
+                           (self._inline_done_rect[1] + self._inline_done_rect[3]) / 2), "Listo", font=f_tag, fill=(255, 255, 255, 255), anchor="mm")
+
+            # Row options and delete controls.
             ty_mid = first_line_cy
             btn_w_r = max(16, int(18 * s))
             dx2 = row_right
@@ -3696,15 +3566,14 @@ class TodoListWidget(BaseDesktopWidget):
                         alpha_ellipse(composite, [gx_d - 1.2, ty_mid + dy_g - 1.2, gx_d + 1.2, ty_mid + dy_g + 1.2], fill=(148, 163, 184, 150))
                         alpha_ellipse(composite, [gx_d + 2.6, ty_mid + dy_g - 1.2, gx_d + 5.0, ty_mid + dy_g + 1.2], fill=(148, 163, 184, 150))
 
-                # Edit pencil button
+                # Compact options button.
                 hov_ed = (self.hovered_zone == ("edit_task", t_id))
                 if hov_ed:
                     alpha_rounded_rect(composite, [ex1, ty_mid - btn_w_r / 2.0, ex2, ty_mid + btn_w_r / 2.0], radius=int(5 * s), fill=(59, 130, 246, 115))
                 ed_col = (255, 255, 255, 255) if hov_ed else (148, 163, 184, 225)
                 ecx, ecy = (ex1 + ex2) / 2.0, ty_mid
-                pr = max(3.5, 4.2 * s)
-                alpha_line(composite, [(ecx - pr, ecy + pr), (ecx + pr * 0.85, ecy - pr * 0.85)], fill=ed_col, width=max(2, int(2.1 * s)))
-                alpha_line(composite, [(ecx - pr - 1, ecy + pr + 1), (ecx - pr + 2, ecy + pr)], fill=ed_col, width=max(1, int(1.6 * s)))
+                for offset in (-4 * s, 0, 4 * s):
+                    alpha_ellipse(composite, [ecx + offset - s, ecy - s, ecx + offset + s, ecy + s], fill=ed_col)
                 self.edit_task_rects.append((ex1 - 1, cur_y, ex2 + 1, cur_y + rh, t_id))
 
                 # Delete '×' button
@@ -5235,6 +5104,11 @@ def _create_wallpaper_widget(root, config_mgr, on_open_settings=None):
     return DesktopWallpaperWidget(root, config_mgr, on_open_settings=on_open_settings)
 
 
+def _create_notes_widget(root, config_mgr, on_open_settings=None):
+    from notes_widget import NotesWidget
+    return NotesWidget(root, config_mgr, on_open_settings=on_open_settings)
+
+
 class DesktopWidgetManager:
     """Manages lifecycle and live settings synchronization of all desktop widgets."""
     def __init__(self, root, config_mgr, on_open_settings=None):
@@ -5251,12 +5125,15 @@ class DesktopWidgetManager:
             "battery": lambda: BatteryWidget(root, config_mgr, on_open_settings=on_open_settings),
             "desktop_minidock": lambda: DesktopMiniDockWidget(root, config_mgr, on_open_settings=on_open_settings),
             "todo_list": lambda: TodoListWidget(root, config_mgr, on_open_settings=on_open_settings),
+            "notes": lambda: _create_notes_widget(root, config_mgr, on_open_settings=on_open_settings),
             "quick_access": lambda: QuickAccessWidget(root, config_mgr, on_open_settings=on_open_settings),
             "pwa_apps": lambda: PwaWidget(root, config_mgr, on_open_settings=on_open_settings),
         }
         self.widgets = _LazyWidgetMap(self._widget_factories)
         self.side_panels = SidePanelController(root, config_mgr, self, on_open_settings=on_open_settings)
         self.dock_lift_active = False
+        self.folder_groups = None
+        self._folder_groups_failed = False
         self.start()
         self._last_configs = copy.deepcopy(self.config_mgr.data.get("widgets", {}))
         self._last_side_panels = copy.deepcopy(self.config_mgr.data.get("side_panels", {}))
@@ -5340,6 +5217,7 @@ class DesktopWidgetManager:
         Windows 'Mostrar escritorio' (Taskbar corner, Dockbar button, or Win+D) and cleanly below
         normal app windows during regular work. Background wallpaper layers stay strictly below icons.
         """
+        self._sync_folder_groups()
         for widget in self.widgets.instantiated_values():
             if getattr(widget, "is_desktop_background", False) and widget.is_enabled():
                 try:
@@ -5365,13 +5243,54 @@ class DesktopWidgetManager:
                         widget._apply_z_order(lowest_app_override=lowest_app, desk_cover_override=desk_cover, exclude_hwnds=excl)
 
         self.side_panels.sync_z_order()
+        if self.folder_groups is not None and not self.folder_groups.menu_open:
+            self.folder_groups._sync_z_order()
+
+    def _sync_folder_groups(self):
+        if not self.config_mgr.get_widget("desktop_groups", "enabled", False):
+            self._folder_groups_failed = False
+            self._close_folder_groups()
+            return
+        if self._folder_groups_failed:
+            return
+        try:
+            if self.folder_groups is None:
+                from desktop_folder_groups import DesktopFolderGroups
+
+                self.folder_groups = DesktopFolderGroups(self.root, self.config_mgr)
+                self.folder_groups.show()
+            self.folder_groups.widget_layers = {
+                int(w.top_hwnd or user32.GetAncestor(w.window.winfo_id(), 2) or w.window.winfo_id()):
+                    w.get_cfg("desktop_icon_layer", "normal")
+                for w in self.widgets.instantiated_values()
+                if w.window and w.window.winfo_exists() and not getattr(w, "is_desktop_background", False)
+                and getattr(w, "_panel_side", None) is None
+            }
+            self.folder_groups.tick(self.get_all_hwnds())
+        except Exception as exc:
+            self._folder_groups_failed = True
+            self._close_folder_groups()
+            print(f"[DesktopGroups] Se desactivó la vista agrupada: {exc}")
+            self.root.after_idle(lambda: messagebox.showerror(
+                "Escritorio +", "No se pudo mantener activa la vista agrupada.\n"
+                "Puedes desactivarla y volverla a activar desde Ajustes.", parent=self.root,
+            ))
+
+    def _close_folder_groups(self):
+        if self.folder_groups is not None:
+            groups, self.folder_groups = self.folder_groups, None
+            try:
+                groups.close()
+            except Exception as exc:
+                print(f"[DesktopGroups] Error al cerrar: {exc}")
 
     def has_open_modals_or_resizing(self):
         from custom_menu import CustomMenu
         if CustomMenu.has_active_menu():
             return True
         for w in self.widgets.instantiated_values():
-            if w.is_resizing or w.is_dragging or getattr(w, "_active_modal", None) is not None:
+            if (w.is_resizing or w.is_dragging or getattr(w, "_active_modal", None) is not None
+                    or getattr(w, "_inline_editor", None) is not None or getattr(w, "_editing_note", None) is not None):
                 return True
         return False
 
@@ -5432,6 +5351,7 @@ class DesktopWidgetManager:
         self.sync_z_order()
 
     def close(self):
+        self._close_folder_groups()
         self.side_panels.close()
         for widget in self.widgets.instantiated_values():
             try:
