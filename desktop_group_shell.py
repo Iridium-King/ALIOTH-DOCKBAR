@@ -1,5 +1,7 @@
 import os
 import ctypes
+import struct
+import time
 from ctypes import wintypes
 from stat import FILE_ATTRIBUTE_HIDDEN, FILE_ATTRIBUTE_SYSTEM
 
@@ -151,6 +153,17 @@ def folder_target(path):
     return None
 
 
+def folder_drop_target(owner, path):
+    """Shell IDropTarget for a folder path or RECYCLE_BIN (in-proc shell32 object)."""
+    desktop = shell.SHGetDesktopFolder()
+    if path == RECYCLE_BIN:
+        pidl = shell.SHGetSpecialFolderLocation(owner, shellcon.CSIDL_BITBUCKET)
+        return desktop.GetUIObjectOf(owner, [pidl], pythoncom.IID_IDropTarget, 0)[1]
+    pidl, _ = shell.SHILCreateFromPath(os.path.abspath(path), 0)
+    parent = desktop.BindToObject(pidl[:-1], None, shell.IID_IShellFolder) if len(pidl) > 1 else desktop
+    return parent.GetUIObjectOf(owner, [pidl[-1:]], pythoncom.IID_IDropTarget, 0)[1]
+
+
 def move_files(owner, paths, destination, copy=False):
     paths = tuple(dict.fromkeys(paths))
     destination = os.path.abspath(destination)
@@ -175,6 +188,74 @@ def move_files(owner, paths, destination, copy=False):
     if result and not aborted:
         raise OSError(result, "Windows no pudo completar la transferencia.")
     return not aborted
+
+
+def has_clipboard_files():
+    return bool(ctypes.windll.user32.IsClipboardFormatAvailable(win32clipboard.CF_HDROP))
+
+
+def _open_clipboard():
+    for attempt in range(5):
+        try:
+            win32clipboard.OpenClipboard()
+            return True
+        except win32clipboard.error:
+            if attempt < 4:
+                time.sleep(0.02)
+    return False
+
+
+def set_clipboard_files(paths, cut=False):
+    resolved = tuple(dict.fromkeys(os.path.abspath(p) for p in paths if p and p != RECYCLE_BIN))
+    if not resolved:
+        return False
+    dropfiles = struct.pack("<IiiII", 20, 0, 0, 0, 1) + "".join(p + "\0" for p in resolved).encode("utf-16-le") + b"\x00\x00"
+    effect_fmt = win32clipboard.RegisterClipboardFormat(shellcon.CFSTR_PREFERREDDROPEFFECT)
+    effect_data = struct.pack("<I", shellcon.DROPEFFECT_MOVE if cut else shellcon.DROPEFFECT_COPY)
+    if not _open_clipboard():
+        raise OSError("No se pudo abrir el portapapeles de Windows.")
+    try:
+        win32clipboard.EmptyClipboard()
+        win32clipboard.SetClipboardData(win32clipboard.CF_HDROP, dropfiles)
+        win32clipboard.SetClipboardData(effect_fmt, effect_data)
+    finally:
+        win32clipboard.CloseClipboard()
+    return True
+
+
+def get_clipboard_files():
+    if not has_clipboard_files():
+        return (), False
+    if not _open_clipboard():
+        return (), False
+    raw_paths = ()
+    is_cut = False
+    try:
+        if win32clipboard.IsClipboardFormatAvailable(win32clipboard.CF_HDROP):
+            raw_paths = win32clipboard.GetClipboardData(win32clipboard.CF_HDROP) or ()
+        effect_fmt = win32clipboard.RegisterClipboardFormat(shellcon.CFSTR_PREFERREDDROPEFFECT)
+        if win32clipboard.IsClipboardFormatAvailable(effect_fmt):
+            raw_eff = win32clipboard.GetClipboardData(effect_fmt)
+            if isinstance(raw_eff, (bytes, bytearray)) and len(raw_eff) >= 4:
+                eff = int.from_bytes(raw_eff[:4], "little")
+                is_cut = bool(eff & shellcon.DROPEFFECT_MOVE) and not bool(eff & shellcon.DROPEFFECT_COPY)
+    except win32clipboard.error:
+        return (), False
+    finally:
+        win32clipboard.CloseClipboard()
+    paths = tuple(dict.fromkeys(os.path.abspath(p) for p in raw_paths if p and os.path.lexists(p)))
+    return paths, is_cut
+
+
+def clear_clipboard():
+    if not _open_clipboard():
+        return
+    try:
+        win32clipboard.EmptyClipboard()
+    except win32clipboard.error:
+        pass
+    finally:
+        win32clipboard.CloseClipboard()
 
 
 def show_in_explorer(paths):
@@ -316,8 +397,29 @@ class _FileDragSource:
         self.over_widget = over_widget
         self.local_drop = None
         self.external_drop = False
+        self.drop_point = None
+        self._outlook_hwnd_cache = {}
         self.move_cursor = win32gui.LoadCursor(0, win32con.IDC_SIZEALL)
         self.blocked_cursor = win32gui.LoadCursor(0, win32con.IDC_NO)
+        self.copy_cursor = win32gui.LoadCursor(0, win32con.IDC_ARROW)
+
+    def _is_outlook_point(self, pt):
+        try:
+            hwnd = win32gui.WindowFromPoint(pt)
+            root_hwnd = (win32gui.GetAncestor(hwnd, 2) or hwnd) if hwnd else 0
+            if not root_hwnd:
+                return False
+            cached = self._outlook_hwnd_cache.get(root_hwnd)
+            if cached is None:
+                from window_utils import is_outlook_hwnd
+
+                if len(self._outlook_hwnd_cache) >= 32:
+                    self._outlook_hwnd_cache.clear()
+                cached = is_outlook_hwnd(root_hwnd)
+                self._outlook_hwnd_cache[root_hwnd] = cached
+            return cached
+        except Exception:
+            return False
 
     def QueryContinueDrag(self, escape, keys):
         if escape or keys & win32con.MK_RBUTTON:
@@ -331,17 +433,24 @@ class _FileDragSource:
                 self.local_drop = point
             return winerror.DRAGDROP_S_CANCEL
         self.external_drop = True
+        self.drop_point = point
+        if self._is_outlook_point(point):
+            return winerror.DRAGDROP_S_CANCEL
         return winerror.DRAGDROP_S_DROP
 
     def GiveFeedback(self, effect):
-        zone = self.over_widget(*win32gui.GetCursorPos())
+        pt = win32gui.GetCursorPos()
+        zone = self.over_widget(*pt)
         if zone:
             win32gui.SetCursor(self.blocked_cursor if zone == "blocked" else self.move_cursor)
+            return 0
+        if effect == shellcon.DROPEFFECT_NONE and self._is_outlook_point(pt):
+            win32gui.SetCursor(self.copy_cursor)
             return 0
         return winerror.DRAGDROP_S_USEDEFAULTCURSORS
 
 
-def drag_files(paths, over_widget):
+def drag_files(paths, over_widget, external_info=None):
     import ctypes
     from win32com.server.util import wrap
 
@@ -371,6 +480,10 @@ def drag_files(paths, over_widget):
             effect = shellcon.DROPEFFECT_NONE
         finally:
             del data
+        if external_info is not None:
+            external_info["external_drop"] = source.external_drop
+            external_info["effect"] = int(effect)
+            external_info["point"] = source.drop_point
         return source.local_drop, effect == shellcon.DROPEFFECT_MOVE
     finally:
         ctypes.windll.ole32.OleUninitialize()
@@ -393,6 +506,7 @@ def recycle_bin_menu(owner, x, y, desktop_options=False, aligned=False):
             win32gui.AppendMenu(menu, win32con.MF_STRING, command, label)
         if desktop_options:
             win32gui.AppendMenu(menu, win32con.MF_SEPARATOR, 0, None)
+            win32gui.AppendMenu(menu, win32con.MF_STRING, 15, "Actualizar escritorio\tF5")
             win32gui.AppendMenu(menu, win32con.MF_STRING | (win32con.MF_CHECKED if aligned else 0),
                                5, "Alinear iconos a la cuadrícula")
             win32gui.AppendMenu(menu, win32con.MF_STRING, 6, "Traer icono al frente de los widgets")
@@ -418,8 +532,8 @@ def recycle_bin_menu(owner, x, y, desktop_options=False, aligned=False):
             pidl = shell.SHGetSpecialFolderLocation(owner, shellcon.CSIDL_BITBUCKET)
             shell.ShellExecuteEx(hwnd=owner, fMask=shellcon.SEE_MASK_INVOKEIDLIST,
                                  lpVerb="properties", lpIDList=pidl, nShow=win32con.SW_SHOWNORMAL)
-        elif command in (5, 6, 7):
-            return {5: "align", 6: "front", 7: "back"}[command]
+        elif command in (5, 6, 7, 15):
+            return {5: "align", 6: "front", 7: "back", 15: "refresh"}[command]
         return "invoked" if command else None
     finally:
         win32gui.DestroyMenu(menu)
@@ -433,7 +547,7 @@ def shell_menu(owner, paths, x, y, can_ungroup=False, extended=False, desktop_op
             try:
                 result = _native_shell_menu(owner, paths, x, y, extended=extended,
                                             desktop_options=desktop_options, aligned=aligned)
-            except (pythoncom.com_error, win32gui.error, AttributeError):
+            except (pythoncom.com_error, win32gui.error, AttributeError, TypeError):
                 result = "fallback"
             if result == "fallback":
                 return recycle_bin_menu(owner, x, y, desktop_options=desktop_options, aligned=aligned)
@@ -453,16 +567,16 @@ def _native_shell_menu(owner, paths, x, y, can_ungroup=False, extended=False, de
     first_command = 16
     rename_command, ungroup_command, explorer_command = 1, 2, 3
     custom = {4: "compress", 5: "align", 6: "front", 7: "back", 8: "icon", 9: "reset_icon", 10: "delete",
-              11: "properties", 12: "open_with", 13: "shortcut_location", 14: "default_application"}
+              11: "properties", 12: "open_with", 13: "shortcut_location", 14: "default_application", 15: "refresh"}
     installed = False
     subclass_id = 754
     menu2 = menu3 = None
     try:
         menu3 = context.QueryInterface(shell.IID_IContextMenu3)
-    except (AttributeError, pythoncom.com_error):
+    except (AttributeError, TypeError, pythoncom.com_error):
         try:
             menu2 = context.QueryInterface(shell.IID_IContextMenu2)
-        except (AttributeError, pythoncom.com_error):
+        except (AttributeError, TypeError, pythoncom.com_error):
             pass
 
     @SUBCLASSPROC
@@ -519,6 +633,7 @@ def _native_shell_menu(owner, paths, x, y, can_ungroup=False, extended=False, de
             win32gui.AppendMenu(menu, win32con.MF_STRING, 4, "Comprimir a ZIP…")
         if desktop_options:
             win32gui.AppendMenu(menu, win32con.MF_SEPARATOR, 0, None)
+            win32gui.AppendMenu(menu, win32con.MF_STRING, 15, "Actualizar escritorio\tF5")
             win32gui.AppendMenu(menu, win32con.MF_STRING | (win32con.MF_CHECKED if aligned else 0), 5, "Alinear iconos a la cuadrícula")
             win32gui.AppendMenu(menu, win32con.MF_STRING, 6, "Traer iconos al frente de los widgets")
             win32gui.AppendMenu(menu, win32con.MF_STRING, 7, "Enviar iconos detrás de los widgets")

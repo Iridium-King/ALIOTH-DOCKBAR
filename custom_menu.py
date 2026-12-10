@@ -282,7 +282,12 @@ class CustomMenu:
             else:
                 if it.get("checked") is not None:
                     has_check = True
-                w_txt = probe.textlength(lbl, font=font) + int(44 * s) + (int(18 * s) if it.get("checked") is not None else 0)
+                if "\t" in lbl:
+                    left_lbl, right_lbl = lbl.split("\t", 1)
+                    w_txt = (probe.textlength(left_lbl, font=font) + probe.textlength(right_lbl, font=font)
+                             + int(64 * s) + (int(18 * s) if it.get("checked") is not None else 0))
+                else:
+                    w_txt = probe.textlength(lbl, font=font) + int(44 * s) + (int(18 * s) if it.get("checked") is not None else 0)
                 if it.get("swatch"):
                     w_txt += int(22 * s)
             if w_txt > max_w:
@@ -642,7 +647,13 @@ class CustomMenu:
                                                radius=max(2, int(3 * s)), fill=row["swatch"],
                                                outline=(255, 255, 255, 160), width=1)
                     label_x += int(22 * s)
-                draw.text((label_x, mid_y), row["label"], fill=text_color, font=font, anchor="lm")
+                if "\t" in row["label"]:
+                    left_lbl, right_lbl = row["label"].split("\t", 1)
+                    draw.text((label_x, mid_y), left_lbl, fill=text_color, font=font, anchor="lm")
+                    hint_color = (255, 255, 255, 215) if is_hovered else (156, 163, 175, 195)
+                    draw.text((w - int(19 * s), mid_y), right_lbl, fill=hint_color, font=font, anchor="rm")
+                else:
+                    draw.text((label_x, mid_y), row["label"], fill=text_color, font=font, anchor="lm")
 
         return Image.alpha_composite(img, ov)
 

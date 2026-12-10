@@ -16,6 +16,7 @@ from tkinter import messagebox, simpledialog, colorchooser, filedialog
 from PIL import Image, ImageTk, ImageDraw, ImageFont, ImageFilter
 
 import icon_extractor
+import window_utils
 from config import ConfigManager
 from custom_menu import CustomMenu
 from window_utils import (
@@ -1569,11 +1570,7 @@ class DockWindow:
             print(f"[Dock] Error setting up Drag & Drop: {e}")
 
     def _handle_dropped_files(self, paths, drop_x):
-        if self.config_mgr.get("general", "locked", False):
-            messagebox.showinfo("Dock Bloqueado", "El Dock está bloqueado para evitar modificaciones. Desbloquéalo desde el menú contextual.", parent=self.root)
-            return
-
-        # Check if dropped directly onto an existing group or app item (auto-grouping)
+        # Check if dropped directly onto an existing group or app item (auto-grouping / open-with / Outlook attach)
         target_group_idx = None
         target_app_idx = None
         for i, rect in enumerate(self.item_rects):
@@ -1584,9 +1581,43 @@ class DockWindow:
                     if self.items[i].get("type") == "group":
                         target_group_idx = i
                         break
-                    elif self.items[i].get("type") in ("app", "action"):
+                    elif self.items[i].get("type") in ("app", "action", "running_win"):
                         target_app_idx = i
                         break
+
+        if target_app_idx is not None:
+            existing_app = self.items[target_app_idx]
+            app_target = existing_app.get("target", "") or existing_app.get("exe_path", "")
+            app_hwnd = existing_app.get("hwnd", 0)
+
+            is_outlook = window_utils.is_outlook_target(app_target, existing_app.get("name", "")) or (
+                bool(app_hwnd) and window_utils.is_outlook_hwnd(app_hwnd)
+            )
+            if is_outlook and window_utils.is_attachable_for_outlook(paths):
+                window_utils.attach_paths_to_outlook_async(
+                    paths,
+                    parent=self.root,
+                    target_hwnd=app_hwnd or None,
+                    on_error=lambda msg: messagebox.showerror("Outlook", msg, parent=self.root),
+                )
+                return
+
+            # If dropped items are document/media files and target_app has a valid executable, perform "Abrir con..."
+            exec_exts = ('.exe', '.lnk', '.bat', '.cmd', '.url')
+            is_all_docs = any(os.path.exists(p) for p in paths) and all(
+                not p.lower().endswith(exec_exts) for p in paths if os.path.exists(p)
+            )
+            if is_all_docs and app_target and (os.path.exists(app_target) or app_target.lower().endswith(".exe")):
+                try:
+                    args = " ".join(f'"{p}"' for p in paths)
+                    shell32.ShellExecuteW(None, "open", app_target, args, None, 1)
+                    return
+                except Exception as ex:
+                    print(f"[Dock] Error launching app with dropped file: {ex}")
+
+        if self.config_mgr.get("general", "locked", False):
+            messagebox.showinfo("Dock Bloqueado", "El Dock está bloqueado para evitar modificaciones. Desbloquéalo desde el menú contextual.", parent=self.root)
+            return
 
         if target_group_idx is not None:
             pin_grp_idx = self._display_idx_to_pinned_idx(target_group_idx)
@@ -1614,20 +1645,6 @@ class DockWindow:
                 return
 
         if target_app_idx is not None:
-            existing_app = self.items[target_app_idx]
-            app_target = existing_app.get("target", "")
-            
-            # If dropped items are document/media files and target_app has a valid executable, perform "Abrir con..."
-            exec_exts = ('.exe', '.lnk', '.bat', '.cmd', '.url')
-            is_all_docs = all(not p.lower().endswith(exec_exts) for p in paths if os.path.exists(p))
-            if is_all_docs and app_target and (os.path.exists(app_target) or app_target.lower().endswith(".exe")):
-                try:
-                    args = " ".join(f'"{p}"' for p in paths)
-                    shell32.ShellExecuteW(None, "open", app_target, args, None, 1)
-                    return
-                except Exception as ex:
-                    print(f"[Dock] Error launching app with dropped file: {ex}")
-
             pin_app_idx = self._display_idx_to_pinned_idx(target_app_idx)
             if pin_app_idx is not None:
                 pinned_copy = self.config_mgr.get_items()

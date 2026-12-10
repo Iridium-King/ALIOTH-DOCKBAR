@@ -96,6 +96,12 @@ user32.IsWindowVisible.argtypes = [wintypes.HWND]
 user32.IsWindowVisible.restype = wintypes.BOOL
 user32.SwitchToThisWindow.argtypes = [wintypes.HWND, wintypes.BOOL]
 kernel32.GetCurrentThreadId.restype = wintypes.DWORD
+kernel32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+kernel32.OpenProcess.restype = wintypes.HANDLE
+kernel32.QueryFullProcessImageNameW.argtypes = [wintypes.HANDLE, wintypes.DWORD, wintypes.LPWSTR, ctypes.POINTER(wintypes.DWORD)]
+kernel32.QueryFullProcessImageNameW.restype = wintypes.BOOL
+kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+kernel32.CloseHandle.restype = wintypes.BOOL
 
 class _MONITORINFO(ctypes.Structure):
     _fields_ = [
@@ -1174,6 +1180,673 @@ def share_path_via_email(path, display_name=""):
         return True
     except Exception:
         return False
+
+
+_OUTLOOK_EXEC_EXTS = (".exe", ".bat", ".cmd", ".url", ".msi", ".com")
+_OUTLOOK_TEMP_PREFIX = "alioth_outlook_att_"
+
+
+def is_outlook_target(target_path, app_name=""):
+    """Returns True if the target path (or resolved .lnk target) points to Outlook Classic."""
+    raw = os.path.expandvars((target_path or "").strip().strip('"')).strip()
+    candidates = [raw] if raw else []
+    if raw and raw.lower().endswith(".lnk"):
+        try:
+            resolved = resolve_shortcut_target(raw)
+            if resolved:
+                candidates.append(resolved)
+        except Exception:
+            pass
+    for candidate in candidates:
+        if os.path.basename(os.path.normpath(candidate)).lower() == "outlook.exe":
+            return True
+    return False
+
+
+def get_hwnd_process_name(hwnd):
+    """Returns the lowercase executable basename (e.g. 'outlook.exe') owning the root window of hwnd."""
+    if not hwnd:
+        return ""
+    try:
+        root_hwnd = user32.GetAncestor(hwnd, GA_ROOT) or hwnd
+        pid = wintypes.DWORD(0)
+        user32.GetWindowThreadProcessId(root_hwnd, ctypes.byref(pid))
+        if not pid.value:
+            return ""
+        handle = kernel32.OpenProcess(0x1000, False, pid.value)  # PROCESS_QUERY_LIMITED_INFORMATION
+        if not handle:
+            return ""
+        try:
+            size = wintypes.DWORD(1024)
+            buf = ctypes.create_unicode_buffer(size.value)
+            if kernel32.QueryFullProcessImageNameW(handle, 0, buf, ctypes.byref(size)):
+                return os.path.basename(buf.value).lower()
+        finally:
+            kernel32.CloseHandle(handle)
+    except Exception:
+        pass
+    return ""
+
+
+def is_outlook_hwnd(hwnd):
+    """Returns True if hwnd belongs to OUTLOOK.EXE (Outlook Classic)."""
+    return bool(hwnd) and get_hwnd_process_name(hwnd) == "outlook.exe"
+
+
+def _resolve_outlook_drop_item(path):
+    """Resolves a dropped path, following .lnk shortcuts that point to documents or folders."""
+    raw = os.path.expandvars((path or "").strip().strip('"')).strip()
+    if not raw:
+        return ""
+    if raw.lower().endswith(".lnk"):
+        try:
+            resolved = resolve_shortcut_target(raw)
+            if resolved and os.path.exists(resolved):
+                if os.path.isdir(resolved) or not resolved.lower().endswith(_OUTLOOK_EXEC_EXTS):
+                    return resolved
+        except Exception:
+            pass
+    return raw
+
+
+def is_attachable_for_outlook(paths):
+    """Returns True when all existing dropped paths are documents, archives, folders, or links to them."""
+    if not paths:
+        return False
+    valid = False
+    for raw in paths:
+        clean = os.path.expandvars((raw or "").strip().strip('"')).strip()
+        if not clean or not os.path.exists(clean):
+            continue
+        valid = True
+        resolved = _resolve_outlook_drop_item(clean)
+        if os.path.isdir(resolved):
+            continue
+        low = resolved.lower()
+        if low.endswith(_OUTLOOK_EXEC_EXTS) or low.endswith(".lnk"):
+            return False
+    return valid
+
+
+def _cleanup_stale_outlook_temp_dirs(max_age_seconds=3600):
+    import shutil
+    import tempfile
+    import time
+
+    tmp_root = tempfile.gettempdir()
+    cutoff = time.time() - max_age_seconds
+    try:
+        with os.scandir(tmp_root) as entries:
+            for entry in entries:
+                if entry.is_dir() and entry.name.startswith(_OUTLOOK_TEMP_PREFIX):
+                    try:
+                        if entry.stat().st_mtime < cutoff:
+                            shutil.rmtree(entry.path, ignore_errors=True)
+                    except OSError:
+                        pass
+    except OSError:
+        pass
+
+
+def _zip_folder_for_outlook(folder_path, temp_dir):
+    import zipfile
+
+    folder_norm = os.path.normpath(os.path.abspath(folder_path))
+    base_name = os.path.basename(folder_norm) or "Carpeta"
+    zip_path = os.path.join(temp_dir, f"{base_name}.zip")
+    with zipfile.ZipFile(zip_path, "w", zipfile.ZIP_DEFLATED) as archive:
+        for current_root, dirs, files in os.walk(folder_norm):
+            dirs[:] = [d for d in dirs if not os.path.islink(os.path.join(current_root, d))]
+            rel_root = os.path.relpath(current_root, folder_norm)
+            member_dir = base_name if rel_root == "." else os.path.join(base_name, rel_root)
+            if not files and not dirs:
+                archive.write(current_root, member_dir)
+            for filename in files:
+                file_path = os.path.join(current_root, filename)
+                if os.path.islink(file_path):
+                    continue
+                archive.write(file_path, os.path.join(member_dir, filename))
+    return zip_path
+
+
+def prepare_outlook_attachments(paths):
+    """
+    Normalizes dropped paths for Outlook attachment, auto-zipping normal folders.
+    Returns (ready_files, temp_dirs) where temp_dirs must be removed after Attachments.Add().
+    """
+    import shutil
+    import tempfile
+
+    _cleanup_stale_outlook_temp_dirs()
+    ready_files = []
+    temp_dirs = []
+    seen = set()
+    try:
+        for raw in paths or ():
+            resolved = _resolve_outlook_drop_item(raw)
+            if not resolved or not os.path.exists(resolved):
+                continue
+            abs_path = os.path.abspath(resolved)
+            norm = os.path.normcase(os.path.normpath(abs_path))
+            if norm in seen:
+                continue
+            seen.add(norm)
+            if os.path.isdir(abs_path):
+                temp_dir = tempfile.mkdtemp(prefix=_OUTLOOK_TEMP_PREFIX)
+                temp_dirs.append(temp_dir)
+                ready_files.append(_zip_folder_for_outlook(abs_path, temp_dir))
+            elif os.path.isfile(abs_path):
+                ready_files.append(abs_path)
+    except Exception:
+        for temp_dir in temp_dirs:
+            shutil.rmtree(temp_dir, ignore_errors=True)
+        raise
+    return ready_files, temp_dirs
+
+
+def _is_editable_mail(item):
+    if item is None:
+        return False
+    try:
+        return getattr(item, "Class", None) == 43 and not bool(getattr(item, "Sent", False))
+    except Exception:
+        return False
+
+
+def _outlook_window_hwnd(window):
+    try:
+        return int(window.HWND) & 0xffffffff
+    except Exception:
+        try:
+            import pythoncom
+            return int(window._oleobj_.QueryInterface(pythoncom.IID_IOleWindow).GetWindow()) & 0xffffffff
+        except Exception:
+            return 0
+
+
+def _outlook_drop_zone(point, target_hwnd):
+    if point is None:
+        return "dock"
+    import win32gui
+
+    def ribbon_class(name):
+        return name == "msodock" or name.startswith(("netui", "msocommandbar", "msodocktop", "msoribbon", "ribbon"))
+
+    try:
+        hwnd = win32gui.WindowFromPoint(point)
+        if not hwnd:
+            return "unknown"
+        root = win32gui.GetAncestor(hwnd, GA_ROOT) or hwnd
+        if target_hwnd and (root & 0xffffffff) != (target_hwnd & 0xffffffff):
+            return "unknown"
+        names = []
+        while hwnd:
+            names.append(win32gui.GetClassName(hwnd).lower())
+            if hwnd == root:
+                break
+            hwnd = win32gui.GetParent(hwnd)
+        if any("supergrid" in name for name in names):
+            return "list"
+        if any(name in ("_wwg", "_wwb", "internet explorer_server", "olktextedit") for name in names):
+            return "preview"
+        if any(ribbon_class(name) for name in names):
+            return "ribbon"
+
+        # Some builds report the top-level frame at gaps between Ribbon controls.
+        x, y = point
+        ribbon_rects = []
+
+        def collect_ribbon(child, _):
+            name = win32gui.GetClassName(child).lower()
+            if ribbon_class(name) and win32gui.IsWindowVisible(child):
+                ribbon_rects.append(win32gui.GetWindowRect(child))
+            return True
+
+        win32gui.EnumChildWindows(root, collect_ribbon, None)
+        if any(left <= x < right and top <= y < bottom for left, top, right, bottom in ribbon_rects):
+            return "ribbon"
+    except (win32gui.error, OSError):
+        pass
+    return "unknown"
+
+
+def _select_accessible_mail_row(accessible, child_id):
+    import pythoncom
+
+    for _ in range(6):
+        role = accessible.Invoke(-5006, 0, pythoncom.DISPATCH_PROPERTYGET, True, child_id)
+        if role in (28, 34):
+            accessible.Invoke(-5014, 0, pythoncom.DISPATCH_METHOD, False, 2, child_id)  # SELFLAG_TAKESELECTION
+            state = accessible.Invoke(-5007, 0, pythoncom.DISPATCH_PROPERTYGET, True, child_id)
+            return bool(state & 2)
+        if child_id:
+            child_id = 0
+        else:
+            parent = accessible.Invoke(-5000, 0, pythoncom.DISPATCH_PROPERTYGET, True)
+            if parent is None:
+                break
+            accessible = parent.QueryInterface(pythoncom.IID_IDispatch)
+    return False
+
+
+def _select_outlook_drop_row(point):
+    """Selects only the accessible mail row at the drop point; headers are excluded."""
+    import pythoncom
+
+    class Value(ctypes.Union):
+        _fields_ = [("number", wintypes.LONG), ("pointers", ctypes.c_void_p * 2)]
+
+    class Variant(ctypes.Structure):
+        _fields_ = [("vt", ctypes.c_ushort), ("reserved", ctypes.c_ushort * 3), ("value", Value)]
+
+    pointer = ctypes.c_void_p()
+    child = Variant()
+    oleacc = ctypes.OleDLL("oleacc")
+    oleacc.AccessibleObjectFromPoint.argtypes = [wintypes.POINT, ctypes.POINTER(ctypes.c_void_p), ctypes.POINTER(Variant)]
+    oleacc.AccessibleObjectFromPoint.restype = ctypes.HRESULT
+    try:
+        oleacc.AccessibleObjectFromPoint(wintypes.POINT(*point), ctypes.byref(pointer), ctypes.byref(child))
+        if not pointer.value or child.vt != pythoncom.VT_I4:
+            return False
+        accessible = pythoncom.ObjectFromAddress(pointer.value, pythoncom.IID_IDispatch)
+        return _select_accessible_mail_row(accessible, child.value.number)
+    except Exception:
+        return False
+    finally:
+        if pointer.value:
+            vtable = ctypes.cast(pointer, ctypes.POINTER(ctypes.POINTER(ctypes.c_void_p))).contents
+            ctypes.WINFUNCTYPE(wintypes.ULONG, ctypes.c_void_p)(vtable[2])(pointer)
+        ctypes.OleDLL("oleaut32").VariantClear(ctypes.byref(child))
+
+
+def _outlook_target_window(outlook, target_hwnd=None):
+    try:
+        active_win = outlook.ActiveWindow()
+    except Exception:
+        active_win = None
+    if not target_hwnd:
+        return active_win
+    target_hwnd &= 0xffffffff
+    if active_win is not None:
+        if _outlook_window_hwnd(active_win) == target_hwnd:
+            return active_win
+    for name in ("Explorers", "Inspectors"):
+        try:
+            windows = getattr(outlook, name)
+            for idx in range(1, windows.Count + 1):
+                try:
+                    window = windows.Item(idx)
+                    if _outlook_window_hwnd(window) == target_hwnd:
+                        return window
+                except Exception:
+                    continue
+        except Exception:
+            pass
+    raise RuntimeError("No se pudo identificar la ventana de Outlook donde soltaste los archivos.")
+
+
+def _outlook_drop_context(outlook, target_hwnd=None, drop_point=None, zone=None):
+    context = {"mail": None, "draft": None, "window": None, "suggested": "new"}
+    zone = zone if zone is not None else _outlook_drop_zone(drop_point, target_hwnd)
+    if zone == "ribbon":
+        return context
+    try:
+        window = _outlook_target_window(outlook, target_hwnd)
+        if window is None:
+            return context
+        if window.Class == 35:
+            item = window.CurrentItem
+            if _is_editable_mail(item):
+                context.update(draft=item, window=window)
+            elif item.Class == 43:
+                context["mail"] = item
+        elif window.Class == 34:
+            exact_row = zone != "list" or (
+                _outlook_drop_zone(drop_point, target_hwnd) == "list" and _select_outlook_drop_row(drop_point))
+            try:
+                inline = window.ActiveInlineResponse
+                if _is_editable_mail(inline):
+                    context.update(draft=inline, window=window)
+            except Exception:
+                pass
+            if exact_row and zone != "unknown" and window.Selection.Count == 1:
+                item = window.Selection.Item(1)
+                if item.Class == 43:
+                    if _is_editable_mail(item):
+                        if context["draft"] is None:
+                            context.update(draft=item, window=None)
+                    else:
+                        context["mail"] = item
+        if context["draft"] is not None:
+            context["suggested"] = "existing"
+        elif context["mail"] is not None and zone != "dock":
+            context["suggested"] = "reply_all"
+    except Exception:
+        pass
+    return context
+
+
+def _outlook_choice_info(context):
+    def subject(item):
+        try:
+            return str(item.Subject or "(sin asunto)").replace("\r", " ").replace("\n", " ")
+        except Exception:
+            return "(sin asunto)"
+    return {"can_reply": context["mail"] is not None, "can_existing": context["draft"] is not None,
+            "reply_subject": subject(context["mail"]), "draft_subject": subject(context["draft"]),
+            "suggested": context["suggested"]}
+
+
+def _outlook_mail_target(outlook, target_hwnd=None, action="auto", context=None):
+    if action == "new":
+        return outlook.CreateItem(0), None, "new"
+    if action in ("reply_all", "existing"):
+        context = context if context is not None else _outlook_drop_context(outlook, target_hwnd)
+        item = context["mail" if action == "reply_all" else "draft"]
+        if item is None:
+            raise RuntimeError("El correo de destino no está disponible. Elige Correo nuevo.")
+        if action == "reply_all":
+            return item.ReplyAll(), None, action
+        return item, context["window"], action
+    if action != "auto":
+        raise ValueError("Acción de Outlook no válida.")
+    window = _outlook_target_window(outlook, target_hwnd)
+    item = None
+    if window is not None:
+        if window.Class == 35:  # olInspector
+            item = window.CurrentItem
+        elif window.Class == 34:  # olExplorer
+            try:
+                inline = window.ActiveInlineResponse
+            except Exception:
+                inline = None
+            if _is_editable_mail(inline):
+                return inline, window, "existing"
+            selection = window.Selection
+            if selection.Count > 1:
+                raise RuntimeError("Selecciona un solo correo para responder a todos.")
+            if selection.Count == 1:
+                item = selection.Item(1)
+    if item is not None:
+        if item.Class != 43:  # olMail
+            raise RuntimeError("Selecciona un correo o abre una respuesta antes de adjuntar.")
+        if _is_editable_mail(item):
+            return item, window if window.Class == 35 else None, "existing"
+        return item.ReplyAll(), None, "reply_all"
+    return outlook.CreateItem(0), None, "new"
+
+
+def attach_paths_to_outlook(paths, outlook_factory=None, target_hwnd=None, action="auto", context=None):
+    """Attaches to the target reply/draft, replies to all, or composes a new email."""
+    import shutil
+
+    ready_files, temp_dirs = [], []
+    com_initialized = False
+    try:
+        if outlook_factory is None:
+            import pythoncom
+            import win32com.client
+
+            pythoncom.CoInitialize()
+            com_initialized = True
+            outlook = win32com.client.Dispatch("Outlook.Application")
+        else:
+            outlook = outlook_factory()
+
+        mail, draft_win, mode = _outlook_mail_target(outlook, target_hwnd, action, context)
+        ready_files, temp_dirs = prepare_outlook_attachments(paths)
+        if not ready_files:
+            raise ValueError("No hay archivos válidos para adjuntar.")
+        for file_path in ready_files:
+            mail.Attachments.Add(file_path, 1)  # olByValue
+        if draft_win is not None:
+            try:
+                if getattr(draft_win, "WindowState", None) == 1:  # olMinimized
+                    draft_win.WindowState = 2  # olNormalWindow
+            except Exception:
+                pass
+            try:
+                draft_win.Activate()
+            except Exception:
+                pass
+        else:
+            mail.Display(False)
+            try:
+                inspector = mail.GetInspector
+                if inspector is not None:
+                    inspector.Activate()
+            except Exception:
+                pass
+
+        return {"ok": True, "mode": mode, "attached": list(ready_files), "error": None}
+    except Exception as exc:
+        return {"ok": False, "mode": None, "attached": [], "error": str(exc)}
+    finally:
+        for temp_dir in temp_dirs:
+            shutil.rmtree(temp_dir, ignore_errors=True)
+        if com_initialized:
+            try:
+                import pythoncom
+                pythoncom.CoUninitialize()
+            except Exception:
+                pass
+
+
+def _show_outlook_drop_action(parent, paths, on_choice, drop_point=None):
+    from tkinter import font as tkfont
+
+    background, foreground = "#1d2028", "#f4f7fc"
+    metrics = get_screen_metrics(parent, point=drop_point)
+    scale = max(1.0, min(2.0, metrics["dpi_scale"]))
+    width, height = fit_window_to_screen(int(500*scale), int(418*scale), metrics=metrics, min_w=380, min_h=340)
+    sx, sy = width/500, height/418
+    body_font = tkfont.Font(root=parent, family="Segoe UI", size=10)
+    dialog = tk.Toplevel(parent)
+    dialog.withdraw()
+    dialog.title("Adjuntar en Outlook")
+    dialog.configure(bg=background)
+    dialog.resizable(False, False)
+    dialog.attributes("-topmost", True)
+    left, top = metrics["work_left"], metrics["work_top"]
+    right, bottom = left+metrics["work_w"], top+metrics["work_h"]
+    x, y = left+(metrics["work_w"]-width)//2, top+(metrics["work_h"]-height)//2
+    if drop_point and x-12 <= drop_point[0] < x+width+12 and y-12 <= drop_point[1] < y+height+48:
+        px, py = drop_point
+        if py+16+height+48 <= bottom:
+            y = py+16
+        elif py-height-48 >= top:
+            y = py-height-48
+        elif px+16+width <= right:
+            x = px+16
+        elif px-width-16 >= left:
+            x = px-width-16
+    dialog.geometry(f"{width}x{height}+{x}+{y}")
+    canvas = tk.Canvas(dialog, bg=background, width=width, height=height, bd=0, highlightthickness=0, takefocus=True)
+    canvas.pack(fill="both", expand=True)
+    options = [("new", "Correo nuevo", "Abrir un correo vacío con los adjuntos", True)]
+    selected = "new"
+    closed = False
+
+    def rounded(x1, y1, x2, y2, fill, outline=""):
+        x1, x2, y1, y2, radius = x1*sx, x2*sx, y1*sy, y2*sy, 12*min(sx, sy)
+        canvas.create_polygon(x1+radius, y1, x2-radius, y1, x2, y1, x2, y1+radius,
+                              x2, y2-radius, x2, y2, x2-radius, y2, x1+radius, y2,
+                              x1, y2, x1, y2-radius, x1, y1+radius, x1, y1,
+                              smooth=True, fill=fill, outline=outline, width=2)
+
+    def caption(text):
+        text = str(text)
+        while len(text) > 1 and body_font.measure(text) > 388*sx:
+            text = text[:-2].rstrip()+"…"
+        return text
+
+    def draw():
+        canvas.delete("all")
+        canvas.create_text(24*sx, 26*sy, anchor="w", text="¿Cómo quieres adjuntar?", fill=foreground, font=("Segoe UI", 15, "bold"))
+        canvas.create_text(24*sx, 57*sy, anchor="w", text=f"{len(paths)} elemento(s) · Carpetas como ZIP", fill="#a8b6ca", font=body_font)
+        for index, (key, label, detail, available) in enumerate(options):
+            top = 84+index*82
+            chosen = key == selected
+            rounded(20, top, 480, top+72, "#243b59" if chosen else "#272c36", "#70b0ff" if chosen else "#363d4c")
+            color = foreground if available else "#768194"
+            canvas.create_oval(36*sx, (top+19)*sy, 52*sx, (top+35)*sy, outline="#83baff" if chosen else "#768194", width=2)
+            if chosen:
+                canvas.create_oval(40*sx, (top+23)*sy, 48*sx, (top+31)*sy, fill="#83baff", outline="")
+            canvas.create_text(66*sx, (top+23)*sy, anchor="w", text=label, fill=color, font=("Segoe UI", 11, "bold"))
+            canvas.create_text(66*sx, (top+49)*sy, anchor="w", text=caption(detail), fill="#b7c5d9" if available else "#768194", font=body_font)
+        canvas.create_text(24*sx, 344*sy, anchor="w", text="Revisa el correo y envíalo cuando esté listo.", fill="#a8b6ca", font=("Segoe UI", 9))
+        rounded(254, 370, 356, 406, "#303744")
+        rounded(366, 370, 480, 406, "#8fc1ff")
+        canvas.create_text(305*sx, 388*sy, text="Cancelar", fill=foreground, font=body_font)
+        canvas.create_text(423*sx, 388*sy, text="Continuar", fill="#142238", font=("Segoe UI", 10, "bold"))
+
+    def update(info=None):
+        if closed:
+            return
+        reply = bool(info and info["can_reply"])
+        draft = bool(info and info["can_existing"])
+        suggested = info.get("suggested") if info else None
+        pending = "Buscando en Outlook…"
+        options[1:] = [
+            ("reply_all", "Responder a todos" + (" · Sugerida" if suggested == "reply_all" else ""), info["reply_subject"] if reply else
+             (pending if info is None else "No se identificó un correo de destino"), reply),
+            ("existing", "Adjuntar a la respuesta abierta" + (" · Sugerida" if suggested == "existing" else ""), info["draft_subject"] if draft else
+             (pending if info is None else "No hay una respuesta o borrador activo"), draft),
+        ]
+        draw()
+
+    def finish(action=None):
+        nonlocal closed
+        if not closed:
+            closed = True
+            on_choice(action)
+
+    def close(action=None):
+        finish(action)
+        dialog.destroy()
+
+    def click(event):
+        nonlocal selected
+        px, py = event.x/sx, event.y/sy
+        if 370 <= py <= 406:
+            if 254 <= px <= 356:
+                close()
+            elif 366 <= px <= 480:
+                close(selected)
+        elif 20 <= px <= 480:
+            for index, (key, _, _, available) in enumerate(options):
+                if available and 84+index*82 <= py <= 156+index*82:
+                    selected = key
+                    draw()
+                    break
+
+    def cycle(step):
+        nonlocal selected
+        enabled = [key for key, _, _, available in options if available]
+        selected = enabled[(enabled.index(selected)+step) % len(enabled)]
+        draw()
+        return "break"
+
+    canvas.bind("<ButtonRelease-1>", click)
+    canvas.bind("<Up>", lambda event: cycle(-1))
+    canvas.bind("<Down>", lambda event: cycle(1))
+    canvas.bind("<Tab>", lambda event: cycle(1))
+    dialog.bind("<Return>", lambda event: close(selected))
+    dialog.bind("<Escape>", lambda event: close())
+    dialog.bind("<Destroy>", lambda event: finish() if event.widget is dialog else None, add="+")
+    dialog.protocol("WM_DELETE_WINDOW", close)
+    update()
+    hwnd = set_tool_window(dialog, no_activate=False, owner_group="dialog")
+    try:
+        dark, corner = ctypes.c_int(1), ctypes.c_int(2)
+        ctypes.windll.dwmapi.DwmSetWindowAttribute(wintypes.HWND(hwnd), 20, ctypes.byref(dark), 4)
+        ctypes.windll.dwmapi.DwmSetWindowAttribute(wintypes.HWND(hwnd), 33, ctypes.byref(corner), 4)
+    except Exception:
+        pass
+    def activate():
+        if not closed:
+            try:
+                dialog.grab_set()
+            except tk.TclError:
+                pass
+            force_window_foreground(dialog, hwnd, canvas)
+
+    dialog.deiconify()
+    dialog.after(20, activate)
+    return update
+
+
+def attach_paths_to_outlook_async(paths, on_error=None, target_hwnd=None, parent=None, drop_point=None):
+    """Keeps Outlook objects on one worker and the action selector on the Tk thread."""
+    import queue
+    import threading
+
+    parent = parent if parent is not None else getattr(tk, "_default_root", None)
+    if parent is None:
+        if on_error:
+            on_error("No hay una ventana disponible para elegir la acción de Outlook.")
+        return
+    paths_snapshot = tuple(paths or ())
+    zone = _outlook_drop_zone(drop_point, target_hwnd)
+    messages, choices = queue.Queue(), queue.Queue()
+    update = None
+
+    def _worker():
+        if zone == "ribbon":
+            messages.put(("done", attach_paths_to_outlook(paths_snapshot, action="new")))
+            return
+
+        import pythoncom
+        import win32com.client
+
+        initialized = False
+        outlook = context = None
+        try:
+            pythoncom.CoInitialize()
+            initialized = True
+            try:
+                outlook = win32com.client.Dispatch("Outlook.Application")
+            except pythoncom.com_error:
+                pass
+            if outlook is not None:
+                context = _outlook_drop_context(outlook, target_hwnd, drop_point, zone=zone)
+            info = _outlook_choice_info(context) if context is not None else {"can_reply": False, "can_existing": False}
+            messages.put(("context", info))
+            action = choices.get()
+            factory = (lambda: outlook) if outlook is not None else None
+            result = {"ok": True} if action is None else attach_paths_to_outlook(
+                paths_snapshot, outlook_factory=factory, target_hwnd=target_hwnd, action=action, context=context)
+            messages.put(("done", result))
+        except Exception as exc:
+            messages.put(("done", {"ok": False, "error": str(exc)}))
+        finally:
+            context = outlook = None
+            if initialized:
+                pythoncom.CoUninitialize()
+
+    def poll():
+        try:
+            if not parent.winfo_exists():
+                choices.put(None)
+                return
+            while not messages.empty():
+                kind, payload = messages.get_nowait()
+                if kind == "context":
+                    update(payload)
+                else:
+                    if not payload.get("ok"):
+                        error = payload.get("error") or "No se pudo adjuntar en Outlook."
+                        if on_error:
+                            on_error(error)
+                    return
+            parent.after(30, poll)
+        except (tk.TclError, RuntimeError):
+            choices.put(None)
+
+    if zone != "ribbon":
+        update = _show_outlook_drop_action(parent, paths_snapshot, choices.put, drop_point)
+    parent.after(30, poll)
+    threading.Thread(target=_worker, daemon=True, name="OutlookDrop").start()
 
 
 class _SHELLEXECUTEINFOW(ctypes.Structure):

@@ -1,3 +1,4 @@
+import math
 import os
 import queue
 import subprocess
@@ -10,6 +11,7 @@ from collections import OrderedDict
 from pathlib import Path
 from tkinter import colorchooser, filedialog, font as tkfont, messagebox, ttk
 
+import pythoncom
 import win32api
 import win32con
 import win32file
@@ -18,15 +20,19 @@ import win32process
 import win32event
 from PIL import Image, ImageColor, ImageDraw, ImageTk
 from pywintypes import com_error, error as Win32Error
+from win32com.server.util import wrap
+from win32com.shell import shell, shellcon
 
 from desktop_group_recovery import desktop_icon_window, restore_icons
 from desktop_group_shell import (
-    RECYCLE_BIN, can_open_with, choose_default_application, compress_files, delete_files, desktop_roots, drag_files,
-    file_identity, file_key, folder_target, icon_bitmap, move_files, open_shortcut_location,
-    open_with, scan_folder, shell_menu, show_in_explorer, show_item_properties,
+    RECYCLE_BIN, can_open_with, choose_default_application, clear_clipboard, compress_files, delete_files,
+    desktop_roots, drag_files, file_identity, file_key, folder_drop_target, folder_target, get_clipboard_files,
+    has_clipboard_files, icon_bitmap, move_files, open_shortcut_location, open_with, scan_folder,
+    set_clipboard_files, shell_menu, show_in_explorer, show_item_properties,
 )
-from window_utils import (find_lowest_app_above_desktop, get_hidden_owner_hwnd, is_hwnd_behind,
-                          release_layered_surface, set_tool_window, update_layered_pil, update_layered_pos_alpha)
+from window_utils import (attach_paths_to_outlook_async, find_lowest_app_above_desktop, get_hidden_owner_hwnd,
+                          is_hwnd_behind, is_outlook_hwnd, release_layered_surface, set_tool_window,
+                          update_layered_pil, update_layered_pos_alpha)
 
 
 KEY = "desktop_groups"
@@ -41,11 +47,22 @@ CTRL_MASK = 0x0004
 
 
 def _rounded(canvas, x, y, right, bottom, radius, **options):
-    return canvas.create_polygon(
-        x+radius, y, right-radius, y, right, y, right, y+radius, right, bottom-radius,
-        right, bottom, right-radius, bottom, x+radius, bottom, x, bottom, x, bottom-radius,
-        x, y+radius, x, y, smooth=True, splinesteps=8, **options,
+    r = max(0, min(radius, (right - x) / 2, (bottom - y) / 2))
+    if r <= 1:
+        return canvas.create_rectangle(x, y, right, bottom, **options)
+    pts = []
+    steps = 6
+    corners = (
+        (right - r, y + r, -math.pi / 2, 0.0),
+        (right - r, bottom - r, 0.0, math.pi / 2),
+        (x + r, bottom - r, math.pi / 2, math.pi),
+        (x + r, y + r, math.pi, 3 * math.pi / 2),
     )
+    for cx, cy, a0, a1 in corners:
+        for i in range(steps + 1):
+            angle = a0 + (a1 - a0) * i / steps
+            pts.extend((cx + r * math.cos(angle), cy + r * math.sin(angle)))
+    return canvas.create_polygon(*pts, smooth=False, **options)
 
 
 class IconRecovery:
@@ -98,6 +115,48 @@ class IconRecovery:
                 restore_icons(*self.target)
 
 
+class _DesktopDropTarget:
+    """
+    OLE IDropTarget COM gateway for Escritorio +.
+    IMPORTANT: Never invoke Tkinter methods (winfo_*, itemconfigure, after, after_cancel, state)
+    inside COM callbacks, because re-entering _tkinter during COM RPC corrupts _tkinter's
+    thread state (0xc0000409). Mutate pure-Python/Win32 state and poll from the Tk mainloop.
+    """
+    _com_interfaces_ = [pythoncom.IID_IDropTarget]
+    _public_methods_ = ["DragEnter", "DragOver", "DragLeave", "Drop"]
+
+    def __init__(self, owner):
+        self.owner = owner
+
+    def DragEnter(self, data, keys, pt, effect):
+        try:
+            return self.owner._external_drag_enter(data, keys, effect)
+        except Exception as exc:
+            print(f"[DesktopGroups] drop: {exc}")
+            return 0
+
+    def DragOver(self, keys, pt, effect):
+        try:
+            return self.owner._external_drag_over(keys, effect)
+        except Exception as exc:
+            print(f"[DesktopGroups] drop: {exc}")
+            return 0
+
+    def DragLeave(self):
+        try:
+            self.owner._external_drag_leave()
+        except Exception as exc:
+            print(f"[DesktopGroups] drop: {exc}")
+        return 0
+
+    def Drop(self, data, keys, pt, effect):
+        try:
+            return self.owner._external_drop(data, keys, effect)
+        except Exception as exc:
+            print(f"[DesktopGroups] drop: {exc}")
+            return 0
+
+
 class DesktopFolderGroups:
     def __init__(self, root, config):
         self.root = root
@@ -113,6 +172,9 @@ class DesktopFolderGroups:
         self.front_surfaces = []
         self.selection_surfaces = []
         self.group_backgrounds = {}
+        self.tile_overlays = {}
+        self._tile_stamp_cache = {}
+        self.tile_highlight_job = None
         self.widget_layers = {}
         self.hit_windows = {}
         self.cells = []
@@ -145,11 +207,15 @@ class DesktopFolderGroups:
         self.available = set()
         self.folder_watch = None
         self.moved_members = {}
+        self.missing_since = {}
+        self.recheck_desktop_at = 0.0
+        self._missing_grace_seconds = 1.5
         self.watched_folder = None
         self.panel_bounds = None
         self.status = None
         self.label_font = tkfont.Font(root=root, family="Segoe UI", size=9)
         self.desktop_font = tkfont.Font(root=root, family="Segoe UI", size=9)
+        self.header_font = tkfont.Font(root=root, family="Segoe UI", size=10, weight="bold")
         self.appearance = None
         self.icon_metrics = None
         self._sync_appearance()
@@ -157,6 +223,17 @@ class DesktopFolderGroups:
         self.hover_job = self.leave_job = self.animate_job = self.load_job = None
         self.drag = self.press = self.focus = None
         self.drop_target = None
+        self.ole_drop_target = None
+        self.drag_helper = None
+        self.external_drag = None
+        self.pending_drop = None
+        self.root_hwnd = 0
+        self.panel_hwnd = 0
+        self.rows_hwnd = 0
+        self.external_drop_highlight = None
+        self.need_schedule_close = False
+        self.external_drag_job = None
+        self.cols = self.col_w = self.row_h = self.visible_rows = 0
         self.menu_open = False
         self.next_rebuild = 0
         self.z_order = {}
@@ -171,6 +248,10 @@ class DesktopFolderGroups:
         self.rename_target = None
         self.desktop_labels = {}
         self.panel_labels = {}
+        self.desktop_label_hits = {}
+        self.panel_label_hits = {}
+        self.panel_title_hit = None
+        self.label_press = None
         self.group_bounds = {}
         self.expanded_group = None
         self.closing = False
@@ -209,6 +290,7 @@ class DesktopFolderGroups:
         if self.icon_metrics == (size, font_size, gap):
             return
         self.icon_metrics = size, font_size, gap
+        self._tile_stamp_cache.clear()
         self.desktop_font.configure(size=font_size)
         self.desktop_size, self.label_gap = size, gap
         largest = max(size, self.max_group_size)
@@ -227,10 +309,13 @@ class DesktopFolderGroups:
                 self.watches.append(win32file.FindFirstChangeNotification(path, False, 0x001F))
             except (OSError, Win32Error):
                 pass
-        self._read_desktop()
+        self._read_desktop(initial=True)
         self._build_surfaces(self._monitor_areas())
         self.root.update_idletasks()
-        self.recovery = IconRecovery(self._hwnd(self.root))
+        self.root_hwnd = self._hwnd(self.root)
+        self.recovery = IconRecovery(self.root_hwnd)
+        if not self.external_drag_job:
+            self.external_drag_job = self.root.after(60, self._poll_external_drag)
 
     @staticmethod
     def _monitor_areas():
@@ -256,13 +341,52 @@ class DesktopFolderGroups:
             window.attributes("-transparentcolor", TRANSPARENT)
         window.bind("<Escape>", self._escape)
         window.bind("<Return>", self._enter)
+        window.bind("<F5>", lambda _event: self._refresh_desktop())
         window.bind("<Map>", lambda event: self._mapped(window) if event.widget == window else None)
         window.bind("<FocusIn>", lambda event: self._sync_z_order() if event.widget == window else None)
         window.update_idletasks()
+        window._top_hwnd = self._hwnd(window)
         set_tool_window(window, owner_group=KEY)
+        self._register_drop(window)
         return window
 
+    def _register_drop(self, widget):
+        if self.ole_drop_target is False:
+            return
+        if self.ole_drop_target is None:
+            try:
+                pythoncom.OleInitialize()
+                self.ole_drop_target = wrap(_DesktopDropTarget(self), pythoncom.IID_IDropTarget)
+            except Exception as exc:
+                self.ole_drop_target = False
+                print(f"[DesktopGroups] drop init: {exc}")
+                return
+        hwnds = {self._hwnd(widget), widget.winfo_id()} if isinstance(widget, tk.Toplevel) else {widget.winfo_id()}
+        registered = []
+        for hwnd in hwnds:
+            if not hwnd:
+                continue
+            try:
+                pythoncom.RegisterDragDrop(hwnd, self.ole_drop_target)
+                registered.append(hwnd)
+            except com_error as exc:
+                if exc.hresult != -2147221247:  # DRAGDROP_E_ALREADYREGISTERED
+                    print(f"[DesktopGroups] RegisterDragDrop({hwnd}): {exc}")
+            except Exception as exc:
+                print(f"[DesktopGroups] RegisterDragDrop({hwnd}): {exc}")
+        if registered:
+            widget.bind("<Destroy>", lambda e, w=widget, h=tuple(registered): self._revoke_drop(h) if e.widget is w else None, add="+")
+
+    @staticmethod
+    def _revoke_drop(hwnds):
+        for hwnd in hwnds:
+            try:
+                pythoncom.RevokeDragDrop(hwnd)
+            except Exception:
+                pass
+
     def _mapped(self, window):
+        window._top_hwnd = self._hwnd(window)
         set_tool_window(window, owner_group=KEY)
         self.z_order.clear()
         self._sync_z_order()
@@ -271,6 +395,8 @@ class DesktopFolderGroups:
         self._finish_rename(commit=False, redraw=False)
         for key in tuple(self.group_backgrounds):
             self._remove_group_background(key)
+        self._clear_tile_overlays()
+        self._clear_tile_overlays()
         self._clear_hit_windows()
         self._end_lasso(cancel=True)
         for _, window, _ in self.surfaces + self.front_surfaces + self.selection_surfaces:
@@ -284,6 +410,7 @@ class DesktopFolderGroups:
             window = self._window(transparent=True)
             canvas = tk.Canvas(window, bg=TRANSPARENT, bd=0, highlightthickness=0, takefocus=1)
             canvas.pack(fill="both", expand=True)
+            self._register_drop(canvas)
             self._bind_mouse(canvas, panel=False)
             window.geometry(f"{right-left}x{bottom-top}")
             self._place(window, left, top, right-left, bottom-top)
@@ -297,6 +424,7 @@ class DesktopFolderGroups:
             window.attributes("-alpha", 1/255)
             canvas = tk.Canvas(window, bg=BACKGROUND, bd=0, highlightthickness=0, takefocus=1)
             canvas.pack(fill="both", expand=True)
+            self._register_drop(canvas)
             self._bind_mouse(canvas, panel=False)
             window.geometry(f"{right-left}x{bottom-top}")
             window.deiconify()
@@ -311,9 +439,6 @@ class DesktopFolderGroups:
         self.hit_windows.clear()
 
     def _sync_hit_windows(self, rectangles):
-        if self.tile_background:
-            self._clear_hit_windows()
-            return
         for area, front in ((area, front) for area, _, _ in self.surfaces for front in (False, True)):
             key = (area, front)
             window = self.hit_windows.get(key)
@@ -354,7 +479,16 @@ class DesktopFolderGroups:
                 self._place(window, left, top, right-left, bottom-top)
                 self.z_order.clear()
 
-    def _read_desktop(self):
+    @staticmethod
+    def _is_temp_desktop_entry(path):
+        name = os.path.basename(path).casefold()
+        if not name:
+            return False
+        if name.startswith("~$") or name.endswith((".tmp", ".crdownload", ".part", ".partial")):
+            return True
+        return len(name) == 8 and all(ch in "0123456789abcdef" for ch in name)
+
+    def _read_desktop(self, initial=False):
         entries = {}
         scanned = set()
         for path in self.roots:
@@ -367,33 +501,101 @@ class DesktopFolderGroups:
         self.entries = entries
         self.identities.clear()
 
-        missing = {item["id"] for group in self.groups for item in group["items"]
-                   if item.get("id") and not self._matches(item)}
+        exact_owner = {}
+        missing_ids = set()
+        for group in self.groups:
+            gid = group["id"]
+            for item in group["items"]:
+                key = file_key(item["path"])
+                saved_id = item.get("id")
+                if key in entries and saved_id and saved_id == self._identity_for(key):
+                    exact_owner.setdefault(key, gid)
+                elif saved_id and not self._matches(item):
+                    missing_ids.add(saved_id)
+
         candidates = {}
-        if missing:
+        if missing_ids:
             for entry in entries.values():
+                if self._is_temp_desktop_entry(entry):
+                    continue
                 identity = self._identity_for(file_key(entry))
-                if identity in missing:
+                if identity in missing_ids:
                     candidates.setdefault(identity, []).append(entry)
-        if missing or self.moved_members:
-            now = time.monotonic()
-            self.moved_members = {key: expiry for key, expiry in self.moved_members.items() if expiry > now}
-            departed = {key for key in self.moved_members if key not in entries and file_key(os.path.dirname(key)) in scanned}
-            updated = []
-            for group in self.groups:
-                items = []
-                for item in group["items"]:
-                    matches = candidates.get(item.get("id"), ())
-                    if len(matches) == 1 and not self._matches(item):
+
+        now = time.monotonic()
+        self.moved_members = {key: expiry for key, expiry in self.moved_members.items() if expiry > now}
+        departed = {key for key in self.moved_members if key not in entries and file_key(os.path.dirname(key)) in scanned}
+        for key in list(self.missing_since):
+            if key in entries:
+                self.missing_since.pop(key, None)
+
+        seen_keys = set()
+        updated = []
+        for group in self.groups:
+            gid = group["id"]
+            items = []
+            for item in group["items"]:
+                key = file_key(item["path"])
+                saved_id = item.get("id")
+                if key in entries:
+                    if key in exact_owner and exact_owner[key] != gid:
+                        continue
+                    if key in seen_keys:
+                        continue
+                    cur_id = self._identity_for(key)
+                    if saved_id and saved_id != cur_id:
+                        matches = [p for p in candidates.get(saved_id, ()) if file_key(p) != key]
+                        if len(matches) == 1:
+                            renamed_key = file_key(matches[0])
+                            if renamed_key not in seen_keys:
+                                items.append({**item, "path": matches[0]})
+                                seen_keys.add(renamed_key)
+                            self.missing_since.pop(key, None)
+                            continue
+                        items.append({**item, "path": entries[key], "id": cur_id})
+                        seen_keys.add(key)
+                        self.missing_since.pop(key, None)
+                        continue
+                    new_item = {**item, "path": entries[key]}
+                    if cur_id and not saved_id:
+                        new_item["id"] = cur_id
+                    items.append(new_item)
+                    seen_keys.add(key)
+                    self.missing_since.pop(key, None)
+                    continue
+
+                matches = candidates.get(saved_id, ()) if saved_id else ()
+                if len(matches) == 1:
+                    renamed_key = file_key(matches[0])
+                    self.missing_since.pop(key, None)
+                    if renamed_key not in seen_keys:
                         items.append({**item, "path": matches[0]})
-                    elif file_key(item["path"]) not in departed:
-                        items.append(item)
-                updated.append({**group, "items": items})
-            if updated != self.groups:
-                if not self._save(updated, self.positions):
-                    return
-            for key in departed:
-                self.moved_members.pop(key, None)
+                        seen_keys.add(renamed_key)
+                    continue
+                if key in departed:
+                    self.missing_since.pop(key, None)
+                    continue
+                parent_key = file_key(os.path.dirname(item["path"]))
+                if parent_key in scanned:
+                    if initial:
+                        self.missing_since.pop(key, None)
+                        continue
+                    first_missing = self.missing_since.setdefault(key, now)
+                    if now - first_missing >= self._missing_grace_seconds:
+                        self.missing_since.pop(key, None)
+                        continue
+                    due = first_missing + self._missing_grace_seconds + 0.05
+                    self.recheck_desktop_at = due if not self.recheck_desktop_at else min(self.recheck_desktop_at, due)
+                if key not in seen_keys:
+                    items.append(item)
+                    seen_keys.add(key)
+            updated.append({**group, "items": items})
+
+        if updated != self.groups:
+            if not self._save(updated, self.positions):
+                return
+        for key in departed:
+            self.moved_members.pop(key, None)
 
     def _identity_for(self, key):
         if key not in self.identities:
@@ -407,7 +609,7 @@ class DesktopFolderGroups:
     def _panel_item_available(self, path):
         if self.folder or self.group == OVERFLOW:
             return True
-        return path in self.available
+        return file_key(path) in self.available
 
     def _save(self, groups, positions, **options):
         try:
@@ -429,7 +631,7 @@ class DesktopFolderGroups:
         if not self.recovery:
             return
         self.recovery.update()
-        if self.drag or self.lasso or self.rename_state or self.animate_job:
+        if self.drag or self.lasso or self.rename_state or self.animate_job or self.external_drag:
             self._sync_z_order()
             return
         appearance_changed = self._sync_appearance()
@@ -452,10 +654,20 @@ class DesktopFolderGroups:
             if win32event.WaitForSingleObject(watch, 0) == win32event.WAIT_OBJECT_0:
                 win32file.FindNextChangeNotification(watch)
                 changed = True
+        recheck_due = bool(self.recheck_desktop_at and now >= self.recheck_desktop_at)
         if changed:
             self.icon_generation += 1
             self.icons.clear()
+            self.recheck_desktop_at = 0.0
             self._read_desktop()
+            self._apply_pending_drop()
+        elif recheck_due:
+            self.recheck_desktop_at = 0.0
+            prev_groups = self.groups
+            prev_entries = set(self.entries)
+            self._read_desktop()
+            if self.groups != prev_groups or set(self.entries) != prev_entries:
+                changed = True
         if changed or appearance_changed or options_changed:
             self._draw_desktop()
             if self.group and not self.folder:
@@ -485,6 +697,9 @@ class DesktopFolderGroups:
                 layers[self._hwnd(window)] = 3.5 if front else 1.5
         for item in self.group_backgrounds.values():
             layers[item["hwnd"]] = item["layer"]
+        for item in self.tile_overlays.values():
+            if item["visible"]:
+                layers[item["hwnd"]] = item["layer"]
         if self.panel and self.panel.state() != "withdrawn":
             layers[self._hwnd(self.panel)] = 5
         if self.rename_state:
@@ -700,6 +915,7 @@ class DesktopFolderGroups:
         self.cells.clear()
         self.tiles.clear()
         self.desktop_labels.clear()
+        self.desktop_label_hits.clear()
         self.group_bounds.clear()
         rectangles = {}
         backgrounds = set()
@@ -711,14 +927,10 @@ class DesktopFolderGroups:
             area, _, canvas = next(surface for surface in (self.front_surfaces if front else self.surfaces)
                                    if surface[0][0] <= x < surface[0][2] and surface[0][1] <= y < surface[0][3])
             dx, dy = x-area[0], y-area[1]
-            if not self.tile_background:
-                rectangles.setdefault((area, front), []).append((dx+3, dy+2, dx+self.cell_w-3, dy+self.cell_h-2))
+            rectangles.setdefault((area, front), []).append((dx+3, dy+2, dx+self.cell_w-3, dy+self.cell_h-2))
             self.cells.append((source, key, x, y))
             tags = ("group-"+key,) if source == "group" else ()
-            tile = _rounded(canvas, dx+4, dy+3, dx+self.cell_w-4, dy+self.cell_h-4, 10, width=1,
-                            fill="", outline="", tags=tags)
-            self.tiles[(source, key)] = canvas, tile
-            self._paint_tile((source, key))
+            self.tiles[(source, key)] = (canvas, area, front, x+3, y+2, self.cell_w-6, self.cell_h-4)
             group = self._get_group(key) if source == "group" else None
             size = group.get("desktop_size") if group and group.get("desktop_size") in ICON_SIZES else self.desktop_size
             cx, cy = dx+self.cell_w//2, dy+(8+size//2 if label or self.rename_target == (source, key) else self.cell_h//2)
@@ -752,12 +964,20 @@ class DesktopFolderGroups:
                 if not self.tile_background:
                     canvas.create_text(cx+1, y_label+1, fill="#15191f", **options)
                 canvas.create_text(cx, y_label, fill=FOREGROUND, **options)
+                if source == "file" or (source == "group" and key != OVERFLOW):
+                    lines = caption.splitlines() or [caption]
+                    tw = max(28, min(self.cell_w-10, max(self.desktop_font.measure(line) for line in lines)+10))
+                    th = len(lines)*self.desktop_font.metrics("linespace")+6
+                    sx_center = area[0]+cx
+                    sy_top = area[1]+y_label-2
+                    self.desktop_label_hits[(source, key)] = (sx_center-tw//2, sy_top, sx_center+tw//2, sy_top+th)
             if source == "group" and key == self.expanded_group:
                 canvas.itemconfigure(tags[0], state="hidden")
         self._sync_hit_windows(rectangles)
         for key in tuple(self.group_backgrounds):
             if key != "__panel" and key not in backgrounds:
                 self._remove_group_background(key)
+        self._flush_tile_highlights(sync_z=False)
         self._sync_z_order()
 
     def _group_style(self, group):
@@ -828,18 +1048,123 @@ class DesktopFolderGroups:
             if item:
                 win32gui.ShowWindow(item["hwnd"], win32con.SW_HIDE if hidden else win32con.SW_SHOWNOACTIVATE)
                 item["visible"] = not hidden
+        self._schedule_tile_highlights()
+
+    def _tile_stamp(self, width, height, kind):
+        cache_key = (width, height, kind)
+        stamp = self._tile_stamp_cache.get(cache_key)
+        if stamp is not None:
+            return stamp
+        scale = 3
+        image = Image.new("RGBA", (width*scale, height*scale), (0, 0, 0, 0))
+        radius = min(14, max(10, min(width, height)//5))
+        styles = {
+            "selected": ((140, 185, 245, 34), (186, 216, 255, 72)),
+            "selected_group": ((140, 185, 245, 16), (186, 216, 255, 68)),
+            "drop": ((56, 189, 148, 46), (136, 221, 191, 110)),
+            "background": ((23, 32, 51, 145), (148, 175, 210, 42)),
+        }
+        fill, outline = styles[kind]
+        half = max(1, scale//2)
+        ImageDraw.Draw(image).rounded_rectangle(
+            (half, half, width*scale-1-half, height*scale-1-half),
+            radius=radius*scale,
+            fill=fill,
+            outline=outline,
+            width=scale,
+        )
+        stamp = image.resize((width, height), Image.Resampling.LANCZOS)
+        self._tile_stamp_cache[cache_key] = stamp
+        return stamp
+
+    def _tile_visual_kind(self, item_key):
+        source, key = item_key
+        if source == "group" and key == self.expanded_group:
+            return None
+        if item_key == self.drop_target:
+            return "drop"
+        if item_key == self.focus or item_key in self.object_selection or (source == "file" and key in self.desktop_selection):
+            return "selected_group" if source == "group" else "selected"
+        if self.tile_background and source != "group":
+            return "background"
+        return None
+
+    def _schedule_tile_highlights(self):
+        if not self.tile_highlight_job and self.surfaces:
+            self.tile_highlight_job = self.root.after_idle(self._flush_tile_highlights)
 
     def _paint_tile(self, key):
         if key in self.tiles:
-            fill, edge = (BACKGROUND, "#354459") if self.tile_background else ("", "")
-            if key == self.drop_target:
-                fill, edge = "#284b43", "#88ddbf"
-            elif key == self.focus or key in self.object_selection or (key[0] == "file" and key[1] in self.desktop_selection):
-                fill, edge = "#294568", "#8cbfff"
-            if key[0] == "group":
-                fill = ""
-            canvas, tile = self.tiles[key]
-            canvas.itemconfigure(tile, fill=fill, outline=edge)
+            self._schedule_tile_highlights()
+
+    def _flush_tile_highlights(self, sync_z=True):
+        self._cancel("tile_highlight_job")
+        if not self.surfaces:
+            self._clear_tile_overlays()
+            return
+        active = {}
+        for item_key, (_, area, front, tx, ty, tw, th) in self.tiles.items():
+            kind = self._tile_visual_kind(item_key)
+            if kind:
+                active.setdefault((area, front), []).append((tx, ty, tw, th, kind))
+        valid_keys = {(area, front) for area, _, _ in self.surfaces for front in (False, True)}
+        need_z = False
+        for overlay_key in tuple(set(self.tile_overlays) | valid_keys):
+            if overlay_key not in valid_keys:
+                self._remove_tile_overlay(overlay_key)
+                continue
+            entries = active.get(overlay_key)
+            overlay = self.tile_overlays.get(overlay_key)
+            if not entries:
+                if overlay and overlay["visible"]:
+                    win32gui.ShowWindow(overlay["hwnd"], win32con.SW_HIDE)
+                    overlay["visible"] = False
+                    overlay["signature"] = None
+                continue
+            min_x = min(e[0] for e in entries)
+            min_y = min(e[1] for e in entries)
+            max_r = max(e[0]+e[2] for e in entries)
+            max_b = max(e[1]+e[3] for e in entries)
+            bw, bh = max_r-min_x, max_b-min_y
+            signature = (min_x, min_y, bw, bh, tuple(entries))
+            layer = 2.85 if overlay_key[1] else 0.85
+            if overlay is None:
+                hwnd = win32gui.CreateWindowEx(
+                    win32con.WS_EX_TOOLWINDOW | win32con.WS_EX_NOACTIVATE | win32con.WS_EX_LAYERED | win32con.WS_EX_TRANSPARENT,
+                    "Static", "", win32con.WS_POPUP, int(min_x), int(min_y), bw, bh,
+                    get_hidden_owner_hwnd(KEY), 0, 0, None,
+                )
+                overlay = self.tile_overlays[overlay_key] = {"hwnd": hwnd, "signature": None, "layer": layer, "visible": False}
+                need_z = True
+            overlay["layer"] = layer
+            if overlay["signature"] != signature:
+                if len(entries) == 1:
+                    _, _, tw, th, kind = entries[0]
+                    image = self._tile_stamp(tw, th, kind)
+                else:
+                    image = Image.new("RGBA", (bw, bh), (0, 0, 0, 0))
+                    for tx, ty, tw, th, kind in entries:
+                        image.alpha_composite(self._tile_stamp(tw, th, kind), (tx-min_x, ty-min_y))
+                if update_layered_pil(overlay["hwnd"], int(min_x), int(min_y), image):
+                    overlay["signature"] = signature
+            if not overlay["visible"]:
+                win32gui.ShowWindow(overlay["hwnd"], win32con.SW_SHOWNOACTIVATE)
+                overlay["visible"] = True
+                need_z = True
+        if sync_z and need_z:
+            self._sync_z_order()
+
+    def _remove_tile_overlay(self, key):
+        item = self.tile_overlays.pop(key, None)
+        if item:
+            self.z_order.pop(item["hwnd"], None)
+            release_layered_surface(item["hwnd"])
+            win32gui.DestroyWindow(item["hwnd"])
+
+    def _clear_tile_overlays(self):
+        self._cancel("tile_highlight_job")
+        for key in tuple(self.tile_overlays):
+            self._remove_tile_overlay(key)
 
     @staticmethod
     def _selection_after_click(selection, path, toggle, keep):
@@ -887,6 +1212,7 @@ class DesktopFolderGroups:
         canvas.bind("<Double-Button-1>", lambda e: self._activate_at(e, panel))
         canvas.bind("<Button-3>", lambda e: self._context(e, panel))
         canvas.bind("<F2>", lambda e: self._rename_selected(panel))
+        canvas.bind("<F5>", lambda _event: self._refresh_desktop())
         canvas.bind("<Delete>", lambda e: self._delete_selected(panel))
         canvas.bind("<Alt-Delete>", lambda e: self._delete_selected(panel))
         if not panel:
@@ -894,6 +1220,12 @@ class DesktopFolderGroups:
                 canvas.bind(f"<{key}>", lambda e, dx=dx, dy=dy: self._next_tile(dx, dy))
         for binding in ("<Shift-F10>", "<KeyPress-Menu>"):
             canvas.bind(binding, lambda e: self._keyboard_context(e, panel))
+        for seq in ("<Control-c>", "<Control-C>"):
+            canvas.bind(seq, lambda e, p=panel: self._copy_selected(p, cut=False))
+        for seq in ("<Control-x>", "<Control-X>"):
+            canvas.bind(seq, lambda e, p=panel: self._copy_selected(p, cut=True))
+        for seq in ("<Control-v>", "<Control-V>"):
+            canvas.bind(seq, lambda e, p=panel: self._paste_at_context(p))
 
     def _next_tile(self, dx, dy):
         current = next((cell for cell in self.cells if cell[:2] == self.focus), None)
@@ -907,7 +1239,7 @@ class DesktopFolderGroups:
             target = self.cells[0]
         if target:
             self._focus_tile(target[:2])
-            canvas, _ = self.tiles[target[:2]]
+            canvas = self.tiles[target[:2]][0]
             canvas.focus_set()
         return "break"
 
@@ -923,12 +1255,27 @@ class DesktopFolderGroups:
             self.root.after_cancel(job)
             setattr(self, name, None)
 
+    def _in_desktop_label(self, item_key, x_root, y_root):
+        rect = self.desktop_label_hits.get(item_key)
+        return bool(rect and rect[0] <= x_root < rect[2] and rect[1] <= y_root < rect[3])
+
+    def _in_panel_label(self, row, x, y):
+        rect = self.panel_label_hits.get(row)
+        return bool(rect and rect[0] <= x < rect[2] and rect[1] <= y < rect[3])
+
+    def _in_panel_title(self, x, y):
+        rect = self.panel_title_hit
+        return bool(rect and rect[0] <= x < rect[2] and rect[1] <= y < rect[3])
+
     def _motion(self, event):
         if self.menu_open or self.drag or self.lasso or self.rename_state:
             return
         cell = self._hit(event.x_root, event.y_root)
         if cell and cell[0] == "group":
             self._cancel("leave_job")
+            if self._in_desktop_label(cell[:2], event.x_root, event.y_root):
+                self._cancel("hover_job")
+                return
             if self.group == cell[1]:
                 return
             if getattr(self, "hover_target", None) != cell[1] or not self.hover_job:
@@ -940,11 +1287,14 @@ class DesktopFolderGroups:
             self._schedule_close()
 
     def _schedule_close(self):
-        if not self.leave_job and self.group and not self.closing and not self.drag and not self.lasso and not self.rename_state and not self.menu_open:
+        if not self.leave_job and self.group and not self.closing and not self.drag and not self.lasso and not self.rename_state and not self.menu_open and not self.external_drag:
             self.leave_job = self.root.after(360, self._close_if_outside)
 
     def _close_if_outside(self):
         self.leave_job = None
+        if self.external_drag:
+            self.leave_job = self.root.after(360, self._close_if_outside)
+            return
         if self.rename_state or self.lasso or self.closing:
             return
         from custom_menu import CustomMenu
@@ -1002,6 +1352,10 @@ class DesktopFolderGroups:
             self.panel = self._window(transparent=True)
             self.rows = tk.Canvas(self.panel, bg=TRANSPARENT, bd=0, highlightthickness=0, takefocus=1)
             self.rows.pack(fill="both", expand=True)
+            self._register_drop(self.rows)
+            self.panel.update_idletasks()
+            self.panel_hwnd = self.panel._top_hwnd
+            self.rows_hwnd = self.rows.winfo_id()
             self._bind_mouse(self.rows, panel=True)
             self.rows.bind("<MouseWheel>", self._wheel)
             self.rows.bind("<Up>", lambda e: self._select_row(-self.cols))
@@ -1039,6 +1393,9 @@ class DesktopFolderGroups:
             self.panel.attributes("-alpha", 0.0)
             self.panel.deiconify()
             self.panel.update_idletasks()
+            self.panel_hwnd = self._hwnd(self.panel)
+            self.panel._top_hwnd = self.panel_hwnd
+            self.rows_hwnd = self.rows.winfo_id()
             self._place(self.panel, *self.panel_bounds)
             self.z_order.pop(self._hwnd(self.panel), None)
             self._sync_z_order()
@@ -1213,8 +1570,15 @@ class DesktopFolderGroups:
             threading.Thread(target=read, daemon=True).start()
             self.load_job = self.root.after(25, receive)
         else:
-            self.available = {item["path"] for item in group["items"] if self._matches(item)}
-            display([item["path"] for item in group["items"]])
+            self.available = {file_key(item["path"]) for item in group["items"] if self._matches(item)}
+            seen = set()
+            paths = []
+            for item in group["items"]:
+                key = file_key(item["path"])
+                if key not in seen:
+                    seen.add(key)
+                    paths.append(item["path"])
+            display(paths)
 
     def _dock_icon_size(self):
         try:
@@ -1300,6 +1664,8 @@ class DesktopFolderGroups:
         self.panel_images.clear()
         self.panel_icon_slots.clear()
         self.panel_labels.clear()
+        self.panel_label_hits.clear()
+        self.panel_title_hit = None
         group = self._get_group(self.group)
         if not group:
             return
@@ -1307,9 +1673,15 @@ class DesktopFolderGroups:
         rgb = ImageColor.getrgb(color)
         self.panel_light = opacity >= 0.5 and sum(c*w for c, w in zip(rgb, (0.2126, 0.7152, 0.0722))) > 160
         foreground = "#172033" if self.panel_light else FOREGROUND
+        _rounded(self.rows, 4, 4, self.panel_w-4, HEADER_HEIGHT-3, 10, fill=color, outline="")
+        header_foreground = "#172033" if sum(c*w for c, w in zip(rgb, (0.2126, 0.7152, 0.0722))) > 160 else FOREGROUND
         title = "‹   " + os.path.basename(self.folder) if self.folder else group["name"]
-        self.rows.create_text(15, HEADER_HEIGHT//2, anchor="w", text=self._caption(title, self.panel_w-114),
-                              fill=foreground, font=("Segoe UI", 10, "bold"))
+        rendered_title = self._caption(title, self.panel_w-114)
+        self.rows.create_text(15, HEADER_HEIGHT//2, anchor="w", text=rendered_title,
+                              fill=header_foreground, font=("Segoe UI", 10, "bold"))
+        if not self.folder and self.group and self.group != OVERFLOW and rendered_title.strip():
+            tw = max(36, min(self.panel_w-100, self.header_font.measure(rendered_title)+12))
+            self.panel_title_hit = (11, 8, 15+tw, HEADER_HEIGHT-8)
         _rounded(self.rows, self.panel_w-78, 8, self.panel_w-10, HEADER_HEIGHT-8, 8,
                  fill="#253751", outline="#415877")
         self.rows.create_text(self.panel_w-44, HEADER_HEIGHT//2, text="Vista  ▾", fill=FOREGROUND, font=self.label_font)
@@ -1322,7 +1694,7 @@ class DesktopFolderGroups:
         for index, path in enumerate(self.items[first:first+self.visible_rows*self.cols], first):
             row, col = divmod(index-first, self.cols)
             x, y = PAD+col*self.col_w, HEADER_HEIGHT+row*self.row_h
-            self.row_tiles[index] = _rounded(self.rows, x+2, y+2, x+self.col_w-2, y+self.row_h-2, 8,
+            self.row_tiles[index] = _rounded(self.rows, x+2, y+2, x+self.col_w-2, y+self.row_h-2, 10,
                                              width=1, fill=BACKGROUND, outline=BACKGROUND)
             self._paint_row(index)
             available = self._panel_item_available(path)
@@ -1340,10 +1712,22 @@ class DesktopFolderGroups:
             self.panel_labels[path] = (self.rows, label_x-width//2 if self.grid else label_x,
                                       label_y if self.grid else label_y-self.label_font.metrics("linespace")//2,
                                       width, (2 if self.grid else 1)*self.label_font.metrics("linespace")+6, self.label_font)
+            rendered_label = self._caption(label, width, 2 if self.grid else 1)
             self.rows.create_text(label_x, label_y, anchor="n" if self.grid else "w",
-                                  text=self._caption(label, width, 2 if self.grid else 1),
+                                  text=rendered_label,
                                   justify="center" if self.grid else "left", font=self.label_font,
                                   fill=foreground if available else ("#5b6572" if self.panel_light else "#99a8b9"))
+            if available:
+                lines = rendered_label.splitlines() or [rendered_label]
+                linespace = self.label_font.metrics("linespace")
+                if self.grid:
+                    tw = max(28, min(width+6, max(self.label_font.measure(line) for line in lines)+10))
+                    th = len(lines)*linespace+6
+                    self.panel_label_hits[index] = (label_x-tw//2, label_y-2, label_x+tw//2, label_y-2+th)
+                else:
+                    tw = max(28, min(width+6, self.label_font.measure(rendered_label)+10))
+                    th = linespace+6
+                    self.panel_label_hits[index] = (label_x-3, label_y-th//2, label_x+tw, label_y+th//2)
         if self.total_rows:
             self.scrollbar.set(self.scroll/self.total_rows, min(1, (self.scroll+self.visible_rows)/self.total_rows))
 
@@ -1352,9 +1736,9 @@ class DesktopFolderGroups:
             return
         fill, edge = "", ""
         if 0 <= index < len(self.items) and self.items[index] in self.panel_selection:
-            fill, edge = ("#c7dcf8", "#709ddb") if self.panel_light else ("#294568", "#7eaee3")
+            fill, edge = ("#c7dcf8", "#709ddb") if self.panel_light else ("#223752", "#4d6e96")
         elif index == self.hovered_row:
-            fill, edge = ("#e1eaf8", "#8aadd4") if self.panel_light else ("#223148", "#35475e")
+            fill, edge = ("#e1eaf8", "#8aadd4") if self.panel_light else ("#1e2c42", "#31445c")
         self.rows.itemconfigure(self.row_tiles[index], fill=fill, outline=edge)
 
     def _panel_motion(self, event):
@@ -1417,22 +1801,28 @@ class DesktopFolderGroups:
     def _press(self, event, panel):
         self.collapse_on_release = False
         self.toggle_on_release = None
+        self.label_press = None
         if panel and not self.group:
             return
-        event.widget.focus_set()
+        event.widget.focus_force()
         toggle = bool(event.state & CTRL_MASK)
         if panel:
             if event.y < HEADER_HEIGHT:
-                control = "view" if event.x >= self.panel_w-80 else "back" if self.folder else None
-                self.press = ((control, self.group), event.x_root, event.y_root) if control else None
+                control = "view" if event.x >= self.panel_w-80 else ("back" if self.folder else "header")
+                if not toggle and not self.folder and self.group and self.group != OVERFLOW and self._in_panel_title(event.x, event.y):
+                    self.label_press = (True, ("group", self.group))
+                self.press = ((control, self.group), event.x_root, event.y_root)
                 return
             row = self._row_at(event.x, event.y)
             path = self.items[row] if row >= 0 else None
+            was_sole = len(self.panel_selection) == 1 and path in self.panel_selection
             deferred = toggle and path in self.panel_selection
             if deferred:
                 self.toggle_on_release = (True, ("file", path))
             if path or not toggle:
                 self._select_index(row, toggle=toggle and not deferred, keep=True)
+            if path and not toggle and self._panel_item_available(path) and (self.grid or was_sole) and self._in_panel_label(row, event.x, event.y):
+                self.label_press = (True, ("file", path, row))
             item = ("file", path) if path in self.panel_selection else None
             selection = self.panel_selection
         else:
@@ -1447,6 +1837,8 @@ class DesktopFolderGroups:
                 self.toggle_on_release = (False, item)
             if item or not toggle:
                 self._focus_tile(item, toggle=toggle and not deferred, keep=True)
+            if item and not toggle and self._in_desktop_label(item, event.x_root, event.y_root):
+                self.label_press = (False, item)
             selection = self.desktop_selection
             if item and item[0] == "file" and item[1] not in selection:
                 item = None
@@ -1458,6 +1850,7 @@ class DesktopFolderGroups:
         self.close_panel(immediate=True)
         self.press = self.drag = None
         self.toggle_on_release = None
+        self.label_press = None
         self.lasso = {
             "x": event.x_root, "y": event.y_root, "widget": event.widget,
             "files": set(self.desktop_selection), "objects": set(self.object_selection),
@@ -1537,14 +1930,37 @@ class DesktopFolderGroups:
         if self.lasso:
             self._update_lasso(event)
             return
+        if self.drag and self.drag[0] == "panel_group":
+            self._update_panel_group_drag(event.x_root, event.y_root)
+            return
         if not self.press or self.drag:
             return
         item, x, y = self.press
+        if item[0] in ("header", "back"):
+            if (not self.group or self.group == OVERFLOW or not self.panel or not self.panel_bounds
+                    or abs(event.x_root-x)+abs(event.y_root-y) < 9):
+                return
+            self._cancel("hover_job")
+            self._cancel("leave_job")
+            self._cancel("animate_job")
+            self.toggle_on_release = None
+            self.label_press = None
+            self.closing = False
+            self.panel_progress = 1.0
+            self._clear_panel_clip()
+            self.panel.attributes("-alpha", 1.0)
+            px0, py0, pw, ph = self.panel_bounds
+            self.drag = ("panel_group", (self.group, x, y, px0, py0, pw, ph))
+            event.widget.grab_set()
+            event.widget.configure(cursor="fleur")
+            self._update_panel_group_drag(event.x_root, event.y_root)
+            return
         if item[0] not in ("file", "group", "system") or abs(event.x_root-x)+abs(event.y_root-y) < 9:
             return
         self._cancel("hover_job")
         self._cancel("leave_job")
         self.toggle_on_release = None
+        self.label_press = None
         if self.object_selection and len(self.object_selection)+len(self.desktop_selection) > 1:
             selected = {("file", path) for path in self.desktop_selection} | self.object_selection
             self.drag = ("desktop", tuple(cell[:2] for cell in self.cells if cell[:2] in selected))
@@ -1598,11 +2014,23 @@ class DesktopFolderGroups:
             return zone
 
         try:
-            point, moved = drag_files(paths, over_widget)
+            external_info = {}
+            point, moved = drag_files(paths, over_widget, external_info=external_info)
             recycle_drop = point and (self._hit(*point) or (None,))[0] == "system"
             destination = destination_at(*point, self._drop_zone(*point), self._hit(*point)) if point else None
             if point and (not from_folder or recycle_drop or destination) and self.surfaces:
                 self._drop(self.drag, *point, copy=copy)
+            elif (not point and external_info.get("external_drop") and external_info.get("effect", 0) == 0
+                  and external_info.get("point")):
+                target_hwnd = win32gui.WindowFromPoint(external_info["point"])
+                if target_hwnd and is_outlook_hwnd(target_hwnd):
+                    attach_paths_to_outlook_async(
+                        paths,
+                        parent=self.root,
+                        drop_point=external_info["point"],
+                        target_hwnd=win32gui.GetAncestor(target_hwnd, 2) or target_hwnd,
+                        on_error=lambda msg: messagebox.showerror("Outlook", msg, parent=self.root),
+                    )
             elif moved and panel and not from_folder and self.group != OVERFLOW:
                 expiry = time.monotonic() + 120
                 self.moved_members.update((file_key(path), expiry) for path in paths)
@@ -1616,12 +2044,594 @@ class DesktopFolderGroups:
             self._highlight_drop(None)
             self._schedule_close()
 
-    def _highlight_drop(self, target):
+    def _set_drop_highlight(self, target):
         if target != self.drop_target:
             old, self.drop_target = self.drop_target, target
             self._paint_tile(old)
             self._paint_tile(target)
+            return True
+        return False
+
+    def _highlight_drop(self, target):
+        if self._set_drop_highlight(target):
+            self._flush_tile_highlights()
             self.root.update_idletasks()
+
+    def _poll_external_drag(self):
+        self.external_drag_job = None
+        if not self.desktop:
+            return
+        try:
+            if not self.drag:
+                target = self.external_drop_highlight if self.external_drag else None
+                self._set_drop_highlight(target)
+            if self.need_schedule_close and not self.external_drag:
+                self.need_schedule_close = False
+                self._schedule_close()
+        except Exception as exc:
+            print(f"[DesktopGroups] poll drag: {exc}")
+        if self.desktop:
+            self.external_drag_job = self.root.after(60, self._poll_external_drag)
+
+    def _drop_root(self):
+        root = self.roots[0] if self.roots else None
+        return root if root and os.path.isdir(root) else None
+
+    def _cached_folder_target(self, path):
+        folders = self.external_drag["folders"]
+        if path not in folders:
+            folders[path] = folder_target(path)
+        return folders[path]
+
+    def _external_destination(self, x, y):
+        zone = self._drop_zone(x, y)
+        if not zone:
+            return None
+        root = self._drop_root()
+        if zone == "panel":
+            row = -1
+            if self.rows_hwnd and self.cols and self.col_w and self.row_h and win32gui.IsWindow(self.rows_hwnd):
+                rx, ry = win32gui.GetWindowRect(self.rows_hwnd)[:2]
+                row = self._row_at(x-rx, y-ry)
+            path = self.items[row] if 0 <= row < len(self.items) else None
+            if path:
+                folder = self._cached_folder_target(path)
+                if folder:
+                    return folder, None, None, None
+            if self.folder:
+                return self.folder, None, None, None
+            if not root:
+                return None
+            return root, self.group if self.group != OVERFLOW else None, None, None
+        cell = self._hit(x, y)
+        if cell:
+            kind, key = cell[:2]
+            if kind == "system":
+                return RECYCLE_BIN, None, None, cell[:2]
+            if kind == "group":
+                if not root:
+                    return None
+                return root, key if key != OVERFLOW else None, None, cell[:2]
+            if kind == "file":
+                folder = self._cached_folder_target(key)
+                if folder:
+                    return folder, None, None, cell[:2]
+        if not root:
+            return None
+        return root, None, (x, y), None
+
+    def _get_drag_helper(self):
+        if self.drag_helper is None:
+            try:
+                self.drag_helper = pythoncom.CoCreateInstance(
+                    shell.CLSID_DragDropHelper, None, pythoncom.CLSCTX_INPROC_SERVER, shell.IID_IDropTargetHelper,
+                )
+            except Exception:
+                self.drag_helper = False
+        return self.drag_helper or None
+
+    def _external_drag_enter(self, data, keys, effect):
+        if self.drag:
+            return effect & (shellcon.DROPEFFECT_MOVE | shellcon.DROPEFFECT_COPY)
+        self.external_drag = {"data": data, "dest": None, "target": None, "info": None, "targets": {}, "folders": {}}
+        self.need_schedule_close = False
+        result = self._external_retarget(keys, effect)
+        helper = self._get_drag_helper()
+        if helper:
+            try:
+                pt = win32gui.GetCursorPos()
+                hwnd = win32gui.WindowFromPoint(pt)
+                hwnd = (win32gui.GetAncestor(hwnd, 2) or hwnd) if hwnd else 0
+                helper.DragEnter(hwnd, data, pt, result)
+            except Exception:
+                pass
+        return result
+
+    def _external_retarget(self, keys, effect):
+        state = self.external_drag
+        pt = win32gui.GetCursorPos()
+        info = self._external_destination(*pt)
+        dest = info[0] if info else None
+        target = state["target"]
+        if dest != state["dest"]:
+            if target:
+                try:
+                    target.DragLeave()
+                except Exception:
+                    pass
+            state["dest"] = dest
+            target = None
+            result = shellcon.DROPEFFECT_NONE
+            if dest:
+                if dest in state["targets"]:
+                    target = state["targets"][dest]
+                else:
+                    try:
+                        target = folder_drop_target(self.root_hwnd, dest)
+                    except Exception:
+                        target = None
+                    state["targets"][dest] = target
+                if target:
+                    try:
+                        result = int(target.DragEnter(state["data"], keys, pt, effect) or 0)
+                    except Exception:
+                        result = shellcon.DROPEFFECT_NONE
+        else:
+            if target:
+                try:
+                    result = int(target.DragOver(keys, pt, effect) or 0)
+                except Exception:
+                    result = shellcon.DROPEFFECT_NONE
+            else:
+                result = shellcon.DROPEFFECT_NONE
+        state["target"] = target
+        state["info"] = info
+        self.external_drop_highlight = info[3] if info and result else None
+        return result
+
+    def _external_drag_over(self, keys, effect):
+        if self.drag or not self.external_drag:
+            return shellcon.DROPEFFECT_NONE
+        result = self._external_retarget(keys, effect)
+        helper = self._get_drag_helper()
+        if helper:
+            try:
+                helper.DragOver(win32gui.GetCursorPos(), result)
+            except Exception:
+                pass
+        return result
+
+    def _external_drag_leave(self):
+        state = self.external_drag
+        if state and state["target"]:
+            try:
+                state["target"].DragLeave()
+            except Exception:
+                pass
+        if self.drag_helper:
+            try:
+                self.drag_helper.DragLeave()
+            except Exception:
+                pass
+        self.external_drop_highlight = None
+        self.external_drag = None
+        self.need_schedule_close = True
+
+    def _external_drop(self, data, keys, effect):
+        if self.drag or not self.external_drag:
+            return shellcon.DROPEFFECT_NONE
+        result = self._external_retarget(keys, effect)
+        state, self.external_drag = self.external_drag, None
+        self.external_drop_highlight = None
+        pt = win32gui.GetCursorPos()
+        helper = self._get_drag_helper()
+        if helper:
+            try:
+                helper.Drop(data, pt, result)
+            except Exception:
+                pass
+        target = state["target"]
+        info = state["info"]
+        if not target or result == shellcon.DROPEFFECT_NONE:
+            if target:
+                try:
+                    target.DragLeave()
+                except Exception:
+                    pass
+            self.need_schedule_close = True
+            return shellcon.DROPEFFECT_NONE
+        dest, group, point, _ = info
+        root = self._drop_root()
+        if root and file_key(dest) == file_key(root):
+            try:
+                before = {file_key(p) for p in scan_folder(dest)}
+            except OSError:
+                before = set(self.entries)
+            self.pending_drop = {
+                "root": file_key(dest),
+                "before": before,
+                "group": group,
+                "point": point,
+                "deadline": time.monotonic() + 20,
+            }
+        was_open, self.menu_open = self.menu_open, True
+        try:
+            result = int(target.Drop(data, keys, pt, effect) or 0)
+        except com_error as exc:
+            print(f"[DesktopGroups] drop: {exc}")
+            result = shellcon.DROPEFFECT_NONE
+        finally:
+            self.menu_open = was_open
+        self.need_schedule_close = True
+        return result
+
+    def _apply_pending_drop(self):
+        pending = self.pending_drop
+        if not pending:
+            return
+        try:
+            if time.monotonic() > pending["deadline"]:
+                self.pending_drop = None
+                return
+            fresh = [
+                path for key, path in self.entries.items()
+                if key not in pending["before"] and file_key(os.path.dirname(path)) == pending["root"]
+            ]
+            if not fresh:
+                return
+            pending["before"].update(file_key(path) for path in fresh)
+            if pending["group"] and self._get_group(pending["group"]):
+                self._move_icons(fresh, pending["group"])
+            elif pending["point"]:
+                positions = self._free_positions_near(fresh, *pending["point"])
+                if positions:
+                    self._move_icons(fresh, None, positions)
+        except Exception as exc:
+            print(f"[DesktopGroups] pending drop: {exc}")
+
+    def _update_panel_group_drag(self, x_root, y_root):
+        if not self.drag or self.drag[0] != "panel_group" or not self.panel or not self.panel_bounds:
+            return
+        _, x0, y0, px0, py0, pw, ph = self.drag[1]
+        nx, ny = px0 + (x_root - x0), py0 + (y_root - y0)
+        area = next((a for a, _, _ in self.surfaces if a[0] <= x_root < a[2] and a[1] <= y_root < a[3]), None)
+        if area:
+            left, top, right, bottom = area
+            nx = max(left, min(nx, right - pw))
+            ny = max(top, min(ny, bottom - ph))
+        self.panel_bounds = (nx, ny, pw, ph)
+        self._place(self.panel, nx, ny, pw, ph)
+        background = self.group_backgrounds.get("__panel")
+        if background:
+            group = self._get_group(self.group)
+            opacity = self._group_style(group)[1] if group else 1.0
+            update_layered_pos_alpha(background["hwnd"], nx, ny, round(opacity * 255))
+            if not background["visible"]:
+                win32gui.ShowWindow(background["hwnd"], win32con.SW_SHOWNOACTIVATE)
+                background["visible"] = True
+
+    def _finish_panel_group_drag(self, state, x_root, y_root):
+        group_id, x0, y0, px0, py0, pw, ph = state
+        group = self._get_group(group_id)
+        if not group or group_id == OVERFLOW:
+            return
+        dx, dy = x_root - x0, y_root - y0
+        size = group.get("desktop_size") if group.get("desktop_size") in ICON_SIZES else self.desktop_size
+        x_off = self.cell_w // 2 - size // 2
+        y_off = 8 if group.get("name") else (self.cell_h // 2 - size // 2)
+        raw_px, raw_py = px0 + dx, py0 + dy
+        target_x, target_y = raw_px - x_off, raw_py - y_off
+        area = next((a for a, _, _ in self.surfaces if a[0] <= x_root < a[2] and a[1] <= y_root < a[3]), None)
+        if area:
+            left, top, right, bottom = area
+            if raw_px > right - pw and x_root >= right - self.cell_w:
+                target_x = max(target_x, x_root - self.cell_w // 2)
+            if raw_py > bottom - ph and y_root >= bottom - self.cell_h:
+                target_y = max(target_y, y_root - self.cell_h // 2)
+        pos = self._fit(target_x, target_y, x_root, y_root)
+        if pos is None and self.panel_bounds:
+            bx, by, bw, bh = self.panel_bounds
+            pos = self._fit(target_x, target_y, bx + min(bw // 2, self.cell_w // 2), by + min(bh // 2, self.cell_h // 2))
+        if pos is None:
+            if self.group == group_id:
+                self.panel_bounds = None
+                self._layout_panel()
+            return
+        groups = [{**item, "pos": pos} if item["id"] == group_id else item for item in self.groups]
+        old_metrics = self.icon_metrics
+        try:
+            layout = self._desktop_layout(groups, self.positions)
+        except RuntimeError as exc:
+            self._set_icon_metrics(*old_metrics)
+            messagebox.showinfo("Escritorio +", str(exc), parent=self.root)
+            if self.group == group_id:
+                self.panel_bounds = None
+                self._layout_panel()
+            return
+        if self._save(groups, self.positions):
+            self._draw_desktop(layout)
+            if self.group == group_id:
+                self.panel_bounds = None
+                self._layout_panel()
+        else:
+            self._set_icon_metrics(*old_metrics)
+            if self.group == group_id:
+                self.panel_bounds = None
+                self._layout_panel()
+
+    def _free_positions_near(self, paths, x, y, exclude=()):
+        area = next((area for area, _, _ in self.surfaces if area[0] <= x < area[2] and area[1] <= y < area[3]), None)
+        if not area:
+            return {}
+        anchor = self._fit(x-self.cell_w//2, y-self.cell_h//2, x, y)
+        if not anchor:
+            return {}
+        ax, ay = anchor
+        candidates = [(ax, ay)] + sorted(
+            self._grid_slots(area),
+            key=lambda p: ((p[0]-ax)**2 + (p[1]-ay)**2, p[1], p[0]),
+        )
+        excluded = {file_key(p) for p in exclude}
+        taken = [(cx, cy) for kind, key, cx, cy in self.cells if not (kind == "file" and file_key(key) in excluded)]
+        result = {}
+        for path in paths:
+            chosen = next(
+                (p for p in candidates if all(abs(p[0]-cx) >= self.step_x or abs(p[1]-cy) >= self.step_y for cx, cy in taken)),
+                None,
+            )
+            if chosen is None:
+                break
+            taken.append(chosen)
+            result[file_key(path)] = list(chosen)
+        return result
+
+    def _set_clipboard(self, paths, cut=False):
+        try:
+            set_clipboard_files(paths, cut=cut)
+        except Exception as exc:
+            messagebox.showerror("Escritorio +", f"No se pudo copiar al portapapeles.\n{exc}", parent=self.root)
+
+    def _copy_selected(self, panel, cut=False):
+        if self.rename_state:
+            return
+        if panel:
+            anchor = self.items[self.selected_row] if 0 <= self.selected_row < len(self.items) else next(iter(self.panel_selection), None)
+            paths = tuple(p for p in (self._selected_paths(anchor, True) if anchor else ()) if self._panel_item_available(p))
+        else:
+            anchor = self.focus[1] if self.focus and self.focus[0] == "file" else next(iter(self.desktop_selection), None)
+            paths = tuple(p for p in (self._selected_paths(anchor, False) if anchor else ()) if file_key(p) in self.entries)
+            if not paths:
+                group_ids = [key for kind, key in self.object_selection if kind == "group" and key != OVERFLOW]
+                if not group_ids and self.focus and self.focus[0] == "group" and self.focus[1] != OVERFLOW:
+                    group_ids = [self.focus[1]]
+                collected = []
+                for gid in group_ids:
+                    group = self._get_group(gid)
+                    if group:
+                        collected.extend(item["path"] for item in group["items"] if self._matches(item))
+                paths = tuple(dict.fromkeys(collected))
+        if paths:
+            self._set_clipboard(paths, cut=cut)
+        return "break"
+
+    def _paste_at_context(self, panel):
+        if self.rename_state:
+            return
+        if panel and self.group:
+            if self.folder:
+                self._paste_files("folder", self.folder)
+            elif self.group != OVERFLOW:
+                self._paste_files("group", self.group)
+            else:
+                self._paste_files("desktop")
+        else:
+            if not self.desktop_selection and self.focus and self.focus[0] == "group" and self.focus[1] != OVERFLOW:
+                self._paste_files("group", self.focus[1])
+            else:
+                self._paste_files("desktop")
+        return "break"
+
+    def _transfer_to_root(self, paths, root, copy):
+        try:
+            before = {file_key(p) for p in scan_folder(root)}
+        except OSError:
+            before = set(self.entries)
+        owner = self.root_hwnd or self._hwnd(self.root)
+        was_open, self.menu_open = self.menu_open, True
+        ok = False
+        try:
+            ok = bool(move_files(owner, paths, root, copy=copy))
+        except (OSError, ValueError, Win32Error, com_error) as exc:
+            messagebox.showerror("Escritorio +", str(exc), parent=self.root)
+        finally:
+            self.menu_open = was_open
+            if not copy and ok:
+                self.moved_members.update((file_key(p), time.monotonic()+120) for p in paths)
+            self._read_desktop()
+        root_key = file_key(root)
+        fresh = [entry for key, entry in self.entries.items()
+                 if key not in before and file_key(os.path.dirname(entry)) == root_key]
+        return ok, fresh
+
+    def _paste_files(self, target_kind, target_value=None, drop_point=None):
+        paths, is_cut = get_clipboard_files()
+        if not paths:
+            return
+        if target_kind == "folder":
+            was_open, self.menu_open = self.menu_open, True
+            moved = False
+            try:
+                moved = bool(move_files(self.root_hwnd or self._hwnd(self.root), paths, target_value, copy=not is_cut))
+            except (OSError, ValueError, Win32Error, com_error) as exc:
+                messagebox.showerror("Escritorio +", str(exc), parent=self.root)
+            finally:
+                self.menu_open = was_open
+                if is_cut and moved:
+                    self.moved_members.update((file_key(p), time.monotonic()+120) for p in paths)
+                self._read_desktop()
+                self._draw_desktop()
+                if self.group:
+                    self._refresh_panel()
+                self._schedule_close()
+            if is_cut and moved:
+                clear_clipboard()
+            return
+        root = self._drop_root()
+        if not root:
+            return
+        on_desktop = [p for p in paths if file_key(p) in self.entries]
+        external = [p for p in paths if file_key(p) not in self.entries]
+        if target_kind == "group":
+            if not target_value or target_value == OVERFLOW or not self._get_group(target_value):
+                return
+            if is_cut:
+                if on_desktop:
+                    self._move_icons(on_desktop, target_value)
+                ext_ok = True
+                if external:
+                    ext_ok, fresh = self._transfer_to_root(external, root, copy=False)
+                    if fresh:
+                        self._move_icons(fresh, target_value)
+                    else:
+                        self._draw_desktop()
+                        if self.group:
+                            self._refresh_panel()
+                if ext_ok:
+                    clear_clipboard()
+            else:
+                _, fresh = self._transfer_to_root(paths, root, copy=True)
+                if fresh:
+                    self._move_icons(fresh, target_value)
+                else:
+                    self._draw_desktop()
+                    if self.group:
+                        self._refresh_panel()
+            self._schedule_close()
+            return
+        point = drop_point
+        if point is None:
+            cx, cy = win32gui.GetCursorPos()
+            if any(a[0] <= cx < a[2] and a[1] <= cy < a[3] for a, _, _ in self.surfaces):
+                point = (cx, cy)
+        if is_cut:
+            if on_desktop:
+                positions = self._free_positions_near(on_desktop, *point, exclude=on_desktop) if point else {}
+                self._move_icons(on_desktop, None, positions=positions)
+            ext_ok = True
+            if external:
+                ext_ok, fresh = self._transfer_to_root(external, root, copy=False)
+                positions = self._free_positions_near(fresh, *point) if (point and fresh) else {}
+                if fresh and positions:
+                    self._move_icons(fresh, None, positions=positions)
+                elif fresh:
+                    self.desktop_selection = set(fresh)
+                    self.focus = ("file", fresh[0])
+                    self._draw_desktop()
+                else:
+                    self._draw_desktop()
+                if self.group:
+                    self._refresh_panel()
+            if ext_ok:
+                clear_clipboard()
+        else:
+            _, fresh = self._transfer_to_root(paths, root, copy=True)
+            if fresh:
+                positions = self._free_positions_near(fresh, *point) if point else {}
+                if positions:
+                    self._move_icons(fresh, None, positions=positions)
+                else:
+                    self.desktop_selection = set(fresh)
+                    self.focus = ("file", fresh[0])
+                    self._draw_desktop()
+            else:
+                self._draw_desktop()
+            if self.group:
+                self._refresh_panel()
+        self._schedule_close()
+
+    def _move_to_group(self, paths, group_id, source=None):
+        if not group_id or group_id == OVERFLOW or not self._get_group(group_id):
+            return
+        on_desktop = [p for p in paths if file_key(p) in self.entries]
+        external = [p for p in paths if file_key(p) not in self.entries]
+        if on_desktop:
+            self._move_icons(on_desktop, group_id, source=source)
+        if external:
+            root = self._drop_root()
+            if root:
+                _, fresh = self._transfer_to_root(external, root, copy=False)
+                if fresh:
+                    self._move_icons(fresh, group_id)
+                else:
+                    self._draw_desktop()
+                    if self.group:
+                        self._refresh_panel()
+        self._schedule_close()
+
+    def _move_to_new_group(self, paths, x, y, source=None):
+        on_desktop = [p for p in paths if file_key(p) in self.entries]
+        external = [p for p in paths if file_key(p) not in self.entries]
+        members = list(on_desktop)
+        if external:
+            root = self._drop_root()
+            if root:
+                _, fresh = self._transfer_to_root(external, root, copy=False)
+                members.extend(fresh)
+        members = tuple(dict.fromkeys(m for m in members if file_key(m) in self.entries))
+        if not members:
+            return
+        cell = next((c for c in self.cells if c[:2] == ("file", members[0])), None)
+        pos = list(cell[2:]) if cell else None
+        if pos is None:
+            positions = self._free_positions_near([members[0]], x, y)
+            pos = positions.get(file_key(members[0])) or self._fit(x-self.cell_w//2, y-self.cell_h//2, x, y)
+        if pos is None:
+            return
+        group = {"id": uuid.uuid4().hex, "name": "Nuevo grupo", "view": "grid", "pos": pos, "items": []}
+        if self.group:
+            self.close_panel(immediate=True)
+        self._move_icons(members, group["id"], source=source, new_group=group)
+        self.root.after_idle(self._edit_group, group["id"])
+
+    def _move_to_desktop(self, paths, source=None):
+        on_desktop = [p for p in paths if file_key(p) in self.entries]
+        external = [p for p in paths if file_key(p) not in self.entries]
+        if on_desktop:
+            self._move_icons(on_desktop, None, source=source)
+        if external:
+            root = self._drop_root()
+            if root:
+                self._transfer_files(external, root, copy=False)
+
+    def _move_to_folder_dialog(self, paths, copy=False):
+        initial = self.folder or os.path.dirname(paths[0]) if paths else self._drop_root()
+        was_open, self.menu_open = self.menu_open, True
+        try:
+            destination = filedialog.askdirectory(
+                parent=self.root,
+                title="Copiar a carpeta" if copy else "Mover a carpeta",
+                initialdir=initial,
+                mustexist=True,
+            )
+        finally:
+            self.menu_open = was_open
+        if destination:
+            self._transfer_files(paths, destination, copy=copy)
+        else:
+            self._schedule_close()
+
+    def _populate_move_submenu(self, move_menu, paths, x, y, source=None):
+        move_menu.add_header("Grupos")
+        targets = [g for g in self.groups if g["id"] != source]
+        for g in targets:
+            label = g.get("name") or "Grupo sin nombre"
+            move_menu.add_command(label, lambda gid=g["id"]: self._move_to_group(paths, gid, source=source))
+        move_menu.add_command("Nuevo grupo…", lambda: self._move_to_new_group(paths, x, y, source=source))
+        if source or self.folder:
+            move_menu.add_command("Escritorio", lambda: self._move_to_desktop(paths, source=source))
+        move_menu.add_separator()
+        move_menu.add_command("Elegir carpeta…", lambda: self._move_to_folder_dialog(paths, copy=False))
+        move_menu.add_command("Copiar a carpeta…", lambda: self._move_to_folder_dialog(paths, copy=True))
 
     def _release(self, event, panel):
         if self.lasso:
@@ -1633,9 +2643,15 @@ class DesktopFolderGroups:
         drag, self.drag = self.drag, None
         toggle, self.toggle_on_release = self.toggle_on_release, None
         pressed, self.press = self.press, None
+        label_pressed, self.label_press = self.label_press, None
         collapse, self.collapse_on_release = self.collapse_on_release, False
         if drag:
             event.widget.configure(cursor="")
+            if drag[0] == "panel_group":
+                event.widget.grab_release()
+                self._finish_panel_group_drag(drag[1], event.x_root, event.y_root)
+                self._schedule_close()
+                return
             old, self.drop_target = self.drop_target, None
             self._paint_tile(old)
             self._drop(drag, event.x_root, event.y_root)
@@ -1646,33 +2662,58 @@ class DesktopFolderGroups:
                 self._select_index(self.items.index(item[1]), toggle=True)
             elif not from_panel:
                 self._focus_tile(item, toggle=True)
-        elif collapse and pressed:
-            path = pressed[0][1]
-            if panel and path in self.items:
-                self._select_index(self.items.index(path))
-            elif not panel:
-                self._focus_tile(("file", path))
-        elif panel and pressed and 0 <= event.y < HEADER_HEIGHT and pressed[0][1] == self.group:
-            if pressed[0][0] == "view" and event.x >= self.panel_w-80:
-                self._view_menu(event.x_root, event.y_root)
-            elif pressed[0][0] == "back" and event.x < self.panel_w-80:
-                self._go_back()
-        elif pressed and pressed[0][0] == "group":
-            self.open_panel(pressed[0][1], focus=True)
+        else:
+            if label_pressed and not collapse:
+                in_panel_press, target_info = label_pressed
+                if in_panel_press:
+                    if target_info[0] == "group" and not self.folder and self.group == target_info[1] and self._in_panel_title(event.x, event.y):
+                        self._edit_group(self.group)
+                        return
+                    if target_info[0] == "file":
+                        _, path, row = target_info
+                        if 0 <= row < len(self.items) and self.items[row] == path and self._panel_item_available(path) and self._in_panel_label(row, event.x, event.y):
+                            self._rename_path(path)
+                            return
+                else:
+                    kind, key = target_info
+                    if self._in_desktop_label(target_info, event.x_root, event.y_root):
+                        self._cancel("hover_job")
+                        if kind == "file" and file_key(key) in self.entries:
+                            self._rename_path(key)
+                            return
+                        if kind == "group" and key != OVERFLOW:
+                            self._edit_group(key)
+                            return
+            if collapse and pressed:
+                path = pressed[0][1]
+                if panel and path in self.items:
+                    self._select_index(self.items.index(path))
+                elif not panel:
+                    self._focus_tile(("file", path))
+            elif panel and pressed and 0 <= event.y < HEADER_HEIGHT and pressed[0][1] == self.group:
+                if pressed[0][0] == "view" and event.x >= self.panel_w-80:
+                    self._view_menu(event.x_root, event.y_root)
+                elif pressed[0][0] == "back" and event.x < self.panel_w-80:
+                    self._go_back()
+            elif pressed and pressed[0][0] == "group":
+                self.open_panel(pressed[0][1], focus=True)
 
     def _drop_zone(self, x, y):
         hit_window = win32gui.WindowFromPoint((x, y))
         hwnd = win32gui.GetAncestor(hit_window, 2) if hit_window else 0
-        if self.group and self.panel and hwnd == self._hwnd(self.panel):
+        if self.group and self.panel_hwnd and hwnd == self.panel_hwnd and win32gui.IsWindowVisible(self.panel_hwnd):
             return "panel"
         for key, item in self.group_backgrounds.items():
             if hwnd == item["hwnd"]:
                 return "panel" if key == "__panel" else "desktop"
+        for item in self.tile_overlays.values():
+            if hwnd == item["hwnd"]:
+                return "desktop"
         for (left, top, right, bottom), window, _ in self.surfaces + self.front_surfaces + self.selection_surfaces:
             if left <= x < right and top <= y < bottom:
                 area = (left, top, right, bottom)
                 hits = [self.hit_windows.get((area, front)) for front in (False, True)]
-                if (hwnd == self._hwnd(window) or any(hit and hwnd == self._hwnd(hit) for hit in hits)
+                if (hwnd == getattr(window, "_top_hwnd", 0) or any(hit and hwnd == getattr(hit, "_top_hwnd", 0) for hit in hits)
                         or (hwnd and win32gui.GetClassName(hwnd) in ("Progman", "WorkerW"))):
                     return "desktop"
         return None
@@ -1819,6 +2860,34 @@ class DesktopFolderGroups:
         xs = self._grid_columns(area)
         return ((x, y) for x in xs for y in range(top, bottom-self.cell_h+1, self.step_y))
 
+    def _refresh_desktop(self):
+        if getattr(self, "rename_state", None):
+            return "break"
+        self.icon_generation += 1
+        self.icons.clear()
+        self._tile_stamp_cache.clear()
+        self.missing_since.clear()
+        self.recheck_desktop_at = 0.0
+        self.z_order.clear()
+        try:
+            self.roots = desktop_roots()
+        except Exception:
+            pass
+        self._read_desktop(initial=True)
+        self._apply_pending_drop()
+        if self.surfaces:
+            areas = self._monitor_areas()
+            if areas != tuple(area for area, _, _ in self.surfaces):
+                self.close_panel(immediate=True)
+                self._build_surfaces(areas)
+            else:
+                self._draw_desktop()
+        if self.group:
+            self._refresh_panel()
+        if self.surfaces and not self.menu_open:
+            self._sync_z_order()
+        return "break"
+
     def _set_desktop_option(self, key, value):
         if self._save(self.groups, self.positions, **{key: value}):
             self.z_order.clear()
@@ -1937,6 +3006,9 @@ class DesktopFolderGroups:
             self._schedule_close()
 
     def _add_desktop_options(self, menu, tokens=()):
+        if menu.items:
+            menu.add_separator()
+        menu.add_command("Actualizar escritorio\tF5", self._refresh_desktop)
         menu.add_command("Alinear iconos a la cuadrícula",
                          lambda: self._set_desktop_option("align_to_grid", not self.config.get_widget(KEY, "align_to_grid", False)),
                          checked=bool(self.config.get_widget(KEY, "align_to_grid", False)))
@@ -1953,25 +3025,43 @@ class DesktopFolderGroups:
         return (anchor, *(path for path in ordered if path != anchor and path in selection))
 
     def _move_icons(self, paths, target, positions=None, source=None, new_group=None):
-        moving = {file_key(path): path for path in paths}
+        moving = {file_key(path): self.entries.get(file_key(path), path) for path in paths}
         if target:
             destination = new_group or self._get_group(target)
             if not destination:
                 return
+            dest_counts = {}
             for item in destination["items"]:
-                if self._matches(item):
-                    moving.pop(file_key(item["path"]), None)
+                k = file_key(item["path"])
+                dest_counts[k] = dest_counts.get(k, 0) + 1
+            other_keys = {
+                file_key(item["path"])
+                for g in self.groups
+                if g["id"] != target
+                for item in g["items"]
+            }
+            for item in destination["items"]:
+                k = file_key(item["path"])
+                if k in moving and dest_counts.get(k, 0) == 1 and k not in other_keys and self._matches(item):
+                    moving.pop(k, None)
         if not moving:
             return
-        existing = {file_key(item["path"]): item for group in self.groups for item in group["items"]
-                    if file_key(item["path"]) in moving and self._matches(item)}
         groups = []
         for group in (self.groups + [new_group] if new_group else self.groups):
-            items = [item for item in group["items"] if file_key(item["path"]) not in moving
-                     or not (group["id"] == source or (source is None and self._matches(item)))]
+            seen = set()
+            items = []
+            for item in group["items"]:
+                k = file_key(item["path"])
+                if k in moving or k in seen:
+                    continue
+                seen.add(k)
+                items.append(item)
             if group["id"] == target:
-                items.extend(existing.get(key) or {"path": path, "id": file_identity(path)}
-                             for key, path in moving.items())
+                for key, path in moving.items():
+                    if key not in seen:
+                        seen.add(key)
+                        item_id = self._identity_for(key) if key in self.entries else file_identity(path)
+                        items.append({"path": path, "id": item_id})
             groups.append({**group, "items": items})
         updated_positions = {**self.positions, **(positions or {})}
         old_metrics = self.icon_metrics
@@ -1995,11 +3085,16 @@ class DesktopFolderGroups:
             self._set_icon_metrics(*old_metrics)
 
     def _activate_at(self, event, panel):
+        self.label_press = None
         count = len(self.panel_selection) if panel else len(self.desktop_selection)+len(self.object_selection)
         if event.state & CTRL_MASK or count > 1:
             self._press(event, panel)
             return "break"
         if panel:
+            if event.y < HEADER_HEIGHT:
+                if event.x < self.panel_w-80 and not self.folder and self.group and self.group != OVERFLOW:
+                    self._edit_group(self.group)
+                return "break"
             row = self._row_at(event.x, event.y)
             if row >= 0 and self._panel_item_available(self.items[row]):
                 self._open_item(self.items[row], browse=True)
@@ -2055,8 +3150,17 @@ class DesktopFolderGroups:
             return "break"
         if self.drag and self.drag[0] == "file":
             return "break"
+        if self.drag and self.drag[0] == "panel_group":
+            self.press = self.drag = None
+            event.widget.grab_release()
+            event.widget.configure(cursor="")
+            self.panel_bounds = None
+            if self.group:
+                self._layout_panel()
+            return "break"
         self.press = self.drag = None
         self.collapse_on_release = False
+        self.label_press = None
         if not self.panel or event.widget != self.rows:
             self._focus_tile(None)
         old, self.drop_target = self.drop_target, None
@@ -2164,6 +3268,8 @@ class DesktopFolderGroups:
                 path = self.items[self.selected_row]
                 if self._panel_item_available(path):
                     self._rename_path(path)
+            elif not self.folder and self.group and self.group != OVERFLOW:
+                self._edit_group(self.group)
         elif self.focus:
             kind, key = self.focus
             if kind == "file":
@@ -2176,7 +3282,7 @@ class DesktopFolderGroups:
         self._start_rename("file", path)
 
     def _start_rename(self, kind, key):
-        self._finish_rename(commit=False)
+        self._finish_rename(commit=True)
         self._end_lasso(cancel=True)
         self._cancel("leave_job")
         self._cancel("hover_job")
@@ -2186,10 +3292,13 @@ class DesktopFolderGroups:
             if not group or key == OVERFLOW:
                 self.rename_target = None
                 return
-            self.close_panel(immediate=True)
-            self._draw_desktop()
             initial, suffix, identity = group["name"], "", None
-            label = self.desktop_labels.get((kind, key))
+            if self.group == key and self.panel and self.panel.state() != "withdrawn" and not self.closing:
+                label = (self.rows, 12, 8, max(120, self.panel_w-94), HEADER_HEIGHT-16, self.header_font)
+            else:
+                self.close_panel(immediate=True)
+                self._draw_desktop()
+                label = self.desktop_labels.get((kind, key))
         else:
             initial = self._display_name(key)
             hidden = not self.config.get_widget(KEY, "show_extensions", True) and not os.path.isdir(key)
@@ -2360,7 +3469,7 @@ class DesktopFolderGroups:
         self._cancel("hover_job")
         row = self._row_at(event.x, event.y) if panel else -1
         cell = self._hit(event.x_root, event.y_root) if not panel else None
-        event.widget.focus_set()
+        event.widget.focus_force()
         if row >= 0:
             self._select_index(row, keep=True)
         elif cell:
@@ -2372,6 +3481,9 @@ class DesktopFolderGroups:
                                     desktop_options=True, aligned=bool(self.config.get_widget(KEY, "align_to_grid", False)))
                 if action == "align":
                     self._set_desktop_option("align_to_grid", not self.config.get_widget(KEY, "align_to_grid", False))
+                elif action == "refresh":
+                    self._refresh_desktop()
+                    return
                 elif action in ("front", "back"):
                     self._set_item_layer((file_key(RECYCLE_BIN),), action)
                 self.icon_generation += 1
@@ -2387,7 +3499,7 @@ class DesktopFolderGroups:
         paths = self._selected_paths(path, panel) if path else ()
         available = bool(paths) and all(self._panel_item_available(p) if panel else file_key(p) in self.entries for p in paths)
         source = self.group if panel and not self.folder and self.group != OVERFLOW else None
-        if available:
+        if available and (event.state & 1):
             self.menu_open = True
             try:
                 action = shell_menu(self._hwnd(event.widget.winfo_toplevel()), paths, event.x_root, event.y_root,
@@ -2402,6 +3514,8 @@ class DesktopFolderGroups:
                     self._compress(paths)
                 elif action == "align":
                     self._set_desktop_option("align_to_grid", not self.config.get_widget(KEY, "align_to_grid", False))
+                elif action == "refresh":
+                    self._refresh_desktop()
                 elif action in ("front", "back"):
                     self._set_item_layer(tuple(file_key(p) for p in paths), action)
                 elif action == "icon":
@@ -2429,7 +3543,21 @@ class DesktopFolderGroups:
                         menu.add_command("Abrir con…", lambda: self._file_action("open_with", paths, event.widget.winfo_toplevel()))
                         menu.add_command("Elegir aplicación predeterminada…",
                                          lambda: self._file_action("default_application", paths, event.widget.winfo_toplevel()))
-                    menu.add_command("Renombrar", lambda: self._rename_path(path))
+                    menu.add_separator()
+                menu.add_command("Cortar\tCtrl+X", lambda: self._set_clipboard(paths, cut=True))
+                menu.add_command("Copiar\tCtrl+C", lambda: self._set_clipboard(paths, cut=False))
+                if has_clipboard_files():
+                    dest_folder = folder_target(path) if len(paths) == 1 else None
+                    if dest_folder:
+                        menu.add_command("Pegar\tCtrl+V", lambda d=dest_folder: self._paste_files("folder", d))
+                    elif panel:
+                        menu.add_command("Pegar\tCtrl+V", lambda: self._paste_at_context(True))
+                    else:
+                        menu.add_command("Pegar\tCtrl+V", lambda x=event.x_root, y=event.y_root: self._paste_files("desktop", drop_point=(x, y)))
+                self._populate_move_submenu(menu.add_section("Mover a"), paths, event.x_root, event.y_root, source=source)
+                menu.add_separator()
+                if len(paths) == 1:
+                    menu.add_command("Renombrar\tF2", lambda: self._rename_path(path))
                     menu.add_command("Cambiar icono…", lambda: self._change_icon(path))
                     menu.add_command("Restaurar icono o miniatura", lambda: self._change_icon(path, reset=True))
                 menu.add_command("Mostrar en el Explorador", lambda: show_in_explorer(paths))
@@ -2438,24 +3566,51 @@ class DesktopFolderGroups:
                                      lambda: self._file_action("shortcut_location", paths, event.widget.winfo_toplevel()))
                 menu.add_command("Propiedades", lambda: self._file_action("properties", paths, event.widget.winfo_toplevel()))
                 menu.add_command("Comprimir a ZIP…", lambda: self._compress(paths))
-                menu.add_command("Eliminar…", lambda: self._delete_paths(paths), danger=True)
             if source:
                 menu.add_command("Sacar del grupo", lambda: self._move_icons(paths, None, source=source))
+            if available:
+                menu.add_separator()
+                menu.add_command("Eliminar…\tSupr", lambda: self._delete_paths(paths), danger=True)
+        elif panel and self.folder:
+            if has_clipboard_files():
+                menu.add_command("Pegar\tCtrl+V", lambda folder=self.folder: self._paste_files("folder", folder))
+                menu.add_separator()
         else:
             group_id = cell[1] if cell and cell[0] == "group" else self.group
             if group_id:
+                group = self._get_group(group_id)
+                members = tuple(item["path"] for item in group["items"] if self._matches(item)) if group else ()
+                if has_clipboard_files() and group_id != OVERFLOW:
+                    menu.add_command("Pegar\tCtrl+V", lambda gid=group_id: self._paste_files("group", gid))
+                if members:
+                    if group_id != OVERFLOW:
+                        menu.add_command("Cortar elementos\tCtrl+X", lambda m=members: self._set_clipboard(m, cut=True))
+                    menu.add_command("Copiar elementos\tCtrl+C", lambda m=members: self._set_clipboard(m, cut=False))
+                    self._populate_move_submenu(menu.add_section("Mover elementos a"), members, event.x_root, event.y_root,
+                                                source=group_id if group_id != OVERFLOW else None)
+                if (has_clipboard_files() and group_id != OVERFLOW) or members:
+                    menu.add_separator()
                 expanded = self.expanded_group == group_id
                 menu.add_command("Contraer grupo" if expanded else "Expandir grupo",
                                  (lambda: self.close_panel()) if expanded else (lambda: self.open_panel(group_id, focus=True)))
                 self._add_view_options(menu.add_section("Vista del grupo"), group_id)
                 self._add_group_appearance_options(menu, group_id)
+                if panel and len(self.groups) > 1:
+                    switch_menu = menu.add_section("Cambiar a grupo")
+                    for g in self.groups:
+                        switch_menu.add_command(
+                            g.get("name") or "Grupo sin nombre",
+                            lambda gid=g["id"]: self.open_panel(gid, focus=True),
+                            checked=(g["id"] == group_id),
+                        )
+            elif has_clipboard_files():
+                menu.add_command("Pegar\tCtrl+V", lambda x=event.x_root, y=event.y_root: self._paste_files("desktop", drop_point=(x, y)))
+                menu.add_separator()
             if group_id and group_id != OVERFLOW:
                 menu.add_command("Renombrar", lambda: self._edit_group(group_id))
                 menu.add_command("Cambiar icono…", lambda: self._change_icon("group:"+group_id))
                 menu.add_command("Restaurar icono del grupo", lambda: self._change_icon("group:"+group_id, reset=True))
                 menu.add_command("Eliminar grupo", lambda: self._edit_group(group_id, remove=True))
-                group = self._get_group(group_id)
-                members = tuple(item["path"] for item in group["items"] if self._matches(item))
                 if members:
                     menu.add_command("Comprimir a ZIP…", lambda: self._compress(members))
         tokens = tuple(file_key(p) for p in paths) if paths else (("group:"+cell[1],) if cell and cell[0] == "group" else ())
@@ -2464,10 +3619,18 @@ class DesktopFolderGroups:
             menu.show(event.x_root, event.y_root)
 
     def close(self):
+        self._cancel("external_drag_job")
+        self.external_drag = None
+        self.external_drop_highlight = None
+        self.need_schedule_close = False
+        self.pending_drop = None
+        self.missing_since.clear()
+        self.recheck_desktop_at = 0.0
         self._finish_rename(commit=False, redraw=False)
         self._end_lasso(cancel=True)
         for key in tuple(self.group_backgrounds):
             self._remove_group_background(key)
+        self._clear_tile_overlays()
         self._cancel("compress_job")
         if self.recovery:
             recovery, self.recovery = self.recovery, None
@@ -2484,6 +3647,8 @@ class DesktopFolderGroups:
         if self.panel:
             self.panel.destroy()
             self.panel = None
+        self.panel_hwnd = 0
+        self.rows_hwnd = 0
         self._clear_hit_windows()
         for _, window, _ in self.surfaces + self.front_surfaces + self.selection_surfaces:
             window.destroy()
