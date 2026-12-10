@@ -8,6 +8,7 @@ import time
 import tkinter as tk
 import uuid
 from collections import OrderedDict
+from functools import lru_cache
 from pathlib import Path
 from tkinter import colorchooser, filedialog, font as tkfont, messagebox, ttk
 
@@ -18,7 +19,7 @@ import win32file
 import win32gui
 import win32process
 import win32event
-from PIL import Image, ImageColor, ImageDraw, ImageTk
+from PIL import Image, ImageChops, ImageColor, ImageDraw, ImageFilter, ImageTk
 from pywintypes import com_error, error as Win32Error
 from win32com.server.util import wrap
 from win32com.shell import shell, shellcon
@@ -26,7 +27,7 @@ from win32com.shell import shell, shellcon
 from desktop_group_recovery import desktop_icon_window, restore_icons
 from desktop_group_shell import (
     RECYCLE_BIN, can_open_with, choose_default_application, clear_clipboard, compress_files, delete_files,
-    desktop_roots, drag_files, file_identity, file_key, folder_drop_target, folder_target, get_clipboard_files,
+    desktop_roots, drag_files, empty_recycle_bin, file_identity, file_key, folder_drop_target, folder_target, get_clipboard_files,
     has_clipboard_files, icon_bitmap, move_files, open_shortcut_location, open_with, scan_folder,
     set_clipboard_files, shell_menu, show_in_explorer, show_item_properties,
 )
@@ -642,7 +643,8 @@ class DesktopFolderGroups:
                    self.config.get_widget(KEY, "show_recycle_bin", True),
                    self.config.get_widget(KEY, "show_extensions", True),
                    self.config.get_widget(KEY, "group_background_color", "#263953"),
-                   self.config.get_widget(KEY, "group_background_opacity", 1.0))
+                   self.config.get_widget(KEY, "group_background_opacity", 1.0),
+                   self._folder_appearance())
         options_changed = options != self.desktop_options
         self.desktop_options = options
         areas = self._monitor_areas()
@@ -919,6 +921,7 @@ class DesktopFolderGroups:
         self.group_bounds.clear()
         rectangles = {}
         backgrounds = set()
+        folder_style = self._folder_appearance()[0]
         for source, key, label, pos in placed:
             x, y = pos
             token = file_key(key) if source in ("file", "system") else "group:"+key
@@ -948,12 +951,13 @@ class DesktopFolderGroups:
                 preview = [item["path"] for item in group["items"][:4] if self._matches(item)] if group else []
                 if preview:
                     padding = max(3, size//8)
-                    miniature = max(8, (size-2*padding-2)//2)
+                    miniature = max(8, (size-2*padding-2)//2) if folder_style == "classic" else max(4, round(size*.29))
                     offset = (miniature+2)//2
+                    preview_y = cy if folder_style == "classic" else cy+round(size*.08)
                     for i, path in enumerate(preview):
-                        self._draw_icon(canvas, path, miniature, cx-offset+(i%2)*(miniature+2), cy-offset+(i//2)*(miniature+2),
+                        self._draw_icon(canvas, path, miniature, cx-offset+(i%2)*(miniature+2), preview_y-offset+(i//2)*(miniature+2),
                                         self.desktop_icon_slots, self.icon_images, tags=tags)
-                else:
+                elif folder_style == "classic":
                     canvas.create_text(cx, cy, text="\uE8B7", fill="#a3ccff", font=("Segoe MDL2 Assets", -int(size*.68)), tags=tags)
             y_label = dy+8+size+self.label_gap
             self.desktop_labels[(source, key)] = (canvas, cx-(self.cell_w-12)//2, y_label,
@@ -1010,9 +1014,70 @@ class DesktopFolderGroups:
         )
         return image.resize((width, height), Image.Resampling.LANCZOS)
 
+    def _folder_appearance(self):
+        style = self.config.get_widget(KEY, "group_folder_style", "outline")
+        if style not in ("outline", "acrylic", "glass", "classic"):
+            style = "outline"
+        color = self.config.get_widget(KEY, "group_outline_color", "#7dd3fc")
+        try:
+            if len(ImageColor.getrgb(color)) != 3:
+                raise ValueError
+        except (ValueError, TypeError, AttributeError):
+            color = "#7dd3fc"
+        try:
+            opacity = max(0.0, min(1.0, float(self.config.get_widget(KEY, "group_folder_opacity", .04))))
+            width = max(.5, min(3.0, float(self.config.get_widget(KEY, "group_outline_width", 1.2))))
+        except (ValueError, TypeError, OverflowError):
+            opacity, width = .04, 1.2
+        return style, opacity, bool(self.config.get_widget(KEY, "group_outline_enabled", True)), color, width
+
+    @staticmethod
+    @lru_cache(maxsize=64)
+    def _folder_image(width, height, color, style, opacity, outlined, outline_color, outline_width):
+        scale = 3
+        w, h = width*scale, height*scale
+        mask = Image.new("L", (w, h))
+        draw = ImageDraw.Draw(mask)
+        radius = max(2, round(min(w, h)*.1))
+        if style == "classic":
+            draw.rounded_rectangle((1, 1, w-2, h-2), radius=radius*2, fill=255)
+        else:
+            draw.rounded_rectangle((w*.04, h*.20, w*.96, h*.95), radius=radius, fill=255)
+            draw.rounded_rectangle((w*.06, h*.12, w*.43, h*.34), radius=radius*.7, fill=255)
+            draw.polygon(((w*.36, h*.12), (w*.42, h*.12), (w*.52, h*.22), (w*.35, h*.28)), fill=255)
+        rgb = ImageColor.getrgb(color)
+        image = Image.new("RGBA", (w, h))
+        body = Image.new("RGBA", (w, h))
+        paint = ImageDraw.Draw(body)
+        for y in range(h):
+            fraction = y/max(1, h-1)
+            light = (.26*(1-fraction)) if style == "glass" else (.12*(1-fraction) if style == "acrylic" else 0)
+            tint = tuple(round(c+(255-c)*light) for c in rgb)
+            alpha = round(255*opacity*(.65+.35*fraction if style == "glass" else 1))
+            paint.line((0, y, w, y), fill=(*tint, alpha))
+        body.putalpha(ImageChops.multiply(body.getchannel("A"), mask))
+        image.alpha_composite(body)
+        if style in ("acrylic", "glass"):
+            pocket = Image.new("RGBA", (w, h))
+            ImageDraw.Draw(pocket).rounded_rectangle((w*.04, h*.57, w*.96, h*.95), radius=radius,
+                                                     fill=(*rgb, round(opacity*80)))
+            pocket.putalpha(ImageChops.multiply(pocket.getchannel("A"), mask))
+            image.alpha_composite(pocket)
+        if outlined:
+            stroke = max(1, round(outline_width*scale))
+            edge = ImageChops.subtract(mask, mask.filter(ImageFilter.MinFilter(stroke*2+1)))
+            border = Image.new("RGBA", (w, h), ImageColor.getrgb(outline_color))
+            border.putalpha(edge)
+            image.alpha_composite(border)
+            if style != "classic":
+                ImageDraw.Draw(image).line((w*.10, h*.58, w*.90, h*.58),
+                                          fill=(*ImageColor.getrgb(outline_color), 130), width=max(1, stroke//2))
+        return image.resize((width, height), Image.Resampling.LANCZOS)
+
     def _update_group_background(self, key, group, x, y, width, height, layer):
         color, opacity = self._group_style(group)
-        signature = (int(x), int(y), width, height, color, opacity)
+        folder_style = self._folder_appearance() if key != "__panel" else None
+        signature = (int(x), int(y), width, height, color, opacity, folder_style)
         item = self.group_backgrounds.get(key)
         if item is None:
             hwnd = win32gui.CreateWindowEx(
@@ -1023,7 +1088,10 @@ class DesktopFolderGroups:
             item = self.group_backgrounds[key] = {"hwnd": hwnd, "signature": None, "layer": layer, "visible": False}
         item["layer"] = layer
         if item["signature"] != signature:
-            image = self._group_background_image(width, height, color, opacity)
+            if folder_style is None:
+                image = self._group_background_image(width, height, color, opacity)
+            else:
+                image = self._folder_image(width, height, color, *folder_style)
             if not update_layered_pil(item["hwnd"], int(x), int(y), image):
                 raise OSError("No se pudo dibujar el fondo del grupo.")
             item["signature"] = signature
@@ -1051,7 +1119,8 @@ class DesktopFolderGroups:
         self._schedule_tile_highlights()
 
     def _tile_stamp(self, width, height, kind):
-        cache_key = (width, height, kind)
+        outlined = kind != "selected_group" or self._folder_appearance()[2]
+        cache_key = (width, height, kind, outlined)
         stamp = self._tile_stamp_cache.get(cache_key)
         if stamp is not None:
             return stamp
@@ -1070,7 +1139,7 @@ class DesktopFolderGroups:
             (half, half, width*scale-1-half, height*scale-1-half),
             radius=radius*scale,
             fill=fill,
-            outline=outline,
+            outline=outline if outlined else None,
             width=scale,
         )
         stamp = image.resize((width, height), Image.Resampling.LANCZOS)
@@ -1126,7 +1195,7 @@ class DesktopFolderGroups:
             max_r = max(e[0]+e[2] for e in entries)
             max_b = max(e[1]+e[3] for e in entries)
             bw, bh = max_r-min_x, max_b-min_y
-            signature = (min_x, min_y, bw, bh, tuple(entries))
+            signature = (min_x, min_y, bw, bh, tuple(entries), self._folder_appearance()[2])
             layer = 2.85 if overlay_key[1] else 0.85
             if overlay is None:
                 hwnd = win32gui.CreateWindowEx(
@@ -3016,6 +3085,16 @@ class DesktopFolderGroups:
                          lambda: self._set_item_layer(tokens, "front") if tokens else self._set_desktop_option("icon_layer", "front"))
         menu.add_command("Enviar iconos detrás de los widgets",
                          lambda: self._set_item_layer(tokens, "back") if tokens else self._set_desktop_option("icon_layer", "back"))
+        menu.add_separator()
+        menu.add_command("Cambiar fondo de escritorio…", self._open_wallpaper_settings)
+
+    def _open_wallpaper_settings(self):
+        import settings_server
+
+        try:
+            settings_server.open_settings_ui(self.config, tk_root=self.root, section="desktop_wallpaper")
+        except Exception as exc:
+            messagebox.showerror("Fondo de escritorio", str(exc), parent=self.root)
 
     def _selected_paths(self, anchor, panel):
         selection = self.panel_selection if panel else self.desktop_selection
@@ -3448,6 +3527,9 @@ class DesktopFolderGroups:
             owner = self._hwnd(parent)
             if action == "properties":
                 show_item_properties(owner, paths)
+            elif action == "empty_recycle_bin":
+                empty_recycle_bin(owner)
+                self._refresh_desktop()
             elif action == "open_with":
                 open_with(owner, paths[0])
             elif action == "shortcut_location":
@@ -3474,27 +3556,38 @@ class DesktopFolderGroups:
             self._select_index(row, keep=True)
         elif cell:
             self._focus_tile(cell[:2], keep=True)
-        if cell and cell[0] == "system":
+        recycle_bin = cell and cell[:2] == ("system", RECYCLE_BIN)
+        if recycle_bin and (event.state & 1):
             self.menu_open = True
             try:
                 action = shell_menu(self._hwnd(event.widget.winfo_toplevel()), (RECYCLE_BIN,), event.x_root, event.y_root,
-                                    desktop_options=True, aligned=bool(self.config.get_widget(KEY, "align_to_grid", False)))
+                                    extended=True, desktop_options=True,
+                                    aligned=bool(self.config.get_widget(KEY, "align_to_grid", False)))
                 if action == "align":
                     self._set_desktop_option("align_to_grid", not self.config.get_widget(KEY, "align_to_grid", False))
                 elif action == "refresh":
                     self._refresh_desktop()
-                    return
+                    return "break"
                 elif action in ("front", "back"):
                     self._set_item_layer((file_key(RECYCLE_BIN),), action)
                 self.icon_generation += 1
                 self.icons.clear()
                 self._draw_desktop()
+                return "break"
             except (OSError, Win32Error, com_error) as exc:
-                messagebox.showerror("Papelera", str(exc), parent=self.root)
+                print(f"[DesktopGroups] Menú de la Papelera: {exc}")
             finally:
                 self.menu_open = False
                 self._schedule_close()
-            return
+        if recycle_bin:
+            parent = event.widget.winfo_toplevel()
+            menu = CustomMenu(parent)
+            menu.add_command("Abrir", lambda: self._open_item(RECYCLE_BIN))
+            menu.add_command("Vaciar Papelera…", lambda: self._file_action("empty_recycle_bin", (RECYCLE_BIN,), parent), danger=True)
+            menu.add_command("Propiedades", lambda: self._file_action("properties", (RECYCLE_BIN,), parent))
+            self._add_desktop_options(menu, (file_key(RECYCLE_BIN),))
+            menu.show(event.x_root, event.y_root)
+            return "break"
         path = self.items[row] if row >= 0 else (cell[1] if cell and cell[0] == "file" else None)
         paths = self._selected_paths(path, panel) if path else ()
         available = bool(paths) and all(self._panel_item_available(p) if panel else file_key(p) in self.entries for p in paths)

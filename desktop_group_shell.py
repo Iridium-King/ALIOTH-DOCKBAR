@@ -332,7 +332,11 @@ def show_item_properties(owner, paths):
     pythoncom.CoInitialize()
     context = None
     try:
-        if len(paths) == 1:
+        if paths == (RECYCLE_BIN,):
+            pidl = shell.SHGetSpecialFolderLocation(owner, shellcon.CSIDL_BITBUCKET)
+            shell.ShellExecuteEx(hwnd=owner, fMask=shellcon.SEE_MASK_INVOKEIDLIST,
+                                 lpVerb="properties", lpIDList=pidl, nShow=win32con.SW_SHOWNORMAL)
+        elif len(paths) == 1:
             shell.ShellExecuteEx(hwnd=owner, fMask=shellcon.SEE_MASK_INVOKEIDLIST, lpVerb="properties",
                                  lpFile=paths[0], nShow=win32con.SW_SHOWNORMAL)
         elif paths:
@@ -499,6 +503,14 @@ def _command_verb(context, command):
         return ""
 
 
+def empty_recycle_bin(owner):
+    try:
+        shell.SHEmptyRecycleBin(owner, None, 0)
+    except pythoncom.com_error as exc:
+        if exc.hresult & 0xffff != winerror.ERROR_CANCELLED:
+            raise
+
+
 def recycle_bin_menu(owner, x, y, desktop_options=False, aligned=False):
     menu = win32gui.CreatePopupMenu()
     try:
@@ -523,15 +535,9 @@ def recycle_bin_menu(owner, x, y, desktop_options=False, aligned=False):
             shell.ShellExecuteEx(hwnd=owner, lpVerb="open", lpFile="shell:RecycleBinFolder",
                                  nShow=win32con.SW_SHOWNORMAL)
         elif command == 2:
-            try:
-                shell.SHEmptyRecycleBin(owner, None, 0)
-            except pythoncom.com_error as exc:
-                if exc.hresult & 0xffff != winerror.ERROR_CANCELLED:
-                    raise
+            empty_recycle_bin(owner)
         elif command == 3:
-            pidl = shell.SHGetSpecialFolderLocation(owner, shellcon.CSIDL_BITBUCKET)
-            shell.ShellExecuteEx(hwnd=owner, fMask=shellcon.SEE_MASK_INVOKEIDLIST,
-                                 lpVerb="properties", lpIDList=pidl, nShow=win32con.SW_SHOWNORMAL)
+            show_item_properties(owner, RECYCLE_BIN)
         elif command in (5, 6, 7, 15):
             return {5: "align", 6: "front", 7: "back", 15: "refresh"}[command]
         return "invoked" if command else None

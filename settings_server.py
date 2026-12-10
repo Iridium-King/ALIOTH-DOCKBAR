@@ -1244,7 +1244,7 @@ def start_server(config_mgr, on_applied=None, tk_root=None, on_reveal=None, on_o
         raise
 
 
-def open_settings_ui(config_mgr, on_applied=None, tk_root=None, pick_icon_id=None, child_id=None):
+def open_settings_ui(config_mgr, on_applied=None, tk_root=None, pick_icon_id=None, child_id=None, section=None):
     """Closes any previously open Alioth HTML panel and launches a fresh Edge/Chrome app-mode panel."""
     global _last_panel_open_ts
     start_server(config_mgr, on_applied, tk_root=tk_root)
@@ -1258,6 +1258,8 @@ def open_settings_ui(config_mgr, on_applied=None, tk_root=None, pick_icon_id=Non
         time.sleep(0.08)
 
     params = [("panel_token", panel_token)]
+    if section:
+        params.append(("section", str(section)))
     if pick_icon_id:
         params.append(("pick_icon_id", str(pick_icon_id)))
         if child_id:

@@ -1,0 +1,141 @@
+const fs = require('node:fs');
+const path = require('node:path');
+const vm = require('node:vm');
+const assert = require('node:assert/strict');
+const test = require('node:test');
+
+const html = fs.readFileSync(path.join(__dirname, '..', 'settings.html'), 'utf8');
+const source = html.slice(html.indexOf("    let _groupFolderStyle ="), html.indexOf('    function updateLabel('));
+
+function classList() {
+  const values = new Set();
+  return {
+    add(...items) { items.forEach(item => values.add(item)); },
+    remove(...items) { items.forEach(item => values.delete(item)); },
+    contains(item) { return values.has(item); },
+    toggle(item, enabled) { if (enabled) values.add(item); else values.delete(item); }
+  };
+}
+
+function context() {
+  const elements = new Map();
+  const element = id => {
+    if (!elements.has(id)) elements.set(id, {value:'', checked:false, hidden:false, classList:classList()});
+    return elements.get(id);
+  };
+  element('w_dg_folder_transparency').value = '96';
+  element('w_dg_outline_enabled').checked = true;
+  element('w_dg_outline_color').value = '#7dd3fc';
+  element('w_dg_outline_width').value = '1.2';
+  element('w_dg_group_bg').value = '#263953';
+  const paint = new Proxy({}, {get(target, key) { return target[key] ?? (() => {}); }});
+  paint.createLinearGradient = () => ({addColorStop() {}});
+  element('dg-folder-preview').getContext = () => paint;
+  const styles = ['outline','acrylic','glass','classic'].map(style => ({dataset:{folderStyle:style}, setAttribute() {}}));
+  const card = text => ({textContent:text, dataset:{}, hidden:false, parentElement:{closest:() => null}});
+  const desktop = [card('Carpetas de los grupos contorno acrílico transparencia'), card('Fondo de escritorio imagen color sólido degradado')];
+  const widgets = [card('Reloj y fecha formato de hora')];
+  const tabs = [
+    {id:'tab-desktop', classList:classList(), querySelectorAll:() => desktop},
+    {id:'tab-widgets', classList:classList(), querySelectorAll:() => widgets}
+  ];
+  tabs.forEach(tab => elements.set(tab.id, tab));
+  const buttons = tabs.map(() => ({classList:classList()}));
+  const body = {classList:classList()};
+  const scroll = {scrollTop:200};
+  const saved = [];
+  const document = {
+    body,
+    getElementById:element,
+    querySelector(selector) {
+      if (selector === '.scroll-area') return scroll;
+      return buttons[tabs.findIndex(tab => selector.includes(tab.id.slice(4)))];
+    },
+    querySelectorAll(selector) {
+      return selector === '.tab-content' ? tabs : selector === '.tab-btn' ? buttons : styles;
+    }
+  };
+  const ctx = vm.createContext({document, updateWidget:async (id, settings) => saved.push({id, settings}), runAppSearch() {}});
+  vm.runInContext('let _appSearchLoadedOnce = true;', ctx);
+  vm.runInContext(source, ctx);
+  return {ctx, element, saved, desktop, widgets, tabs, body, scroll};
+}
+
+test('folder settings save in order and retain a disabled outline', async () => {
+  const {ctx, element, saved} = context();
+  vm.runInContext("setGroupFolderStyle('acrylic')", ctx);
+  element('w_dg_folder_transparency').value = '100';
+  element('w_dg_outline_enabled').checked = false;
+  await vm.runInContext('saveGroupFolderAppearance()', ctx);
+  assert.equal(saved.length, 2);
+  assert.equal(saved[0].settings.group_folder_style, 'acrylic');
+  assert.ok(Math.abs(saved[0].settings.group_folder_opacity-.04) < .00001);
+  assert.equal(saved[1].settings.group_folder_opacity, 0);
+  assert.equal(saved[1].settings.group_outline_enabled, false);
+  assert.equal(element('w_dg_outline_color').disabled, true);
+  assert.equal(element('w_dg_outline_width').disabled, true);
+});
+
+test('search finds accented settings across categories and clearing restores cards', () => {
+  const {ctx, desktop, widgets, tabs, body, scroll} = context();
+  vm.runInContext("filterSettings('acrilico transparencia')", ctx);
+  assert.equal(desktop[0].hidden, false);
+  assert.equal(desktop[1].hidden, true);
+  assert.equal(tabs[1].hidden, true);
+  assert.equal(body.classList.contains('settings-searching'), true);
+  assert.equal(scroll.scrollTop, 0);
+  vm.runInContext("filterSettings('degradado')", ctx);
+  assert.equal(desktop[1].hidden, false);
+  vm.runInContext("filterSettings('')", ctx);
+  assert.ok([...desktop, ...widgets].every(card => !card.hidden));
+  assert.ok(tabs.every(tab => !tab.hidden));
+  assert.equal(body.classList.contains('settings-searching'), false);
+});
+
+test('category navigation clears a global search without hiding settings', () => {
+  const {ctx, element, tabs, desktop} = context();
+  element('settings-filter').value = 'nonexistent';
+  vm.runInContext("filterSettings('nonexistent')", ctx);
+  assert.equal(element('settings-empty').hidden, false);
+  vm.runInContext("switchTab('desktop')", ctx);
+  assert.equal(element('settings-filter').value, '');
+  assert.equal(element('settings-empty').hidden, true);
+  assert.equal(tabs[0].classList.contains('active'), true);
+  assert.ok(desktop.every(card => !card.hidden));
+});
+
+test('section shortcuts use the heading without action buttons or pin labels', () => {
+  const label = {textContent:'Accesos en tu Dockbar'};
+  const header = {textContent:'Accesos en tu Dockbar Examinar Archivo Nueva Carpeta Separador Fijada'};
+  const card = {
+    parentElement:{closest:() => null},
+    querySelector(selector) {
+      return selector === ':scope > .card-title .card-head-left' ? label : header;
+    }
+  };
+  const buttons = [];
+  const jumps = {replaceChildren() {}, append(button) { buttons.push(button); }};
+  const tab = {querySelector:() => jumps, querySelectorAll:() => [card]};
+  const ctx = vm.createContext({document:{
+    querySelectorAll:() => [tab],
+    createElement:() => ({addEventListener() {}})
+  }});
+  vm.runInContext(source, ctx);
+  vm.runInContext('initSettingsNavigation()', ctx);
+  assert.equal(buttons.length, 1);
+  assert.equal(buttons[0].textContent, label.textContent);
+});
+
+test('desktop group controls and wallpaper card live in the dedicated section', () => {
+  const markup = html.slice(0, html.indexOf('<script'));
+  const desktop = markup.slice(markup.indexOf('<div id="tab-desktop"'), markup.indexOf('<!-- TAB 1: GENERAL -->'));
+  const ids = [...markup.matchAll(/\bid="([^"]+)"/g)].map(match => match[1]);
+  for (const id of ids.filter(id => id.startsWith('w_dg_'))) {
+    assert.equal(ids.filter(value => value === id).length, 1, id);
+    assert.ok(desktop.includes(`id="${id}"`), id);
+  }
+  assert.match(desktop, /data-wcard="desktop_wallpaper"/);
+  assert.match(markup, /data-tab="desktop"/);
+  assert.match(html, /get\('section'\)/);
+  for (const script of html.matchAll(/<script\b[^>]*>([\s\S]*?)<\/script>/g)) new vm.Script(script[1]);
+});

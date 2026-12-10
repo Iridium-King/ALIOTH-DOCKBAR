@@ -247,6 +247,141 @@ class DesktopGroupsReconciliationTests(unittest.TestCase):
         self.assertEqual(menu.commands[0][0], "Actualizar escritorio\tF5")
         self.assertEqual(menu.commands[0][1], ctrl._refresh_desktop)
 
+    def test_recycle_bin_right_click_shows_desktop_menu_before_any_action(self):
+        ctrl = _make_group_controller(self.desktop, [])
+        ctrl._cancel = Mock()
+        ctrl._hit = Mock(return_value=("system", dfg.RECYCLE_BIN, 20, 30))
+        ctrl._focus_tile = Mock()
+        ctrl._file_action = Mock()
+        event = SimpleNamespace(widget=Mock(), x_root=25, y_root=35, state=0)
+        with patch("custom_menu.CustomMenu") as custom, patch("desktop_folder_groups.shell_menu") as native:
+            self.assertEqual(ctrl._context(event, panel=False), "break")
+
+        native.assert_not_called()
+        menu = custom.return_value
+        menu.show.assert_called_once_with(25, 35)
+        commands = {call.args[0]: call.args[1:] for call in menu.add_command.call_args_list}
+        self.assertTrue({"Abrir", "Vaciar Papelera…", "Propiedades", "Actualizar escritorio\tF5"} <= commands.keys())
+        ctrl._file_action.assert_not_called()
+        commands["Vaciar Papelera…"][0]()
+        ctrl._file_action.assert_called_once_with("empty_recycle_bin", (dfg.RECYCLE_BIN,), event.widget.winfo_toplevel.return_value)
+
+    def test_wallpaper_menu_opens_the_wallpaper_controls(self):
+        ctrl = _make_group_controller(self.desktop, [])
+        menu = Mock(items=[])
+        ctrl._add_desktop_options(menu)
+        command = next(call for call in menu.add_command.call_args_list if call.args[0] == "Cambiar fondo de escritorio…")
+        with patch("settings_server.open_settings_ui") as open_settings:
+            command.args[1]()
+        open_settings.assert_called_once_with(ctrl.config, tk_root=ctrl.root, section="desktop_wallpaper")
+
+
+class GroupFolderAppearanceTests(unittest.TestCase):
+    def test_saved_styles_preserve_existing_group_members_and_positions(self):
+        import json
+        from config import ConfigManager
+
+        groups = [{"id": "g1", "name": "Docs", "items": [{"path": "Informe.pdf", "id": "file1"}],
+                   "background_color": "#123456"}]
+        positions = {"Informe.pdf": [50, 70]}
+        with tempfile.TemporaryDirectory(dir=Path(__file__).parent) as directory:
+            path = Path(directory)/"config.json"
+            path.write_text(json.dumps({"widgets": {"desktop_groups": {"groups": groups, "positions": positions}}}), encoding="utf-8")
+            config = ConfigManager(config_path=str(path))
+            self.assertEqual(config.get_widget("desktop_groups", "group_folder_style"), "outline")
+            config.update_widget("desktop_groups", {"group_folder_style": "acrylic", "group_folder_opacity": 0,
+                                                   "group_outline_enabled": False})
+            loaded = ConfigManager(config_path=str(path))
+            self.assertEqual(loaded.get_widget("desktop_groups", "groups"), groups)
+            self.assertEqual(loaded.get_widget("desktop_groups", "positions"), positions)
+            self.assertEqual(loaded.get_widget("desktop_groups", "group_folder_style"), "acrylic")
+            self.assertEqual(loaded.get_widget("desktop_groups", "group_folder_opacity"), 0)
+            self.assertFalse(loaded.get_widget("desktop_groups", "group_outline_enabled"))
+
+    def test_transparent_fill_keeps_outline_visible(self):
+        render = dfg.DesktopFolderGroups._folder_image
+        for size in (16, 32, 64, 96):
+            with self.subTest(size=size):
+                image = render(size, size, "#263953", "outline", 0, True, "#7dd3fc", 1.2)
+                self.assertEqual(image.mode, "RGBA")
+                self.assertEqual(image.getpixel((size//2, size//3))[3], 0)
+                self.assertGreater(image.getchannel("A").getextrema()[1], 0)
+
+    def test_no_outline_with_full_transparency_has_no_visible_background(self):
+        for style in ("outline", "acrylic", "glass", "classic"):
+            with self.subTest(style=style):
+                image = dfg.DesktopFolderGroups._folder_image(64, 64, "#263953", style, 0, False, "#ff0000", 1)
+                self.assertIsNone(image.getbbox())
+
+    def test_opaque_folder_can_disable_outline_in_every_style(self):
+        for style in ("outline", "acrylic", "glass", "classic"):
+            with self.subTest(style=style):
+                off = dfg.DesktopFolderGroups._folder_image(96, 96, "#263953", style, .8, False, "#ff0000", 1.2)
+                on = dfg.DesktopFolderGroups._folder_image(96, 96, "#263953", style, .8, True, "#ff0000", 1.2)
+                def has_red_outline(image):
+                    return any(alpha > 64 and red > 200 and red-green > 100 and red-blue > 100
+                               for red, green, blue, alpha in image.getdata())
+                self.assertFalse(has_red_outline(off))
+                self.assertTrue(has_red_outline(on))
+                self.assertGreater(off.getpixel((48, 32))[3], 0)
+
+    def test_folder_tab_is_low_in_all_folder_styles(self):
+        for style in ("outline", "acrylic", "glass"):
+            with self.subTest(style=style):
+                image = dfg.DesktopFolderGroups._folder_image(96, 96, "#263953", style, .8, True, "#7dd3fc", 1.2)
+                self.assertGreaterEqual(image.getchannel("A").getbbox()[1], 7)
+                self.assertGreater(image.getpixel((20, 15))[3], 0)
+
+    def test_group_selection_border_changes_without_clearing_its_cache(self):
+        ctrl = object.__new__(dfg.DesktopFolderGroups)
+        values = {"group_outline_enabled": True}
+        ctrl.config = SimpleNamespace(get_widget=lambda key, field, default: values.get(field, default))
+        ctrl._tile_stamp_cache = {}
+        on = ctrl._tile_stamp(64, 82, "selected_group")
+        file_selection = ctrl._tile_stamp(64, 82, "selected")
+        values["group_outline_enabled"] = False
+        off = ctrl._tile_stamp(64, 82, "selected_group")
+        self.assertLess(off.getchannel("A").getextrema()[1], on.getchannel("A").getextrema()[1])
+        self.assertGreater(off.getpixel((32, 41))[3], 0)
+        self.assertIs(ctrl._tile_stamp(64, 82, "selected"), file_selection)
+        values["group_outline_enabled"] = True
+        self.assertIs(ctrl._tile_stamp(64, 82, "selected_group"), on)
+
+    def test_selected_group_repaints_when_outline_setting_changes(self):
+        ctrl = object.__new__(dfg.DesktopFolderGroups)
+        values = {"group_outline_enabled": True}
+        ctrl.config = SimpleNamespace(get_widget=lambda key, field, default: values.get(field, default))
+        area = (0, 0, 200, 200)
+        ctrl.surfaces = [(area, None, None)]
+        ctrl.tiles = {("group", "g1"): (None, area, False, 10, 10, 64, 82)}
+        ctrl.tile_overlays = {(area, False): {"hwnd": 101, "visible": True, "signature": None}}
+        ctrl._tile_stamp_cache = {}
+        ctrl._cancel = Mock()
+        ctrl._tile_visual_kind = lambda key: "selected_group"
+        with patch("desktop_folder_groups.update_layered_pil", return_value=True) as update:
+            ctrl._flush_tile_highlights(sync_z=False)
+            values["group_outline_enabled"] = False
+            ctrl._flush_tile_highlights(sync_z=False)
+        self.assertEqual(update.call_count, 2)
+        on, off = (call.args[3] for call in update.call_args_list)
+        self.assertLess(off.getchannel("A").getextrema()[1], on.getchannel("A").getextrema()[1])
+
+    def test_style_and_fill_opacity_produce_distinct_images(self):
+        render = dfg.DesktopFolderGroups._folder_image
+        images = [render(64, 64, "#263953", style, .45, True, "#7dd3fc", 1.2)
+                  for style in ("outline", "acrylic", "glass", "classic")]
+        self.assertEqual(len({image.tobytes() for image in images}), 4)
+        faint = render(64, 64, "#263953", "outline", .1, False, "#7dd3fc", 1.2)
+        opaque = render(64, 64, "#263953", "outline", .8, False, "#7dd3fc", 1.2)
+        self.assertLess(faint.getpixel((32, 24))[3], opaque.getpixel((32, 24))[3])
+
+    def test_bad_saved_appearance_values_use_valid_defaults(self):
+        ctrl = object.__new__(dfg.DesktopFolderGroups)
+        values = {"group_folder_style": "unknown", "group_outline_color": "broken",
+                  "group_folder_opacity": "invalid", "group_outline_width": None}
+        ctrl.config = SimpleNamespace(get_widget=lambda key, field, default: values.get(field, default))
+        self.assertEqual(ctrl._folder_appearance(), ("outline", .04, True, "#7dd3fc", 1.2))
+
 
 class _FakeAttachments:
     def __init__(self):
@@ -502,7 +637,7 @@ class OutlookSmartAttachTests(unittest.TestCase):
         self.assertFalse(window_utils.is_attachable_for_outlook([exe]))
 
     def test_version_updated(self):
-        self.assertEqual(app_paths.APP_VERSION, "2.5.2")
+        self.assertEqual(app_paths.APP_VERSION, "2.6.0")
 
 
 class OutlookDropChoiceTests(unittest.TestCase):

@@ -18,7 +18,7 @@ function context() {
     return elements.get(id);
   };
   const pending = [];
-  const ctx = vm.createContext({document: {getElementById: element, createElement: () => ({})}, fetch: () => new Promise(resolve => pending.push(resolve)), escapeHtml: x => x, renderPackTabs() {}, renderPackGrid() {}});
+  const ctx = vm.createContext({document: {getElementById: element, createElement: () => ({})}, fetch: () => new Promise(resolve => pending.push(resolve)), escapeHtml: x => x, renderPackTabs() {}, renderPackGrid() {}, _syncKeepOpenUI() {}, _keepSettingsOpen: false});
   vm.runInContext('let iconPacksCache = null, currentConfig = null, editingItemIdx = null, editingChildIdx = null, iconModalRequest = 0;', ctx);
   vm.runInContext(source, ctx);
   return {ctx, element, pending};
