@@ -99,8 +99,11 @@ class IconRecovery:
                 self.hwnd = hwnd
                 self.process.stdin.write(f"{self.owner}\n".encode("ascii"))
                 self.process.stdin.flush()
-        if self.process.poll() is not None or (not self.ready and time.monotonic() - self.started > 4):
-            raise RuntimeError("No se pudo iniciar la recuperación de los iconos del escritorio.")
+        exit_code = self.process.poll()
+        if exit_code is not None:
+            raise RuntimeError(f"El proceso de recuperación de iconos terminó (código {exit_code}).")
+        if not self.ready and time.monotonic() - self.started > 4:
+            raise RuntimeError("El proceso de recuperación de iconos no respondió en 4 s.")
 
     def close(self):
         try:

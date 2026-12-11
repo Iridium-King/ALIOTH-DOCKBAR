@@ -12,7 +12,7 @@ from collections import OrderedDict
 import todo_store
 from ctypes import wintypes
 import tkinter as tk
-from tkinter import messagebox, filedialog, simpledialog
+from tkinter import filedialog, simpledialog
 from PIL import Image, ImageTk, ImageDraw, ImageFont, ImageOps, ImageFilter
 
 from window_utils import (
@@ -5220,7 +5220,8 @@ class DesktopWidgetManager:
         self.side_panels = SidePanelController(root, config_mgr, self, on_open_settings=on_open_settings)
         self.dock_lift_active = False
         self.folder_groups = None
-        self._folder_groups_failed_hwnd = None
+        self._folder_groups_retry_at = 0.0
+        self._folder_groups_retry_delay = 2
         self.start()
         self._last_configs = copy.deepcopy(self.config_mgr.data.get("widgets", {}))
         self._last_side_panels = copy.deepcopy(self.config_mgr.data.get("side_panels", {}))
@@ -5334,16 +5335,12 @@ class DesktopWidgetManager:
 
     def _sync_folder_groups(self):
         if not self.config_mgr.get_widget("desktop_groups", "enabled", False):
-            self._folder_groups_failed_hwnd = None
+            self._folder_groups_retry_at = 0.0
+            self._folder_groups_retry_delay = 2
             self._close_folder_groups()
             return
-        from desktop_group_recovery import desktop_icon_window
-
-        if self._folder_groups_failed_hwnd is not None:
-            desktop = desktop_icon_window()
-            if not desktop or desktop == self._folder_groups_failed_hwnd:
-                return
-            self._folder_groups_failed_hwnd = None
+        if time.monotonic() < self._folder_groups_retry_at:
+            return
         try:
             if self.folder_groups is None:
                 from desktop_folder_groups import DesktopFolderGroups
@@ -5358,14 +5355,14 @@ class DesktopWidgetManager:
                 and getattr(w, "_panel_side", None) is None
             }
             self.folder_groups.tick(self.get_all_hwnds())
+            if self.folder_groups.recovery and self.folder_groups.recovery.ready:
+                self._folder_groups_retry_delay = 2
         except Exception as exc:
-            self._folder_groups_failed_hwnd = self.folder_groups.desktop if self.folder_groups else desktop_icon_window()
             self._close_folder_groups()
-            print(f"[DesktopGroups] Se desactivó la vista agrupada: {exc}")
-            self.root.after_idle(lambda: messagebox.showerror(
-                "Escritorio +", "No se pudo mantener activa la vista agrupada.\n"
-                "Puedes desactivarla y volverla a activar desde Ajustes.", parent=self.root,
-            ))
+            delay = self._folder_groups_retry_delay
+            self._folder_groups_retry_at = time.monotonic() + delay
+            self._folder_groups_retry_delay = min(delay * 2, 60)
+            print(f"[DesktopGroups] Se reintentará la vista agrupada en {delay} s: {exc}")
 
     def _close_folder_groups(self):
         if self.folder_groups is not None:

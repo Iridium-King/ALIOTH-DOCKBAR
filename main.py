@@ -180,8 +180,6 @@ def run_dock():
         if dock_ref[0] and not getattr(dock_ref[0], "user_wants_exit", False):
             ui_job[0] = dock_ref[0].root.after(40, _drain_ui_queue)
 
-    ui_job[0] = dock.root.after(40, _drain_ui_queue)
-
     def _preview_side_panel(side, start_pct, end_pct, thickness_px, color):
         def _run():
             if widgets_ref[0] and widgets_ref[0].active:
@@ -228,7 +226,8 @@ def run_dock():
             stop_event = create_stop_event("dock")
         except OSError as e:
             print(f"[Dockbar] No se pudo registrar el cierre externo: {e}")
-        _sync_widgets()
+        ui_queue.put(_sync_widgets)
+        ui_job[0] = dock.root.after_idle(_drain_ui_queue)
         dock.root.mainloop()
         return getattr(dock, 'user_wants_exit', False)
     finally:
