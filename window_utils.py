@@ -836,6 +836,50 @@ def resolve_styled_font(family="Segoe UI", size=12, bold=False, italic=False):
     return font_obj
 
 
+def hex_to_rgb(hex_str):
+    hex_str = hex_str.lstrip("#")
+    if len(hex_str) == 3:
+        hex_str = "".join([c*2 for c in hex_str])
+    if len(hex_str) >= 6:
+        return tuple(int(hex_str[i:i+2], 16) for i in (0, 2, 4))
+    return (25, 27, 33)
+
+
+def tooltip_style(get):
+    size = max(8, min(36, int(get("label_font_size", 11) or 11)))
+    font = resolve_styled_font(
+        get("label_font_family", "Segoe UI"), size,
+        bold=bool(get("label_bold", False)), italic=bool(get("label_italic", False)),
+    )
+    background = hex_to_rgb(get("label_bg", "#121318"))
+    foreground = hex_to_rgb(get("label_fg", "#ffffff"))
+    opacity = max(0.0, min(1.0, float(get("label_bg_opacity", 0.90))))
+    return font, size, background, foreground, opacity
+
+
+def tooltip_size(draw, text, style):
+    font, size, *_ = style
+    left, top, right, bottom = draw.textbbox((0, 0), text, font=font)
+    return right-left+2*max(10, int(size*0.9)), bottom-top+2*max(5, int(size*0.45))
+
+
+def draw_tooltip(draw, text, box, style):
+    font, _, background, foreground, opacity = style
+    left, top, right, bottom = box
+    alpha = round(255*opacity)
+    border_alpha = round(55*opacity)
+    if alpha > 2:
+        draw.rounded_rectangle(
+            box, radius=max(6, int((bottom-top)*0.3)), fill=(*background, alpha),
+            outline=(255, 255, 255, border_alpha) if border_alpha > 2 else None,
+            width=1 if border_alpha > 2 else 0,
+        )
+    x, y = (left+right)/2, (top+bottom)/2
+    if opacity < 0.35:
+        draw.text((x+1, y+1), text, fill=(0, 0, 0, 175), font=font, anchor="mm", align="center")
+    draw.text((x, y), text, fill=(*foreground, 255), font=font, anchor="mm", align="center")
+
+
 _IGNORE_APP_CLASSES = {
     "Progman", "WorkerW", "Shell_TrayWnd", "Shell_SecondaryTrayWnd",
     "Windows.UI.Core.CoreWindow", "TaskListThumbnailWnd", "NotifyIconOverflowWindow",

@@ -25,15 +25,17 @@ from win32com.server.util import wrap
 from win32com.shell import shell, shellcon
 
 from desktop_group_recovery import desktop_icon_window, restore_icons
+from desktop_shortcut_cache import CACHE_LIMIT, REFRESH_INTERVAL, RETRY_INTERVAL, read_cached_details, refresh_details
 from desktop_group_shell import (
     RECYCLE_BIN, can_open_with, choose_default_application, clear_clipboard, compress_files, delete_files,
     desktop_roots, drag_files, empty_recycle_bin, file_identity, file_key, folder_drop_target, folder_target, get_clipboard_files,
     has_clipboard_files, icon_bitmap, move_files, open_shortcut_location, open_with, scan_folder,
-    set_clipboard_files, shell_menu, shortcut_target, show_in_explorer, show_item_properties,
+    set_clipboard_files, shell_menu, show_in_explorer, show_item_properties,
 )
-from window_utils import (attach_paths_to_outlook_async, find_lowest_app_above_desktop, get_hidden_owner_hwnd,
-                          is_hwnd_behind, is_outlook_hwnd, release_layered_surface, resolve_styled_font,
-                          set_tool_window, update_layered_pil, update_layered_pos_alpha)
+from window_utils import (attach_paths_to_outlook_async, draw_tooltip, find_lowest_app_above_desktop,
+                          get_hidden_owner_hwnd, is_hwnd_behind, is_outlook_hwnd, release_layered_surface,
+                          resolve_styled_font, set_tool_window, tooltip_size, tooltip_style,
+                          update_layered_pil, update_layered_pos_alpha)
 
 
 KEY = "desktop_groups"
@@ -208,10 +210,11 @@ class DesktopFolderGroups:
         self.toggle_on_release = None
         self.hovered_row = -1
         self.row_tiles = {}
-        self.panel_name_hwnd = 0
-        self.panel_name_signature = None
-        self.panel_name_request = None
-        self.panel_name_details = None
+        self.tooltip_hwnd = 0
+        self.tooltip_signature = None
+        self.tooltip_requests = set()
+        self.tooltip_results = queue.SimpleQueue()
+        self.tooltip_details = OrderedDict()
         self.available = set()
         self.folder_watch = None
         self.moved_members = {}
@@ -692,6 +695,7 @@ class DesktopFolderGroups:
                 self._watch_folder(None)
             self._refresh_panel()
         if not self.menu_open:
+            self._refresh_tooltip()
             self._sync_z_order()
 
     def _sync_z_order(self):
@@ -711,8 +715,8 @@ class DesktopFolderGroups:
                 layers[item["hwnd"]] = item["layer"]
         if self.panel and self.panel.state() != "withdrawn":
             layers[self._hwnd(self.panel)] = 5
-        if self.panel_name_signature is not None:
-            layers[self.panel_name_hwnd] = 5.5
+        if self.tooltip_signature is not None:
+            layers[self.tooltip_hwnd] = 5.5
         if self.rename_state:
             layers[self._hwnd(self.rename_state["window"])] = 6
         lowest, desktop = find_lowest_app_above_desktop(exclude_hwnds=set(layers) | self.excluded)
@@ -991,6 +995,8 @@ class DesktopFolderGroups:
             if key != "__panel" and key not in backgrounds:
                 self._remove_group_background(key)
         self._flush_tile_highlights(sync_z=False)
+        if self.tooltip_signature and self.tooltip_signature[1][0] == "desktop":
+            self._refresh_tooltip()
         self._sync_z_order()
 
     def _group_style(self, group):
@@ -1324,8 +1330,11 @@ class DesktopFolderGroups:
     def _on_leave(self, _event):
         old, self.hovered_row = self.hovered_row, -1
         self._paint_row(old)
-        if old >= 0:
-            self._show_panel_name(self.selected_row)
+        if self.panel and _event.widget == self.rows:
+            if old >= 0:
+                self._show_panel_name(self.selected_row)
+        elif self.tooltip_signature and self.tooltip_signature[1][0] == "desktop":
+            self._hide_tooltip()
         self._cancel("hover_job")
         self._schedule_close()
 
@@ -1351,6 +1360,7 @@ class DesktopFolderGroups:
         if self.menu_open or self.drag or self.lasso or self.rename_state:
             return
         cell = self._hit(event.x_root, event.y_root)
+        self._show_desktop_name(cell[:2] if cell else None)
         if cell and cell[0] == "group":
             self._cancel("leave_job")
             if self._in_desktop_label(cell[:2], event.x_root, event.y_root):
@@ -1454,7 +1464,7 @@ class DesktopFolderGroups:
         changed = self.group != group_id or self.panel.state() == "withdrawn"
         self.group = group_id
         if changed:
-            self._hide_panel_name()
+            self._hide_tooltip()
             self._cancel("animate_job")
             self._clear_panel_clip()
             self.panel.withdraw()
@@ -1555,7 +1565,8 @@ class DesktopFolderGroups:
             win32gui.SetWindowRgn(self.group_backgrounds["__panel"]["hwnd"], 0, True)
 
     def close_panel(self, immediate=False, revive_on_hover=False):
-        self._hide_panel_name()
+        if self.tooltip_signature and self.tooltip_signature[1][0] == "panel":
+            self._hide_tooltip()
         self._cancel("hover_job")
         self._cancel("leave_job")
         self._cancel("load_job")
@@ -1815,104 +1826,213 @@ class DesktopFolderGroups:
             self.scrollbar.set(self.scroll/self.total_rows, min(1, (self.scroll+self.visible_rows)/self.total_rows))
         self._show_panel_name(self.hovered_row if self.hovered_row >= 0 else self.selected_row)
 
-    @staticmethod
-    def _read_shortcut_details(path, result):
-        try:
-            target = shortcut_target(path)
-        except (OSError, com_error):
-            result.put(("Ubicación del destino no disponible", "Última modificación no disponible"))
-            return
-        modified = "no disponible"
-        drive, _ = os.path.splitdrive(target)
-        # Do not query modification times across network drives.
-        if len(drive) == 2 and ctypes.windll.kernel32.GetDriveTypeW(ctypes.c_wchar_p(drive + os.sep)) != 4:
+    def _shortcut_tooltip_details(self, path):
+        key = file_key(path)
+        if key not in self.tooltip_details:
+            self._remember_shortcut_details(key, read_cached_details(key))
+        self.tooltip_details.move_to_end(key)
+        details = self.tooltip_details[key]
+        age = time.time() - details.checked_at if details is not None else None
+        interval = REFRESH_INTERVAL if details and details.target else RETRY_INTERVAL
+        if ((age is None or not 0 <= age < interval)
+                and key not in self.tooltip_requests and len(self.tooltip_requests) < 3):
+            self.tooltip_requests.add(key)
+            threading.Thread(target=refresh_details, args=(path, details, self.tooltip_results), daemon=True).start()
+        if details is None:
+            return None
+        modified = "No disponible"
+        if details.modified is not None:
             try:
-                modified = time.strftime("%d/%m/%Y %H:%M:%S", time.localtime(os.stat(target).st_mtime))
+                modified = time.strftime("%d/%m/%Y %H:%M:%S", time.localtime(details.modified))
             except (OSError, ValueError, OverflowError):
                 pass
-        result.put((f"Ubicación del destino · {target}", f"Última modificación · {modified}"))
+        return details.target or "No disponible", modified
 
-    def _hide_panel_name(self):
-        self.panel_name_details = None
-        if self.panel_name_signature is not None:
-            self.panel_name_signature = None
-            self.z_order.pop(self.panel_name_hwnd, None)
-            win32gui.ShowWindow(self.panel_name_hwnd, win32con.SW_HIDE)
+    def _remember_shortcut_details(self, key, details):
+        self.tooltip_details[key] = details
+        self.tooltip_details.move_to_end(key)
+        if len(self.tooltip_details) > CACHE_LIMIT:
+            self.tooltip_details.popitem(last=False)
+
+    def _hide_tooltip(self):
+        if self.tooltip_signature is not None:
+            self.tooltip_signature = None
+            self.z_order.pop(self.tooltip_hwnd, None)
+            win32gui.ShowWindow(self.tooltip_hwnd, win32con.SW_HIDE)
+
+    def _show_desktop_name(self, item):
+        tile = self.tiles.get(item)
+        if tile is None or item == ("group", self.expanded_group):
+            self._hide_tooltip()
+            return
+        kind, key = item
+        _, area, _, x, y, width, height = tile
+        name = None
+        if kind == "group":
+            group = self._get_group(key)
+            name = (group and group["name"]) or "Grupo sin nombre"
+        elif kind == "system":
+            name = "Papelera"
+        self._show_tooltip(("desktop", item), key if kind == "file" else None, name,
+                           area, (x, y, width, height), (x+width//2, y+height//2))
 
     def _show_panel_name(self, index):
-        if (index not in self.row_tiles or not self.panel_bounds or self.panel_progress < 1.0
-                or self.closing or self.drag or self.external_drag or self.rename_state or self.menu_open):
-            self._hide_panel_name()
+        if index not in self.row_tiles or not self.panel_bounds or self.panel_progress < 1.0 or self.closing:
+            self._hide_tooltip()
             return
-        panel_x, panel_y, panel_w, panel_h = self.panel_bounds
-        path = self.items[index]
-        if self.panel_name_details and self.panel_name_details[0] != path:
-            self.panel_name_details = None
-        details = ()
-        if path.lower().endswith(".lnk"):
-            if self.panel_name_details and self.panel_name_details[0] == path:
-                details = self.panel_name_details[1]
-            else:
-                details = ("Consultando destino…",)
-                if self.panel_name_request is None:
-                    result = queue.SimpleQueue()
-                    self.panel_name_request = (path, result)
-                    threading.Thread(target=self._read_shortcut_details, args=(path, result), daemon=True).start()
-        signature = (path, index, self.panel_bounds, self.scroll, self.cols, self.col_w,
-                     self.config.get_widget(KEY, "show_extensions", True), details)
-        if signature == self.panel_name_signature:
-            return
-
+        panel_x, panel_y, _, _ = self.panel_bounds
         area = next((area for area, _, _ in self.surfaces
                      if area[0] <= panel_x < area[2] and area[1] <= panel_y < area[3]), None)
         if area is None:
-            self._hide_panel_name()
+            self._hide_tooltip()
             return
-        left, top, right, bottom = area
-        font = resolve_styled_font(size=self.rows.winfo_fpixels("12p"))
-        max_text_width = max(1, min(480, right-left-24))
-        lines = []
-        for paragraph in (self._display_name(path), *details):
-            line = ""
-            for char in paragraph:
-                if line and font.getlength(line+char) > max_text_width:
-                    lines.append(line)
-                    line = ""
-                line += char
-            lines.append(line)
-        text = "\n".join(lines)
-        bounds = ImageDraw.Draw(Image.new("RGBA", (1, 1))).multiline_textbbox(
-            (0, 0), text, font=font, spacing=4, align="center",
-        )
-        width, height = bounds[2]-bounds[0]+20, bounds[3]-bounds[1]+12
-        center = panel_x + PAD + ((index % self.cols)*self.col_w) + self.col_w//2
-        x = max(left, min(center-width//2, right-width))
-        y = panel_y+panel_h+6
-        if y+height > bottom:
-            y = panel_y-height-6
-        if y < top:
-            y = max(top, min(panel_y, bottom-height))
-            if panel_x+panel_w+6+width <= right:
-                x = panel_x+panel_w+6
-            elif panel_x-6-width >= left:
-                x = panel_x-6-width
+        row, column = divmod(index - self.scroll*self.cols, self.cols)
+        center = (panel_x + PAD + column*self.col_w + self.col_w//2,
+                  panel_y + HEADER_HEIGHT + row*self.row_h + self.row_h//2)
+        self._show_tooltip(("panel", index), self.items[index], None, area, self.panel_bounds, center)
 
-        image = self._group_background_image(width, height, "#172033", 0.98)
-        ImageDraw.Draw(image).multiline_text((10-bounds[0], 6-bounds[1]), text, fill=FOREGROUND,
-                                            font=font, spacing=4, align="center")
-        if not self.panel_name_hwnd:
-            self.panel_name_hwnd = win32gui.CreateWindowEx(
+    def _show_tooltip(self, source, path, name, area, anchor, center):
+        if self.drag or self.external_drag or self.lasso or self.rename_state or self.menu_open:
+            self._hide_tooltip()
+            return
+        shortcut = bool(path and path.lower().endswith(".lnk"))
+        details = self._shortcut_tooltip_details(path) if shortcut else None
+        style = tooltip_style(lambda key, default: self.config.get("appearance", key, default))
+        if self.config.get_widget(KEY, "tooltip_custom_style", False):
+            try:
+                style = tooltip_style(lambda key, default: self.config.get_widget(KEY, "tooltip_"+key, default))
+            except (AttributeError, TypeError, ValueError, OverflowError):
+                pass
+        position = self.config.get_widget(KEY, "tooltip_position", "above")
+        if position not in ("above", "below", "left", "right"):
+            position = "above"
+        signature = (path, source, name, anchor, center, area, style, position, details,
+                     self.config.get_widget(KEY, "show_extensions", True))
+        if signature == self.tooltip_signature:
+            return
+
+        left, top, right, bottom = area
+        title = name if name is not None else self._display_name(path)
+        if shortcut:
+            image = self._shortcut_tooltip_image(title, details, style, right-left)
+        else:
+            draw = ImageDraw.Draw(Image.new("RGBA", (1, 1)))
+            padding, _ = tooltip_size(draw, "", style)
+            text = self._wrap_tooltip_text(title, style[0], max(1, min(480, right-left-padding-5)))
+            width, height = tooltip_size(draw, text, style)
+            image = Image.new("RGBA", (width+1, height+1))
+            draw_tooltip(ImageDraw.Draw(image), text, (0, 0, width, height), style)
+        width, height = image.size
+
+        ax, ay, aw, ah = anchor
+        center_x, center_y = center
+        x = max(left, min(center_x-width//2, right-width))
+        y = max(top, min(center_y-height//2, bottom-height))
+        positions = {
+            "above": (x, ay-height-6), "below": (x, ay+ah+6),
+            "left": (ax-width-6, y), "right": (ax+aw+6, y),
+        }
+        preferred = positions[position]
+        x, y = next(
+            ((x, y) for x, y in (preferred, *positions.values())
+             if left <= x <= right-width and top <= y <= bottom-height),
+            (max(left, min(preferred[0], right-width)), max(top, min(preferred[1], bottom-height))),
+        )
+        if not self.tooltip_hwnd:
+            self.tooltip_hwnd = win32gui.CreateWindowEx(
                 win32con.WS_EX_TOOLWINDOW | win32con.WS_EX_NOACTIVATE | win32con.WS_EX_LAYERED | win32con.WS_EX_TRANSPARENT,
                 "Static", "", win32con.WS_POPUP, x, y, width, height, get_hidden_owner_hwnd(KEY), 0, 0, None,
             )
-        if not update_layered_pil(self.panel_name_hwnd, x, y, image):
-            self._hide_panel_name()
+        if not update_layered_pil(self.tooltip_hwnd, x, y, image):
+            self._hide_tooltip()
             return
-        was_visible = self.panel_name_signature is not None
-        self.panel_name_signature = signature
+        was_visible = self.tooltip_signature is not None
+        self.tooltip_signature = signature
         if not was_visible:
-            win32gui.ShowWindow(self.panel_name_hwnd, win32con.SW_SHOWNOACTIVATE)
+            win32gui.ShowWindow(self.tooltip_hwnd, win32con.SW_SHOWNOACTIVATE)
             self._sync_z_order()
+
+    @staticmethod
+    def _wrap_tooltip_text(text, font, max_width, path=False):
+        lines = []
+        start = end = split = 0
+        separators = (os.sep, "/") if path else (" ", "-")
+        while end < len(text):
+            if end > start and font.getlength(text[start:end+1]) > max_width:
+                start_next = split if split > start else end
+                lines.append(text[start:start_next])
+                start = end = start_next
+                continue
+            if text[end] in separators:
+                split = end+1
+            end += 1
+        return "\n".join([*lines, text[start:]])
+
+    def _shortcut_tooltip_image(self, title, details, style, available_width):
+        title_font, size, background, foreground, opacity = style
+        family = title_font.getname()[0] if hasattr(title_font, "getname") else "Segoe UI"
+        title_size = max(12, size)
+        if title_size != size and hasattr(title_font, "font_variant"):
+            title_font = title_font.font_variant(size=title_size)
+        path_font = resolve_styled_font(family, max(10, round(title_size*0.76)))
+        date_font = resolve_styled_font(family, max(9, round(title_size*0.67)))
+        label_font = resolve_styled_font(family, max(8, round(title_size*0.57)), bold=True)
+
+        luminance = 0.2126*background[0] + 0.7152*background[1] + 0.0722*background[2]
+        light = opacity >= 0.65 and luminance > 155
+        body = (31, 41, 55) if light else (235, 240, 248)
+        muted = (75, 85, 99) if light else (185, 198, 216)
+        border = (20, 28, 39) if light else (232, 239, 250)
+        pad_x, pad_y = 14, 11
+        max_width = max(1, min(480, available_width-2*pad_x-5))
+        measure = ImageDraw.Draw(Image.new("RGBA", (1, 1)))
+        rows = [(title, title_font, foreground, 0, False)]
+        if details is None:
+            rows.append(("Consultando destino…", date_font, muted, 9, False))
+        else:
+            target, modified = details
+            rows.extend((
+                ("Ubicación", label_font, muted, 11, False),
+                (target, path_font, body, 3, True),
+                ("Última modificación", label_font, muted, 9, False),
+                (modified, date_font, body, 3, False),
+            ))
+
+        width, y = 0, pad_y
+        rule_y = 0
+        laid_out = []
+        for index, (value, font, color, gap, is_path) in enumerate(rows):
+            text = self._wrap_tooltip_text(value, font, max_width, path=is_path)
+            left, top, right, bottom = measure.multiline_textbbox((0, 0), text, font=font, spacing=3)
+            y += gap
+            laid_out.append((text, font, color, pad_x-left, y-top))
+            width = max(width, right-left)
+            y += bottom-top
+            if index == 0:
+                rule_y = y+4
+
+        image = Image.new("RGBA", (math.ceil(width)+2*pad_x, math.ceil(y)+pad_y))
+        draw = ImageDraw.Draw(image)
+        if opacity > 0.01:
+            draw.rounded_rectangle(
+                (0, 0, image.width-1, image.height-1), radius=12,
+                fill=(*background, round(255*opacity)), outline=(*border, round(65*opacity)),
+            )
+            draw.line((pad_x, rule_y, image.width-pad_x-1, rule_y), fill=(*border, round(45*opacity)))
+
+        for text, font, color, x, y in laid_out:
+            if opacity < 0.55:
+                draw.multiline_text((x+1, y+1), text, fill=(0, 0, 0, 175), font=font, spacing=3)
+            draw.multiline_text((x, y), text, fill=(*color, 255), font=font, spacing=3)
+        return image
+
+    def _refresh_tooltip(self):
+        if self.tooltip_signature is not None:
+            surface, item = self.tooltip_signature[1]
+            if surface == "panel":
+                self._show_panel_name(item)
+            else:
+                self._show_desktop_name(item)
 
     def _paint_row(self, index):
         if index not in self.row_tiles:
@@ -2032,6 +2152,7 @@ class DesktopFolderGroups:
         self.press = (item, event.x_root, event.y_root) if item else None
 
     def _start_lasso(self, event):
+        self._hide_tooltip()
         self.close_panel(immediate=True)
         self.press = self.drag = None
         self.toggle_on_release = None
@@ -2149,10 +2270,12 @@ class DesktopFolderGroups:
         if self.object_selection and len(self.object_selection)+len(self.desktop_selection) > 1:
             selected = {("file", path) for path in self.desktop_selection} | self.object_selection
             self.drag = ("desktop", tuple(cell[:2] for cell in self.cells if cell[:2] in selected))
+            self._hide_tooltip()
             event.widget.configure(cursor="fleur")
             return
         if item[0] in ("group", "system"):
             self.drag = item
+            self._hide_tooltip()
             event.widget.configure(cursor="fleur")
             return
         panel = self.panel is not None and event.widget == self.rows
@@ -2160,8 +2283,7 @@ class DesktopFolderGroups:
         if not paths or (panel and any(not self._panel_item_available(p) for p in paths)):
             return
         self.drag = ("file", paths)
-        if panel:
-            self._hide_panel_name()
+        self._hide_tooltip()
         self.press = None
         self.collapse_on_release = False
         members = set(paths)
@@ -2250,17 +2372,15 @@ class DesktopFolderGroups:
             return
         try:
             if self.external_drag:
-                self._hide_panel_name()
-            if self.panel_name_request:
-                path, result = self.panel_name_request
-                if not result.empty():
-                    self.panel_name_request = None
-                    details = result.get_nowait()
-                    if self.panel_name_signature is not None:
-                        visible_path, visible_row = self.panel_name_signature[:2]
-                        if visible_path == path:
-                            self.panel_name_details = (path, details)
-                        self._show_panel_name(visible_row)
+                self._hide_tooltip()
+            refreshed = False
+            while not self.tooltip_results.empty():
+                key, details = self.tooltip_results.get_nowait()
+                self.tooltip_requests.discard(key)
+                self._remember_shortcut_details(key, details)
+                refreshed = True
+            if refreshed:
+                self._refresh_tooltip()
             if not self.drag:
                 target = self.external_drop_highlight if self.external_drag else None
                 self._set_drop_highlight(target)
@@ -2491,7 +2611,7 @@ class DesktopFolderGroups:
     def _update_panel_group_drag(self, x_root, y_root):
         if not self.drag or self.drag[0] != "panel_group" or not self.panel or not self.panel_bounds:
             return
-        self._hide_panel_name()
+        self._hide_tooltip()
         _, x0, y0, px0, py0, pw, ph = self.drag[1]
         nx, ny = px0 + (x_root - x0), py0 + (y_root - y0)
         area = next((a for a, _, _ in self.surfaces if a[0] <= x_root < a[2] and a[1] <= y_root < a[3]), None)
@@ -3451,7 +3571,7 @@ class DesktopFolderGroups:
         from custom_menu import CustomMenu
 
         self._cancel("leave_job")
-        self._hide_panel_name()
+        self._hide_tooltip()
         menu = CustomMenu(self.panel)
         self._add_view_options(menu, self.group)
         menu.show(x, y)
@@ -3494,7 +3614,7 @@ class DesktopFolderGroups:
 
     def _start_rename(self, kind, key):
         self._finish_rename(commit=True)
-        self._hide_panel_name()
+        self._hide_tooltip()
         self._end_lasso(cancel=True)
         self._cancel("leave_job")
         self._cancel("hover_job")
@@ -3687,7 +3807,7 @@ class DesktopFolderGroups:
         event.widget.focus_force()
         if row >= 0:
             self._select_index(row, keep=True)
-            self._hide_panel_name()
+            self._hide_tooltip()
         elif cell:
             self._focus_tile(cell[:2], keep=True)
         recycle_bin = cell and cell[:2] == ("system", RECYCLE_BIN)
@@ -3862,12 +3982,12 @@ class DesktopFolderGroups:
         if self.recovery:
             recovery, self.recovery = self.recovery, None
             recovery.close()
+        self._hide_tooltip()
         self.close_panel(immediate=True)
-        self.panel_name_request = None
-        if self.panel_name_hwnd:
-            release_layered_surface(self.panel_name_hwnd)
-            win32gui.DestroyWindow(self.panel_name_hwnd)
-            self.panel_name_hwnd = 0
+        if self.tooltip_hwnd:
+            release_layered_surface(self.tooltip_hwnd)
+            win32gui.DestroyWindow(self.tooltip_hwnd)
+            self.tooltip_hwnd = 0
         self._cancel("icon_job")
         if self.icon_work:
             self.icon_work.put(None)

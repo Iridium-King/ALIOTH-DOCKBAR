@@ -164,7 +164,7 @@ class WindowTests(unittest.TestCase):
         self.assertGreater(live['screen_w'], 0)
         self.assertGreater(live['screen_h'], 0)
         self.assertGreaterEqual(live['dpi_scale'], 1.0)
-        self.assertEqual(APP_VERSION, '2.6.1')
+        self.assertEqual(APP_VERSION, '2.6.2')
 
     def test_todo_inline_task_saves_and_notebooks_modal_fits_and_resizes(self):
         widgets = DesktopWidgetManager(self.root, self.manager)

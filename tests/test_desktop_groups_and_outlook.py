@@ -717,7 +717,7 @@ class OutlookSmartAttachTests(unittest.TestCase):
         self.assertFalse(window_utils.is_attachable_for_outlook([exe]))
 
     def test_version_updated(self):
-        self.assertEqual(app_paths.APP_VERSION, "2.6.1")
+        self.assertEqual(app_paths.APP_VERSION, "2.6.2")
 
 
 class OutlookDropChoiceTests(unittest.TestCase):

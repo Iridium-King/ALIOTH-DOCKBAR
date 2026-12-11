@@ -39,6 +39,10 @@ from window_utils import (
     show_file_properties,
     ask_styled_text,
     get_screen_metrics,
+    hex_to_rgb,
+    tooltip_style,
+    tooltip_size,
+    draw_tooltip,
 )
 
 user32 = ctypes.windll.user32
@@ -411,14 +415,6 @@ comctl32.SetWindowSubclass.argtypes = [wintypes.HWND, SUBCLASSPROC, ctypes.c_siz
 comctl32.SetWindowSubclass.restype = wintypes.BOOL
 comctl32.RemoveWindowSubclass.argtypes = [wintypes.HWND, SUBCLASSPROC, ctypes.c_size_t]
 comctl32.RemoveWindowSubclass.restype = wintypes.BOOL
-
-def hex_to_rgb(hex_str):
-    hex_str = hex_str.lstrip("#")
-    if len(hex_str) == 3:
-        hex_str = "".join([c*2 for c in hex_str])
-    if len(hex_str) >= 6:
-        return tuple(int(hex_str[i:i+2], 16) for i in (0, 2, 4))
-    return (25, 27, 33)
 
 class DockWindow:
     def __init__(self, config_manager, on_open_settings=None):
@@ -3704,24 +3700,8 @@ class DockWindow:
             self.canvas.create_image(0, 0, anchor=tk.NW, image=self.current_photo)
 
     def _draw_tooltip_label(self, draw, text, item_rect, pill_y1, pill_y2, win_w, pos):
-        font_name = self.config_mgr.get("appearance", "label_font_family", "Segoe UI")
-        font_size = max(8, min(36, int(self.config_mgr.get("appearance", "label_font_size", 11) or 11)))
-        label_bold = bool(self.config_mgr.get("appearance", "label_bold", False))
-        label_italic = bool(self.config_mgr.get("appearance", "label_italic", False))
-        bg_hex = self.config_mgr.get("appearance", "label_bg", "#121318")
-        fg_hex = self.config_mgr.get("appearance", "label_fg", "#ffffff")
-        bg_opacity = float(self.config_mgr.get("appearance", "label_bg_opacity", 0.90))
-
-        font = resolve_styled_font(font_name, font_size, bold=label_bold, italic=label_italic)
-
-        bbox = draw.textbbox((0, 0), text, font=font)
-        text_w = bbox[2] - bbox[0]
-        text_h = bbox[3] - bbox[1]
-
-        lbl_pad_x = max(10, int(font_size * 0.9))
-        lbl_pad_y = max(5, int(font_size * 0.45))
-        lbl_w = text_w + (lbl_pad_x * 2)
-        lbl_h = text_h + (lbl_pad_y * 2)
+        style = tooltip_style(lambda key, default: self.config_mgr.get("appearance", key, default))
+        lbl_w, lbl_h = tooltip_size(draw, text, style)
 
         center_x = (item_rect[0] + item_rect[2]) // 2
         lbl_x1 = max(4, min(win_w - lbl_w - 4, center_x - (lbl_w // 2)))
@@ -3735,28 +3715,7 @@ class DockWindow:
             lbl_y1 = pill_y2 + 6
             lbl_y2 = lbl_y1 + lbl_h
 
-        bg_rgb = hex_to_rgb(bg_hex)
-        fg_rgb = hex_to_rgb(fg_hex)
-        bg_opacity = max(0.0, min(1.0, bg_opacity))
-        bg_a = int(round(255 * bg_opacity))
-        out_a = int(round(55 * bg_opacity))
-
-        # Draw rounded badge only if opacity > 0 (allows fully transparent floating label text!)
-        if bg_a > 2:
-            draw.rounded_rectangle(
-                [lbl_x1, lbl_y1, lbl_x2, lbl_y2],
-                radius=max(6, int(lbl_h * 0.3)),
-                fill=(*bg_rgb, bg_a),
-                outline=(255, 255, 255, out_a) if out_a > 2 else None,
-                width=1 if out_a > 2 else 0,
-            )
-        # Geometrically centered horizontally and vertically inside badge
-        lbl_cx = (lbl_x1 + lbl_x2) / 2.0
-        lbl_cy = (lbl_y1 + lbl_y2) / 2.0
-        if bg_opacity < 0.35:
-            # Subtle shadow so transparent-background labels stay crisp over any wallpaper
-            draw.text((lbl_cx + 1, lbl_cy + 1), text, fill=(0, 0, 0, 175), font=font, anchor="mm")
-        draw.text((lbl_cx, lbl_cy), text, fill=(*fg_rgb, 255), font=font, anchor="mm")
+        draw_tooltip(draw, text, (lbl_x1, lbl_y1, lbl_x2, lbl_y2), style)
 
     # -------------------------------------------------------------
     # Screen Edge Sensor & Maximized Window Behavior

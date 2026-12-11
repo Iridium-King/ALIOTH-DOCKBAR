@@ -2213,6 +2213,76 @@
             </div>
           </div>
         </div>
+        <div class="card collapsible">
+          <div class="card-title">
+            <span class="card-head-left">Comentario emergente</span>
+            <span class="card-head-right">
+              <svg class="ico collapse-chevron" viewBox="0 0 24 24"><polyline points="6 9 12 15 18 9"/></svg>
+            </span>
+          </div>
+          <div class="card-body">
+            <div class="setting-row">
+              <label class="setting-info" for="w_dg_tip_position">Ubicación</label>
+              <select class="select-input" id="w_dg_tip_position" onchange="updateWidget('desktop_groups', {tooltip_position: this.value})">
+                <option value="above">Arriba</option>
+                <option value="below">Abajo</option>
+                <option value="left">Izquierda</option>
+                <option value="right">Derecha</option>
+              </select>
+            </div>
+            <div class="setting-row">
+              <label class="setting-info" for="w_dg_tip_custom">Personalizar apariencia</label>
+              <label class="switch">
+                <input type="checkbox" id="w_dg_tip_custom" onchange="document.getElementById('w_dg_tip_options').hidden = !this.checked; updateWidget('desktop_groups', {tooltip_custom_style: this.checked})">
+                <span class="slider"></span>
+              </label>
+            </div>
+            <div id="w_dg_tip_options" hidden>
+              <div class="setting-row">
+                <label class="setting-info" for="w_dg_tip_family">Fuente</label>
+                <select class="select-input" id="w_dg_tip_family" onchange="updateWidget('desktop_groups', {tooltip_label_font_family: this.value})">
+                  <option>Segoe UI</option>
+                  <option>Calibri</option>
+                  <option>Arial</option>
+                  <option>Consolas</option>
+                  <option>Georgia</option>
+                  <option>Trebuchet MS</option>
+                  <option>Tahoma</option>
+                  <option>Verdana</option>
+                </select>
+              </div>
+              <div class="setting-row">
+                <label class="setting-info" for="w_dg_tip_size">Tamaño de letra</label>
+                <div class="slider-container">
+                  <input type="range" id="w_dg_tip_size" min="8" max="36" value="11" oninput="updateLabel('lbl-dg-tip-size', this.value + ' px')" onchange="updateWidget('desktop_groups', {tooltip_label_font_size: Number(this.value)})">
+                  <span class="slider-val" id="lbl-dg-tip-size">11 px</span>
+                </div>
+              </div>
+              <div class="setting-row">
+                <span class="setting-info">Estilo de letra</span>
+                <div style="display:flex; gap:12px;">
+                  <label><input type="checkbox" id="w_dg_tip_bold" onchange="updateWidget('desktop_groups', {tooltip_label_bold: this.checked})"> Negrita</label>
+                  <label><input type="checkbox" id="w_dg_tip_italic" onchange="updateWidget('desktop_groups', {tooltip_label_italic: this.checked})"> Cursiva</label>
+                </div>
+              </div>
+              <div class="setting-row">
+                <label class="setting-info" for="w_dg_tip_fg">Color del texto</label>
+                <input type="color" id="w_dg_tip_fg" value="#ffffff" onchange="updateWidget('desktop_groups', {tooltip_label_fg: this.value})">
+              </div>
+              <div class="setting-row">
+                <label class="setting-info" for="w_dg_tip_bg">Color del fondo</label>
+                <input type="color" id="w_dg_tip_bg" value="#121318" onchange="updateWidget('desktop_groups', {tooltip_label_bg: this.value})">
+              </div>
+              <div class="setting-row">
+                <label class="setting-info" for="w_dg_tip_opacity">Opacidad del fondo</label>
+                <div class="slider-container">
+                  <input type="range" id="w_dg_tip_opacity" min="0" max="100" value="90" oninput="updateLabel('lbl-dg-tip-opacity', this.value + '%')" onchange="updateWidget('desktop_groups', {tooltip_label_bg_opacity: Number(this.value)/100})">
+                  <span class="slider-val" id="lbl-dg-tip-opacity">90%</span>
+                </div>
+              </div>
+            </div>
+          </div>
+        </div>
       </div>
       <!-- TAB 1: GENERAL -->
       <div id="tab-general" class="tab-content active">
@@ -5442,6 +5512,21 @@
       renderSizeRadios('w_sys_size', 'system_monitor', ws.size_scale);
 
       const dg = w.desktop_groups || {};
+      document.getElementById('w_dg_tip_position').value =
+        ['above', 'below', 'left', 'right'].includes(dg.tooltip_position) ? dg.tooltip_position : 'above';
+      document.getElementById('w_dg_tip_custom').checked = !!dg.tooltip_custom_style;
+      document.getElementById('w_dg_tip_options').hidden = !dg.tooltip_custom_style;
+      document.getElementById('w_dg_tip_family').value = dg.tooltip_label_font_family || 'Segoe UI';
+      document.getElementById('w_dg_tip_bold').checked = !!dg.tooltip_label_bold;
+      document.getElementById('w_dg_tip_italic').checked = !!dg.tooltip_label_italic;
+      document.getElementById('w_dg_tip_fg').value = dg.tooltip_label_fg || '#ffffff';
+      document.getElementById('w_dg_tip_bg').value = dg.tooltip_label_bg || '#121318';
+      const tooltipSize = dg.tooltip_label_font_size ?? 11;
+      const tooltipOpacity = Math.round((dg.tooltip_label_bg_opacity ?? 0.90)*100);
+      document.getElementById('w_dg_tip_size').value = tooltipSize;
+      document.getElementById('w_dg_tip_opacity').value = tooltipOpacity;
+      updateLabel('lbl-dg-tip-size', tooltipSize + ' px');
+      updateLabel('lbl-dg-tip-opacity', tooltipOpacity + '%');
       _groupFolderStyle = ['outline', 'acrylic', 'glass', 'classic'].includes(dg.group_folder_style) ? dg.group_folder_style : 'outline';
       document.getElementById('w_dg_folder_transparency').value = Math.round((1-(dg.group_folder_opacity ?? .04))*100);
       updateLabel('lbl-dg-folder-transparency', document.getElementById('w_dg_folder_transparency').value+'%');
