@@ -8,6 +8,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 import unittest
 from unittest.mock import patch
 
@@ -16,6 +17,7 @@ import config
 import local_state
 import settings_server as api
 import todo_store
+import window_utils
 
 
 class StateTests(unittest.TestCase):
@@ -126,6 +128,27 @@ class StateTests(unittest.TestCase):
             result = subprocess.run([sys.executable, '-B', '-c', source], cwd=Path(__file__).resolve().parents[1], capture_output=True, timeout=5)
         self.assertEqual(result.returncode, 7, result.stderr.decode(errors='replace'))
 
+    def test_windows_launch_preserves_quoted_arguments(self):
+        destination = Path(self.temp.name) / 'argumentos recibidos.json'
+        script = (
+            "import json, pathlib, sys; "
+            "pathlib.Path(sys.argv[1]).write_text(json.dumps(sys.argv[2:]), encoding='utf-8')"
+        )
+        arguments = ['dos palabras', 'A & B', 'comillas "dobles"']
+        window_utils.launch_target(sys.executable, subprocess.list2cmdline(
+            ['-B', '-c', script, str(destination), *arguments]
+        ))
+        deadline = time.monotonic() + 8
+        while time.monotonic() < deadline:
+            try:
+                actual = json.loads(destination.read_text(encoding='utf-8'))
+            except (FileNotFoundError, json.JSONDecodeError):
+                time.sleep(0.05)
+            else:
+                self.assertEqual(actual, arguments)
+                return
+        self.fail('El proceso de prueba no escribió los argumentos recibidos.')
+
     def test_cli_and_mcp_read_the_same_store(self):
         todo_store.add_task('Synthetic integration task', config_path=self.config_path)
         setup = (
@@ -210,6 +233,38 @@ class ApiTests(unittest.TestCase):
         self.assertEqual(self.manager.load()['general']['position'], 'top')
         response, _ = self.request('/api/config', 'POST', [], True)
         self.assertEqual(response.status, 400)
+
+    def test_settings_reject_invalid_patch_without_saving_other_values(self):
+        before = self.manager.load()
+        for invalid in (
+            {'widgets': False}, {'widgets': {'clock': []}},
+            {'appearance': {'base_icon_size': 'grande'}},
+            {'appearance': {'folder_group_opacity': 2}},
+        ):
+            with self.subTest(invalid=invalid):
+                payload = {'general': {'locked': not before['general']['locked']}, **invalid}
+                response, _ = self.request('/api/config', 'POST', payload, True)
+                self.assertEqual(response.status, 400)
+                self.assertEqual(self.manager.load(), before)
+
+    def test_file_dialog_does_not_block_a_settings_write(self):
+        entered = threading.Event()
+        release = threading.Event()
+
+        def dialog(**_):
+            entered.set()
+            release.wait(2)
+
+        with patch.object(api, '_open_native_file_dialog', side_effect=dialog), ThreadPoolExecutor(1) as executor:
+            pending = executor.submit(self.request, '/api/pick_file', 'POST', {}, True)
+            try:
+                self.assertTrue(entered.wait(1))
+                response, _ = self.request('/api/config', 'POST', {'general': {'position': 'left'}}, True)
+                self.assertEqual(response.status, 200)
+                self.assertFalse(pending.done())
+            finally:
+                release.set()
+            self.assertEqual(pending.result()[0].status, 200)
 
     def test_panel_stays_connected_until_explicit_close(self):
         api._active_panel_token = 'test-panel'

@@ -1,6 +1,9 @@
 @echo off
-echo Cerrando Alioth Dockbar y Widgets...
-taskkill /F /IM AliothDockbar.exe >nul 2>&1
+setlocal
+if exist "%~dp0AliothDockbar.exe" (
+    "%~dp0AliothDockbar.exe" --stop
+    goto resultado
+)
 set "PY_EXE="
 for %%D in (
     "%~dp0runtime"
@@ -21,5 +24,10 @@ for %%D in (
 )
 if not defined PY_EXE if exist "%LOCALAPPDATA%\Programs\Python\Launcher\py.exe" set "PY_EXE=%LOCALAPPDATA%\Programs\Python\Launcher\py.exe"
 if not defined PY_EXE set "PY_EXE=py"
-"%PY_EXE%" -c "import win32com.client; wmi=win32com.client.GetObject('winmgmts:'); procs=wmi.ExecQuery(\"SELECT ProcessId, CommandLine FROM Win32_Process WHERE Name='pythonw.exe' OR Name='python.exe'\"); [p.Terminate() for p in procs if (p.CommandLine or '') and ('alioth dockbar' in p.CommandLine.lower() or 'alioth-dockbar' in p.CommandLine.lower()) and ('main.py' in p.CommandLine.lower() or 'widgets_main.py' in p.CommandLine.lower())]"
-echo Listo.
+"%PY_EXE%" "%~dp0main.py" --stop
+:resultado
+if errorlevel 1 (
+    echo No se pudo solicitar el cierre de esta copia.
+    exit /b 1
+)
+echo Cierre solicitado a esta copia.

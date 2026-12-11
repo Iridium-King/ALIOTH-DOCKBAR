@@ -1,7 +1,10 @@
 import copy
 import ctypes
+import hashlib
+import os
 import threading
 from ctypes import wintypes
+from app_paths import app_dir
 
 _kernel = ctypes.WinDLL('kernel32', use_last_error=True)
 _kernel.CreateMutexW.argtypes = [ctypes.c_void_p, wintypes.BOOL, wintypes.LPCWSTR]
@@ -10,6 +13,12 @@ _kernel.WaitForSingleObject.argtypes = [wintypes.HANDLE, wintypes.DWORD]
 _kernel.WaitForSingleObject.restype = wintypes.DWORD
 _kernel.ReleaseMutex.argtypes = [wintypes.HANDLE]
 _kernel.CloseHandle.argtypes = [wintypes.HANDLE]
+_kernel.CreateEventW.argtypes = [ctypes.c_void_p, wintypes.BOOL, wintypes.BOOL, wintypes.LPCWSTR]
+_kernel.CreateEventW.restype = wintypes.HANDLE
+_kernel.OpenEventW.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.LPCWSTR]
+_kernel.OpenEventW.restype = wintypes.HANDLE
+_kernel.SetEvent.argtypes = [wintypes.HANDLE]
+_kernel.SetEvent.restype = wintypes.BOOL
 _kernel.GetCurrentThreadId.restype = wintypes.DWORD
 _user = ctypes.WinDLL('user32', use_last_error=True)
 _user.GetThreadDesktop.argtypes = [wintypes.DWORD]
@@ -40,6 +49,38 @@ def create_instance_mutex(name):
 def close_instance_mutex(handle):
     if handle:
         _kernel.CloseHandle(handle)
+
+
+def _stop_event_name(role):
+    path = os.path.normcase(os.path.realpath(app_dir()))
+    key = hashlib.sha256(os.fsencode(path)).hexdigest()
+    return f"Local\\AliothDockbar_Stop_{role}_{desktop_name()}_{key}"
+
+
+def create_stop_event(role):
+    handle = _kernel.CreateEventW(None, True, False, _stop_event_name(role))
+    if not handle:
+        raise ctypes.WinError(ctypes.get_last_error())
+    return handle
+
+
+def stop_requested(handle):
+    return bool(handle and _kernel.WaitForSingleObject(handle, 0) == 0)
+
+
+def request_stop():
+    requested = False
+    for role in ("dock", "widgets"):
+        handle = _kernel.OpenEventW(0x0002, False, _stop_event_name(role))  # EVENT_MODIFY_STATE
+        if not handle:
+            continue
+        try:
+            if not _kernel.SetEvent(handle):
+                raise ctypes.WinError(ctypes.get_last_error())
+            requested = True
+        finally:
+            _kernel.CloseHandle(handle)
+    return requested
 
 
 class InterProcessLock:

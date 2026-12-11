@@ -1,3 +1,4 @@
+import ctypes
 import os
 import shutil
 import sys
@@ -14,10 +15,45 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 import app_paths
 import desktop_folder_groups as dfg
+import desktop_group_recovery as recovery
 import window_utils
 from desktop_group_shell import _FileDragSource, file_identity, file_key
+from desktop_widgets import DesktopWidgetManager
 from dock_window import DockWindow
 import winerror
+import win32api
+import win32con
+import win32gui
+
+
+class DesktopRecoveryTests(unittest.TestCase):
+    def test_restore_only_shows_expected_native_icon_window(self):
+        ctypes.windll.comctl32.InitCommonControls()
+        instance = win32api.GetModuleHandle(None)
+        view_class = win32gui.WNDCLASS()
+        view_class.lpszClassName = "SHELLDLL_DefView"
+        view_class.hInstance = instance
+        view_class.lpfnWndProc = win32gui.DefWindowProc
+        win32gui.RegisterClass(view_class)
+        self.addCleanup(win32gui.UnregisterClass, view_class.lpszClassName, instance)
+        view = win32gui.CreateWindowEx(
+            win32con.WS_EX_NOACTIVATE, view_class.lpszClassName, "Vista de prueba",
+            win32con.WS_POPUP | win32con.WS_VISIBLE, 20, 20, 120, 80,
+            0, 0, instance, None,
+        )
+        self.addCleanup(win32gui.DestroyWindow, view)
+        icons = win32gui.CreateWindowEx(
+            0, "SysListView32", "", win32con.WS_CHILD, 0, 0, 120, 80,
+            view, 0, instance, None,
+        )
+        self.assertFalse(win32gui.IsWindowVisible(icons))
+        recovery.restore_icons(icons, os.getpid() + 1)
+        win32gui.PumpWaitingMessages()
+        self.assertFalse(win32gui.IsWindowVisible(icons))
+
+        recovery.restore_icons(icons, os.getpid())
+        win32gui.PumpWaitingMessages()
+        self.assertTrue(win32gui.IsWindowVisible(icons))
 
 
 class _FakeConfig:
@@ -74,6 +110,22 @@ def _make_group_controller(root_dir, groups):
 
 
 class DesktopGroupsReconciliationTests(unittest.TestCase):
+    def test_widget_cycle_orders_groups_once_after_side_panels(self):
+        order = []
+        manager = DesktopWidgetManager.__new__(DesktopWidgetManager)
+        manager.widgets = Mock()
+        manager.widgets.instantiated_values.return_value = ()
+        manager.side_panels = Mock()
+        manager.side_panels.sync_z_order.side_effect = lambda: order.append("panels")
+        manager.folder_groups = Mock()
+        manager.folder_groups.menu_open = False
+        manager.folder_groups._sync_z_order.side_effect = lambda: order.append("groups")
+        manager._sync_folder_groups = Mock(side_effect=manager.folder_groups._sync_z_order)
+
+        manager.sync_z_order()
+
+        self.assertEqual(order, ["panels", "groups"])
+
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory(dir=Path(__file__).parent)
         self.addCleanup(self.temp.cleanup)
@@ -505,6 +557,34 @@ class OutlookSmartAttachTests(unittest.TestCase):
         self.assertEqual(inline.Attachments.added, [(os.path.abspath(doc), 1)])
         self.assertEqual(explorer.activated, 1)
 
+    def test_removes_only_attachments_from_failed_batch(self):
+        first = self._file("Primero.pdf")
+        second = self._file("Segundo.pdf")
+        draft = _FakeMail(sent=False)
+        inspector = _FakeWindow(win_class=35, current_item=draft)
+        outlook = _FakeOutlook(active_window=inspector, inspectors=[inspector])
+        added = Mock()
+        with patch.object(draft.Attachments, "Add", side_effect=[added, OSError("Adjunto rechazado")]):
+            result = window_utils.attach_paths_to_outlook([first, second], outlook_factory=lambda: outlook)
+
+        self.assertFalse(result["ok"])
+        self.assertEqual(result["error"], "Adjunto rechazado")
+        added.Delete.assert_called_once_with()
+        self.assertEqual(inspector.activated, 0)
+
+    def test_rollback_checks_real_attachments_when_outlook_reports_an_error_after_delete(self):
+        attachment, existing = Mock(), Mock()
+        attachment.PropertyAccessor.GetProperty.return_value = 2
+        existing.PropertyAccessor.GetProperty.return_value = 1
+        attachment.Delete.side_effect = OSError("Índice fuera de rango")
+        mail = SimpleNamespace(Attachments=[existing])
+
+        window_utils._remove_outlook_attachment(mail, attachment)
+
+        mail.Attachments.append(attachment)
+        with self.assertRaisesRegex(OSError, "Índice fuera de rango"):
+            window_utils._remove_outlook_attachment(mail, attachment)
+
     def test_replies_to_open_email_without_using_unrelated_background_draft(self):
         doc = self._file("Datos.xlsx")
         read_only = _FakeMail(sent=True)
@@ -637,7 +717,7 @@ class OutlookSmartAttachTests(unittest.TestCase):
         self.assertFalse(window_utils.is_attachable_for_outlook([exe]))
 
     def test_version_updated(self):
-        self.assertEqual(app_paths.APP_VERSION, "2.6.0")
+        self.assertEqual(app_paths.APP_VERSION, "2.6.1")
 
 
 class OutlookDropChoiceTests(unittest.TestCase):

@@ -5,6 +5,7 @@ import sys
 import tempfile
 import time
 import tkinter as tk
+from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
@@ -65,6 +66,31 @@ class WindowTests(unittest.TestCase):
         folder.refresh_style()
         self.pump()
         self.assertEqual(folder._icon_sizes()[0], 40)
+
+    @patch("group_flyout.user32.GetAsyncKeyState", return_value=0)
+    def test_large_folder_scrolls_and_opens_the_item_in_the_visible_cell(self, _keys):
+        self.manager.apply_settings({"appearance": {
+            "folder_label_gap": 21, "folder_label_lines": 4,
+            "folder_open_animation": "ninguno",
+        }})
+        items = [{"id": str(i), "name": f"Elemento {i}"} for i in range(90)]
+        opened = []
+        folder = GroupFlyout(
+            self.root, {"id": "grp", "name": "Apps", "items": items},
+            (10, 10, 60, 60), config_mgr=self.manager, on_launch=opened.append,
+        )
+        self.addCleanup(lambda: folder.close(animate=False))
+        self.pump()
+        self.assertGreater(folder.rows, folder.visible_rows)
+        self.assertLessEqual(folder.win_h, folder.screen["work_h"])
+        self.assertEqual(folder.window.winfo_height(), folder.win_h)
+        folder._scroll_rows(folder.rows)
+        self.assertEqual(folder.item_boxes[-1][4]["id"], items[-1]["id"])
+        x1, y1, x2, y2, _ = folder.item_boxes[-1]
+        click = SimpleNamespace(x=(x1 + x2) // 2, y=(y1 + y2) // 2)
+        folder._on_press(click)
+        folder._on_release(click)
+        self.assertEqual(opened, [items[-1]])
 
     def test_widget_minimize_restore_and_close(self):
         widgets = DesktopWidgetManager(self.root, self.manager)
@@ -138,51 +164,35 @@ class WindowTests(unittest.TestCase):
         self.assertGreater(live['screen_w'], 0)
         self.assertGreater(live['screen_h'], 0)
         self.assertGreaterEqual(live['dpi_scale'], 1.0)
-        self.assertEqual(APP_VERSION, '2.6.0')
+        self.assertEqual(APP_VERSION, '2.6.1')
 
-    def test_todo_task_and_notebooks_modals_fit_and_resize(self):
+    def test_todo_inline_task_saves_and_notebooks_modal_fits_and_resizes(self):
         widgets = DesktopWidgetManager(self.root, self.manager)
         self.addCleanup(widgets.close)
         todo = widgets.widgets['todo_list']
         todo.show()
         self.pump()
 
-        # 1) New task modal fits all options & footer inside monitor bounds
         todo._open_new_task_modal()
         self.pump()
-        modal = todo._active_modal
-        self.assertIsNotNone(modal)
-        self.assertTrue(modal.winfo_exists())
-        m = get_screen_metrics(modal)
-        mw, mh = modal.winfo_width(), modal.winfo_height()
-        self.assertLessEqual(mw, m['work_w'])
-        self.assertLessEqual(mh, m['work_h'])
+        self.assertIsNotNone(todo._inline_editor)
+        task_id = todo._inline_task_id
+        todo._inline_editor.replace_selection("Tarea de prueba")
+        self.assertTrue(todo._finish_inline_task())
+        self.assertIsNone(todo._inline_editor)
+        stored = ConfigManager(self.manager.config_path).get_widget('todo_list', 'notebooks')
+        task = next(task for nb in stored for task in nb['tasks'] if task['id'] == task_id)
+        self.assertEqual(task['text'], "Tarea de prueba")
 
-        outer = modal.winfo_children()[0]
-        foot = outer.winfo_children()[1]
-        self.assertLessEqual(foot.winfo_y() + foot.winfo_height(), mh + 2)
-        self.assertGreater(foot.winfo_height(), 20)
-
-        # Simulate grip drag resize from bottom-right corner and verify persistence
-        grip = foot.winfo_children()[0]
-        sx = grip.winfo_rootx() + 4
-        sy = grip.winfo_rooty() + 4
-        grip.event_generate('<ButtonPress-1>', rootx=sx, rooty=sy)
-        grip.event_generate('<B1-Motion>', rootx=sx + 70, rooty=sy + 60)
-        grip.event_generate('<ButtonRelease-1>', rootx=sx + 70, rooty=sy + 60)
-        self.pump()
-        self.assertGreater(modal.winfo_width(), mw)
-        self.assertGreater(modal.winfo_height(), mh)
-        self.assertEqual(todo.get_cfg('task_modal_w'), modal.winfo_width())
-        self.assertEqual(todo.get_cfg('task_modal_h'), modal.winfo_height())
-
-        # 2) Notebooks modal fits and resizes cleanly too
         todo._open_notebooks_modal()
         self.pump()
         nb_modal = todo._active_modal
         self.assertIsNotNone(nb_modal)
         self.assertTrue(nb_modal.winfo_exists())
         nb_w, nb_h = nb_modal.winfo_width(), nb_modal.winfo_height()
+        metrics = get_screen_metrics(nb_modal)
+        self.assertLessEqual(nb_w, metrics['work_w'])
+        self.assertLessEqual(nb_h, metrics['work_h'])
         nb_outer = nb_modal.winfo_children()[0]
         nb_foot = nb_outer.winfo_children()[1]
         self.assertLessEqual(nb_foot.winfo_y() + nb_foot.winfo_height(), nb_h + 2)
@@ -198,6 +208,35 @@ class WindowTests(unittest.TestCase):
 
         todo._close_modal()
         self.pump(.3)
+
+    def test_todo_custom_tag_survives_reload_and_stays_assigned(self):
+        widgets = DesktopWidgetManager(self.root, self.manager)
+        self.addCleanup(widgets.close)
+        todo = widgets.widgets['todo_list']
+        todo.show()
+        self.pump()
+        todo._open_new_task_modal()
+        task_id = todo._inline_task_id
+        todo._inline_editor.replace_selection("Tarea con etiqueta")
+        self.assertTrue(todo._finish_inline_task())
+
+        todo._open_create_tag_modal(task_id)
+        self.pump()
+        body = todo._active_modal.winfo_children()[0]
+        entry = next(child for child in body.winfo_children() if isinstance(child, tk.Entry))
+        entry.insert(0, "Seguimiento")
+        save = body.winfo_children()[-1].winfo_children()[0]
+        save.event_generate("<ButtonRelease-1>", x=5, y=5)
+        self.pump()
+        self.assertIsNone(todo._active_modal)
+
+        stored = ConfigManager(self.manager.config_path)
+        tag, = stored.get_widget('todo_list', 'custom_tags')
+        task = next(task for nb in stored.get_widget('todo_list', 'notebooks')
+                    for task in nb['tasks'] if task['id'] == task_id)
+        self.assertEqual(tag['name'], "Seguimiento")
+        self.assertEqual(task['tag'], tag['id'])
+        self.assertEqual(task['tag_color'], tag['color'])
 
     def test_folder_bg_opacity_controls_card_alpha_and_keeps_hit_test_floor(self):
         self.manager.set('appearance', 'folder_open_animation', 'ninguno')
@@ -227,7 +266,8 @@ class WindowTests(unittest.TestCase):
         center_a_high = bg_high.getpixel((bg_high.width // 2, bg_high.height // 2))[3]
         self.assertGreaterEqual(center_a_high, 235)
 
-    def test_folder_open_animations_complete_and_release_buffers(self):
+    @patch("group_flyout.user32.GetAsyncKeyState", return_value=0)
+    def test_folder_open_animations_complete_and_release_buffers(self, _keys):
         for style in ('elevacion', 'despliegue', 'rebote_suave', 'zoom_suave', 'cascada', 'cortina', 'energia', 'pulso_borde', 'ninguno'):
             with self.subTest(style=style):
                 self.manager.set('appearance', 'folder_open_animation', style)

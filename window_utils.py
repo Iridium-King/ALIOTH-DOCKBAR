@@ -1,8 +1,23 @@
 import os
+import subprocess
 from collections import OrderedDict
 import ctypes
 from ctypes import wintypes
 import tkinter as tk
+
+
+def launch_target(target, args=""):
+    """Open a Windows app, file or URI with the registered handler."""
+    target = target.strip()
+    args = (args or "").strip()
+    name = target.lower()
+    if name in ("explorer.exe", "explorer") and args.lower().startswith("shell:"):
+        subprocess.Popen(["explorer.exe", args])
+    elif args and not name.startswith(("http://", "https://", "shell:")):
+        os.startfile(target, arguments=args)
+    else:
+        os.startfile(target)
+
 
 user32 = ctypes.windll.user32
 gdi32 = ctypes.windll.gdi32
@@ -411,6 +426,13 @@ def animate_window(window, showing=True, on_done=None, layered_hwnd=None):
     cancel_window_animation(window)
     if not window.winfo_exists():
         return
+    if not getattr(window, "_motion_destroy_bound", False):
+        def stop_on_destroy(event):
+            if event.widget is window:
+                cancel_window_animation(window)
+
+        window.bind("<Destroy>", stop_on_destroy, add="+")
+        window._motion_destroy_bound = True
     started = time.monotonic()
     x, y = window.winfo_x(), window.winfo_y()
     if layered_hwnd and layered_hwnd in _surface_cache:
@@ -1184,6 +1206,7 @@ def share_path_via_email(path, display_name=""):
 
 _OUTLOOK_EXEC_EXTS = (".exe", ".bat", ".cmd", ".url", ".msi", ".com")
 _OUTLOOK_TEMP_PREFIX = "alioth_outlook_att_"
+_OUTLOOK_ATTACH_NUMBER = "http://schemas.microsoft.com/mapi/proptag/0x0E210003"
 
 
 def is_outlook_target(target_path, app_name=""):
@@ -1576,6 +1599,23 @@ def _outlook_mail_target(outlook, target_hwnd=None, action="auto", context=None)
     return outlook.CreateItem(0), None, "new"
 
 
+def _remove_outlook_attachment(mail, attachment):
+    try:
+        number = attachment.PropertyAccessor.GetProperty(_OUTLOOK_ATTACH_NUMBER)
+    except Exception:
+        number = None
+    try:
+        attachment.Delete()
+    except Exception:
+        # Outlook can report an error after deleting the attachment. Its Count
+        # may still include the failed addition, so enumerate actual objects.
+        if number is None or any(
+            item.PropertyAccessor.GetProperty(_OUTLOOK_ATTACH_NUMBER) == number
+            for item in mail.Attachments
+        ):
+            raise
+
+
 def attach_paths_to_outlook(paths, outlook_factory=None, target_hwnd=None, action="auto", context=None):
     """Attaches to the target reply/draft, replies to all, or composes a new email."""
     import shutil
@@ -1593,12 +1633,43 @@ def attach_paths_to_outlook(paths, outlook_factory=None, target_hwnd=None, actio
         else:
             outlook = outlook_factory()
 
-        mail, draft_win, mode = _outlook_mail_target(outlook, target_hwnd, action, context)
         ready_files, temp_dirs = prepare_outlook_attachments(paths)
         if not ready_files:
             raise ValueError("No hay archivos válidos para adjuntar.")
-        for file_path in ready_files:
-            mail.Attachments.Add(file_path, 1)  # olByValue
+        missing = next((path for path in ready_files if not os.path.isfile(path)), None)
+        if missing:
+            raise FileNotFoundError(f"No se encuentra el archivo para adjuntar: {os.path.basename(missing)}")
+
+        mail, draft_win, mode = _outlook_mail_target(outlook, target_hwnd, action, context)
+        added = []
+        try:
+            for file_path in ready_files:
+                added.append(mail.Attachments.Add(file_path, 1))  # olByValue
+        except Exception as exc:
+            rollback_failed = False
+            while added:
+                try:
+                    _remove_outlook_attachment(mail, added.pop())
+                except Exception:
+                    rollback_failed = True
+            if rollback_failed:
+                raise RuntimeError(
+                    f"{exc}\nRevisa los adjuntos del borrador antes de reintentar. "
+                    "No se pudieron retirar todos los archivos de este intento."
+                ) from exc
+            try:
+                attachments = mail.Attachments
+                stale = attachments.Count != sum(1 for _ in attachments)
+            except Exception:
+                stale = False
+            if stale:
+                raise RuntimeError(
+                    f"{exc}\nOutlook no actualizó la lista de adjuntos. "
+                    "Vuelve a abrir el borrador antes de reintentar."
+                ) from exc
+            raise
+        finally:
+            added.clear()
         if draft_win is not None:
             try:
                 if getattr(draft_win, "WindowState", None) == 1:  # olMinimized

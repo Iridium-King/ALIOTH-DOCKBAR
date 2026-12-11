@@ -4,6 +4,8 @@ import os
 import sys
 from pathlib import Path
 import tempfile
+import threading
+import time
 import tkinter as tk
 import unittest
 import uuid
@@ -11,10 +13,15 @@ from unittest.mock import patch
 from types import SimpleNamespace
 
 from PIL import Image, ImageDraw
+import win32con
+import win32gui
 from config import ConfigManager
 from desktop_widgets import PwaWidget
 from dock_window import DockWindow
+from group_flyout import GroupFlyout
+import hotkey_manager
 import icon_extractor
+import local_state
 from local_state import create_instance_mutex
 import todo_store
 from widget_runtime import WidgetRuntime
@@ -133,6 +140,100 @@ class ImageResourceTests(unittest.TestCase):
 
 
 class SharedDockTests(unittest.TestCase):
+    def test_hotkey_receiver_can_restart_and_dispatch_native_messages(self):
+        with patch.object(hotkey_manager.user32, 'RegisterHotKey', return_value=True), \
+             patch.object(hotkey_manager.user32, 'UnregisterHotKey', return_value=True):
+            for _ in range(2):
+                received = threading.Event()
+                manager = hotkey_manager.GlobalHotkeyManager(on_spotlight=received.set)
+                manager.start()
+                try:
+                    deadline = time.monotonic() + 2
+                    while not manager._hwnd and time.monotonic() < deadline:
+                        time.sleep(.01)
+                    hwnd = manager._hwnd
+                    self.assertTrue(hwnd)
+                    win32gui.SendMessage(hwnd, win32con.WM_NULL, 0, 1 << 40)
+                    win32gui.PostMessage(hwnd, win32con.WM_HOTKEY, 1001, 0)
+                    self.assertTrue(received.wait(2))
+                finally:
+                    manager.stop()
+                self.assertFalse(manager._thread.is_alive())
+                self.assertFalse(win32gui.IsWindow(hwnd))
+                self.assertFalse(manager._hotkey_ids)
+
+    def test_destroying_folder_owner_cancels_timers_and_releases_surface(self):
+        root = tk.Tk()
+        root.withdraw()
+        try:
+            folder = GroupFlyout(root, {'id': 'group', 'items': []}, (10, 10, 60, 60))
+            folder._render()
+            hwnd = folder.top_hwnd
+            self.assertIn(hwnd, window_utils._surface_cache)
+            self.assertIsNotNone(folder._check_job)
+            folder.close()
+        finally:
+            root.destroy()
+        self.assertIsNone(folder.window)
+        self.assertNotIn(hwnd, window_utils._surface_cache)
+        self.assertFalse(root.tk.call('after', 'info'))
+
+    def test_busy_settings_port_keeps_dock_and_native_panel_available_until_scoped_stop(self):
+        output, errors = sys.stdout, sys.stderr
+        try:
+            import main
+        finally:
+            sys.stdout, sys.stderr = output, errors
+        import settings_server
+
+        with tempfile.TemporaryDirectory(dir=Path(__file__).parent) as directory, \
+             settings_server.ReusableThreadingHTTPServer(
+                 ('127.0.0.1', 0), settings_server.SettingsApiHandler
+             ) as reserved:
+            config = ConfigManager(os.path.join(directory, 'config.json'))
+            config.set('general', 'start_with_windows', False)
+            for name, options in config.data['widgets'].items():
+                if options.get('enabled'):
+                    config.set_widget(name, 'enabled', False)
+            observed = []
+
+            def make_dock(*args, **kwargs):
+                dock = DockWindow(*args, **kwargs)
+                close = dock.close
+
+                def close_with_cleanup():
+                    dock.root.after_cancel(watchdog)
+                    close()
+
+                def overdue():
+                    observed.append("cierre fuera de plazo")
+                    dock.close()
+
+                def probe():
+                    dock.on_open_settings()
+                    observed.append(any(
+                        isinstance(child, tk.Toplevel) and child.title().startswith('Configuración de Alioth Dockbar')
+                        for child in dock.root.winfo_children()
+                    ))
+                    with patch.object(local_state, 'app_dir', return_value=os.path.join(directory, 'other')):
+                        observed.append(local_state.request_stop())
+                    observed.append(local_state.request_stop())
+
+                dock.close = close_with_cleanup
+                dock.root.after(200, probe)
+                watchdog = dock.root.after(4000, overdue)
+                return dock
+
+            with patch('config.ConfigManager', return_value=config), \
+                 patch('dock_window.DockWindow', side_effect=make_dock), \
+                 patch.object(DockWindow, '_collect_open_windows', return_value=(set(), [], [])), \
+                 patch.object(local_state, 'app_dir', return_value=directory), \
+                 patch('hotkey_manager.GlobalHotkeyManager'), \
+                 patch.object(settings_server, 'SERVER_PORT', reserved.server_port):
+                self.assertTrue(main.run_dock())
+            self.assertEqual(observed, [True, False, True])
+            self.assertIsNone(settings_server._server_instance)
+
     def test_main_shutdown_leaves_no_tk_timers_or_widget_runtime(self):
         output, errors = sys.stdout, sys.stderr
         try:

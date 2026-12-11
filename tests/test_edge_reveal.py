@@ -17,7 +17,8 @@ class EdgeRevealTests(unittest.TestCase):
         dock = module.DockWindow.__new__(module.DockWindow)
         dock.hwnd = 123
         dock.root = SimpleNamespace(winfo_screenwidth=lambda: 1920,
-                                    winfo_screenheight=lambda: 1080, after=Mock(), attributes=Mock())
+                                    winfo_screenheight=lambda: 1080, after=Mock(),
+                                    after_cancel=Mock(), attributes=Mock())
         dock.config_mgr = SimpleNamespace(get=lambda section, key, default=None: default)
         dock.is_revealed = revealed
         dock._prev_btn_down = False
@@ -69,6 +70,14 @@ class EdgeRevealTests(unittest.TestCase):
         self.assertTrue(args[-1] & module.SWP_NOACTIVATE)
         dock.root.attributes.assert_called_with('-topmost', True)
         dock._tuck_behind_windows.assert_not_called()
+
+    def test_immediate_edge_check_replaces_previous_timer(self):
+        dock, api = self.make_dock()
+        dock.root.after.side_effect = ['first', 'second']
+        self.poll(dock, api)
+        self.poll(dock, api)
+        dock.root.after_cancel.assert_called_once_with('first')
+        self.assertEqual(dock.edge_check_job, 'second')
 
     def test_hidden_dock_reveals_at_edge(self):
         dock, api = self.make_dock(revealed=False, covered=False)

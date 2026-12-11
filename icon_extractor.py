@@ -4,7 +4,7 @@ import shutil
 import hashlib
 import ctypes
 from ctypes import wintypes
-from PIL import Image, ImageDraw, ImageFont
+from PIL import Image, ImageDraw, ImageFont, ImageColor, ImageChops, ImageFilter
 from window_utils import alpha_rounded_rect
 
 user32 = ctypes.windll.user32
@@ -399,7 +399,58 @@ def import_custom_icon(source_path, size=128):
             print(f"[IconExtractor] Error saving custom icon: {e}")
     return None
 
-def generate_group_icon(group_item, size=128):
+def _group_folder_tile(size, appearance):
+    options = appearance or {}
+    style = options.get("folder_group_style", "classic")
+    if style not in ("outline", "acrylic", "glass", "classic"):
+        style = "classic"
+    def color(key, default):
+        try:
+            rgb = ImageColor.getrgb(options.get(key, default))
+            return rgb if len(rgb) == 3 else ImageColor.getrgb(default)
+        except (ValueError, TypeError, AttributeError):
+            return ImageColor.getrgb(default)
+    try:
+        opacity = max(0.0, min(1.0, float(options.get("folder_group_opacity", 232 / 255))))
+        border_width = max(0.5, min(3.0, float(options.get("folder_group_outline_width", 1.5))))
+    except (ValueError, TypeError, OverflowError):
+        opacity, border_width = 232 / 255, 1.5
+    rgb = color("folder_group_color", "#202736")
+    border_rgb = color("folder_group_outline_color", "#ffffff")
+    outlined = bool(options.get("folder_group_outline_enabled", True))
+    side = size * 2
+    mask = Image.new("L", (side, side))
+    shape = ImageDraw.Draw(mask)
+    if style == "classic":
+        shape.rounded_rectangle((8, 8, side - 9, side - 9), radius=int(side * .24), fill=255)
+    else:
+        radius = max(2, round(side * .08))
+        shape.rounded_rectangle((side*.04, side*.20, side*.96, side*.95), radius=radius, fill=255)
+        shape.rounded_rectangle((side*.06, side*.12, side*.43, side*.34), radius=radius*.7, fill=255)
+        shape.polygon(((side*.36, side*.12), (side*.42, side*.12),
+                       (side*.52, side*.22), (side*.35, side*.28)), fill=255)
+    tile = Image.new("RGBA", (side, side))
+    draw = ImageDraw.Draw(tile)
+    for y in range(side):
+        t = y / max(1, side - 1)
+        light = (.26 if style == "glass" else .12 if style == "acrylic" else 0) * (1-t)
+        tint = tuple(round(c + (255-c)*light) for c in rgb)
+        alpha = round(255 * opacity * (.65 + .35*t if style == "glass" else 1))
+        draw.line((0, y, side, y), fill=(*tint, alpha))
+    tile.putalpha(ImageChops.multiply(tile.getchannel("A"), mask))
+    if style == "classic":
+        alpha_rounded_rect(tile, (14, 12, side-15, side//2), radius=max(6, int(side*.24)-6),
+                           fill=(255, 255, 255, round(18 * opacity * 255 / 232)))
+    if outlined:
+        stroke = max(1, round(border_width * 2))
+        edge = ImageChops.subtract(mask, mask.filter(ImageFilter.MinFilter(stroke*2+1)))
+        border = Image.new("RGBA", tile.size, (*border_rgb, 0))
+        border.putalpha(edge.point(lambda a: round(a * (.33 if style == "classic" else .85))))
+        tile = Image.alpha_composite(tile, border)
+    return tile.resize((size, size), Image.Resampling.LANCZOS), style
+
+
+def generate_group_icon(group_item, size=128, appearance=None):
     """
     Creates an iOS/macOS style preview tile for a folder/group containing miniature icons.
     """
@@ -413,30 +464,12 @@ def generate_group_icon(group_item, size=128):
         except Exception:
             pass
 
-    # Create 2x supersampled macOS/iOS frosted glass folder squircle tile
-    ss = 2
-    hi_sz = size * ss
-    hi_tile = Image.new("RGBA", (hi_sz, hi_sz), (0, 0, 0, 0))
-    hd = ImageDraw.Draw(hi_tile, "RGBA")
-    radius = int(hi_sz * 0.24)
-    hd.rounded_rectangle(
-        [8, 8, hi_sz - 9, hi_sz - 9],
-        radius=radius,
-        fill=(32, 39, 54, 232),
-        outline=(255, 255, 255, 85),
-        width=3
-    )
-    # Soft top inner glass reflection (alpha-blended so top half keeps full glass opacity!)
-    alpha_rounded_rect(
-        hi_tile,
-        [14, 12, hi_sz - 15, hi_sz // 2],
-        radius=max(6, radius - 6),
-        fill=(255, 255, 255, 18)
-    )
-    base_tile = hi_tile.resize((size, size), Image.Resampling.LANCZOS)
+    base_tile, style = _group_folder_tile(size, appearance)
 
     sub_items = group_item.get("children", group_item.get("items", []))
     if not sub_items:
+        if style != "classic":
+            return base_tile
         # Draw a crisp empty-folder vector silhouette inside the frosted glass tile
         s = size / 128.0
         ed = ImageDraw.Draw(base_tile, "RGBA")
@@ -456,20 +489,20 @@ def generate_group_icon(group_item, size=128):
         return base_tile
 
     # 2x2 grid for up to 4 crisp mini icons
-    inner_pad = int(size * 0.14)
+    inner_pad = int(size * (0.14 if style == "classic" else 0.18))
     grid_gap = int(size * 0.08)
-    sub_size = (size - (inner_pad * 2) - grid_gap) // 2
+    sub_size = max(1, (size - (inner_pad * 2) - grid_gap) // 2)
+    top = inner_pad if style == "classic" else int(size * .32)
 
     positions = [
-        (inner_pad, inner_pad),
-        (inner_pad + sub_size + grid_gap, inner_pad),
-        (inner_pad, inner_pad + sub_size + grid_gap),
-        (inner_pad + sub_size + grid_gap, inner_pad + sub_size + grid_gap)
+        (inner_pad, top),
+        (inner_pad + sub_size + grid_gap, top),
+        (inner_pad, top + sub_size + grid_gap),
+        (inner_pad + sub_size + grid_gap, top + sub_size + grid_gap)
     ]
 
-    from PIL import ImageChops
     for idx, sub_it in enumerate(sub_items[:4]):
-        sub_img = get_or_create_icon(sub_it, size=sub_size)
+        sub_img = get_or_create_icon(sub_it, size=sub_size, appearance=appearance)
         if sub_img:
             sub_rgba = sub_img.convert("RGBA")
             if sub_rgba.size != (sub_size, sub_size):
@@ -977,11 +1010,11 @@ def normalize_icon_visual_size(pil_img, normalize=True, fill_ratio=0.90, scale_m
         return pil_img
 
 
-def get_or_create_icon(item, size=128):
+def get_or_create_icon(item, size=128, appearance=None):
     """Retrieves a PIL Image for a given dock item dict."""
     it_type = item.get("type", "app")
     if it_type == "group":
-        return generate_group_icon(item, size=size)
+        return generate_group_icon(item, size=size, appearance=appearance)
 
     icon_path = item.get("icon_path", "")
     if icon_path and os.path.exists(icon_path):

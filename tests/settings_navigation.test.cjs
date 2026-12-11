@@ -76,6 +76,30 @@ test('folder settings save in order and retain a disabled outline', async () => 
   assert.equal(element('w_dg_outline_width').disabled, true);
 });
 
+test('dock folder style and opacity changes share one save queue', async () => {
+  const {ctx, saved} = context();
+  let finishFirst;
+  const firstWrite = new Promise(resolve => { finishFirst = resolve; });
+  ctx.fetch = async (_, options) => {
+    saved.push(JSON.parse(options.body));
+    if (saved.length === 1) await firstWrite;
+    return {ok:true};
+  };
+  ctx.updateLabel = () => {};
+  vm.runInContext('let currentConfig = {};', ctx);
+  vm.runInContext(html.slice(html.indexOf('    async function saveSettingsPatch('),
+    html.indexOf('    function setWidgetsOnDockHover(')), ctx);
+  vm.runInContext(html.slice(html.indexOf('    function markDockFolderStyle('),
+    html.indexOf('    let _groupFolderStyle =')), ctx);
+  const pending = vm.runInContext(
+    "setDockFolderStyle('acrylic'); updateSetting('appearance', 'folder_group_opacity', 0.2)", ctx);
+  await Promise.resolve();
+  assert.deepEqual(saved, [{appearance:{folder_group_style:'acrylic', folder_group_opacity:0.65}}]);
+  finishFirst();
+  await pending;
+  assert.deepEqual(saved[1], {appearance:{folder_group_opacity:0.2}});
+});
+
 test('search finds accented settings across categories and clearing restores cards', () => {
   const {ctx, desktop, widgets, tabs, body, scroll} = context();
   vm.runInContext("filterSettings('acrilico transparencia')", ctx);

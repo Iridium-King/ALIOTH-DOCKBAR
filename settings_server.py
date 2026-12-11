@@ -53,6 +53,7 @@ _last_panel_open_ts = 0.0
 _dock_status_fn = None
 _api_token = secrets.token_urlsafe(32)
 _mutation_lock = threading.RLock()
+_dialog_lock = threading.Lock()
 
 
 def has_active_panel():
@@ -220,7 +221,8 @@ class SettingsApiHandler(BaseHTTPRequestHandler):
     def do_POST(self):
         if not self._allowed(False):
             return
-        if urllib.parse.urlparse(self.path).path == '/api/session':
+        path = urllib.parse.urlparse(self.path).path
+        if path == '/api/session':
             if not secrets.compare_digest(self.headers.get('X-Alioth-Token', ''), _api_token):
                 self._send_json({'error': 'Sesión inválida'}, 401)
                 return
@@ -236,8 +238,17 @@ class SettingsApiHandler(BaseHTTPRequestHandler):
             if not 0 <= length <= 2 * 1024 * 1024:
                 self._send_json({'error': 'Solicitud demasiado grande'}, 413)
                 return
-            with _mutation_lock:
-                self._handle_post()
+            body = self.rfile.read(length) if length else b"{}"
+            try:
+                payload = json.loads(body.decode("utf-8"))
+            except (UnicodeError, ValueError) as exc:
+                raise ValueError("JSON inválido") from exc
+            if not isinstance(payload, dict):
+                raise ValueError("La solicitud debe ser un objeto JSON")
+            dialog = path in ("/api/pick_color", "/api/pick_file", "/api/pick_icon",
+                              "/api/pick_widget_bg", "/api/pick_wallpaper_image")
+            with _dialog_lock if dialog else _mutation_lock:
+                self._handle_post(path, payload)
         except (ValueError, TypeError, KeyError) as exc:
             self._send_json({'error': str(exc)}, 400)
         except Exception as exc:
@@ -254,11 +265,12 @@ class SettingsApiHandler(BaseHTTPRequestHandler):
 
         if path == "/api/config":
             if _config_mgr_ref:
-                try:
-                    _config_mgr_ref.load()
-                except Exception:
-                    pass
-                self._send_json(_config_mgr_ref.data)
+                with _mutation_lock:
+                    try:
+                        _config_mgr_ref.load()
+                    except Exception:
+                        pass
+                    self._send_json(_config_mgr_ref.data)
             else:
                 self._send_json({"error": "No config manager"}, 500)
             return
@@ -459,7 +471,8 @@ class SettingsApiHandler(BaseHTTPRequestHandler):
                             cidx = int(child_idx)
                             if 0 <= cidx < len(children):
                                 target_it = children[cidx]
-                        im = icon_extractor.get_or_create_icon(target_it, size=48)
+                        im = icon_extractor.get_or_create_icon(
+                            target_it, size=48, appearance=_config_mgr_ref.data.get("appearance", {}))
                 elif raw_path:
                     temp_it = {"type": "app", "name": name_hint, "target": raw_path, "icon_path": ""}
                     im = icon_extractor.get_or_create_icon(temp_it, size=48)
@@ -523,49 +536,11 @@ class SettingsApiHandler(BaseHTTPRequestHandler):
         else:
             self.send_error(404, "File Not Found")
 
-    def _handle_post(self):
-        parsed = urllib.parse.urlparse(self.path)
-        path = parsed.path
-
-        content_length = int(self.headers.get("Content-Length", 0))
-        body = self.rfile.read(content_length) if content_length > 0 else b"{}"
-
-        try:
-            payload = json.loads(body.decode("utf-8")) if body else {}
-        except Exception as exc:
-            raise ValueError("JSON inválido") from exc
-        if not isinstance(payload, dict):
-            raise ValueError("La solicitud debe ser un objeto JSON")
-
+    def _handle_post(self, path, payload):
         if path == "/api/config":
             if _config_mgr_ref:
-                for section, vals in payload.items():
-                    if section == "widgets" and isinstance(vals, dict):
-                        if "widgets" not in _config_mgr_ref.data or not isinstance(_config_mgr_ref.data["widgets"], dict):
-                            _config_mgr_ref.data["widgets"] = {}
-                        for w_id, w_vals in vals.items():
-                            if isinstance(w_vals, dict):
-                                if w_id not in _config_mgr_ref.data["widgets"] or not isinstance(_config_mgr_ref.data["widgets"][w_id], dict):
-                                    _config_mgr_ref.data["widgets"][w_id] = {}
-                                _config_mgr_ref.data["widgets"][w_id].update(w_vals)
-                                _config_mgr_ref.mark_dirty("widgets", w_id)
-                            else:
-                                _config_mgr_ref.data["widgets"][w_id] = w_vals
-                                _config_mgr_ref.mark_dirty("widgets")
-                    elif section == "side_panels" and isinstance(vals, dict):
-                        for s_key, s_vals in vals.items():
-                            if s_key in ("left", "right") and isinstance(s_vals, dict):
-                                _config_mgr_ref.update_side_panel(s_key, s_vals)
-                    elif isinstance(vals, dict):
-                        if section not in _config_mgr_ref.data or not isinstance(_config_mgr_ref.data[section], dict):
-                            _config_mgr_ref.data[section] = {}
-                        _config_mgr_ref.data[section].update(vals)
-                        _config_mgr_ref.mark_dirty(section)
-                    else:
-                        _config_mgr_ref.data[section] = vals
-                        _config_mgr_ref.mark_dirty(section)
-                _config_mgr_ref.save()
-                if "general" in payload and isinstance(payload["general"], dict) and "start_with_windows" in payload["general"]:
+                _config_mgr_ref.apply_settings(payload)
+                if "start_with_windows" in payload.get("general", {}):
                     _config_mgr_ref.update_startup_shortcut(payload["general"]["start_with_windows"])
                 if _on_applied_ref:
                     _on_applied_ref()
@@ -576,8 +551,7 @@ class SettingsApiHandler(BaseHTTPRequestHandler):
 
         elif path == "/api/set_appearance":
             if _config_mgr_ref:
-                for k, v in payload.items():
-                    _config_mgr_ref.set("appearance", k, v)
+                _config_mgr_ref.apply_settings({"appearance": payload})
                 if _on_applied_ref:
                     _on_applied_ref()
                 self._send_json({"status": "ok"})
@@ -588,12 +562,8 @@ class SettingsApiHandler(BaseHTTPRequestHandler):
         elif path == "/api/set_widget":
             w_id = payload.get("widget_id")
             settings = payload.get("settings", {})
-            if _config_mgr_ref and w_id:
-                try:
-                    _config_mgr_ref.load()
-                except Exception:
-                    pass
-                _config_mgr_ref.update_widget(w_id, settings)
+            if _config_mgr_ref and isinstance(w_id, str) and w_id:
+                _config_mgr_ref.apply_settings({"widgets": {w_id: settings}})
                 if _on_applied_ref:
                     _on_applied_ref()
                 self._send_json({"status": "ok"})
@@ -1090,7 +1060,8 @@ class SettingsApiHandler(BaseHTTPRequestHandler):
                 if fpath and w_id and _config_mgr_ref:
                     from desktop_widgets import _import_widget_bg_image
                     cached_bg = _import_widget_bg_image(fpath)
-                    _config_mgr_ref.set_widget(w_id, "bg_image", cached_bg or fpath)
+                    with _mutation_lock:
+                        _config_mgr_ref.set_widget(w_id, "bg_image", cached_bg or fpath)
                     if _on_applied_ref:
                         _on_applied_ref()
                     self._send_json({"status": "ok", "bg_image": cached_bg or fpath})
@@ -1107,10 +1078,11 @@ class SettingsApiHandler(BaseHTTPRequestHandler):
                     filetypes=[("Imágenes", "*.png;*.jpg;*.jpeg;*.webp;*.bmp"), ("Todos", "*.*")],
                 )
                 if fpath and _config_mgr_ref:
-                    _config_mgr_ref.update_widget("desktop_wallpaper", {
-                        "image_path": fpath,
-                        "mode": "image",
-                    })
+                    with _mutation_lock:
+                        _config_mgr_ref.update_widget("desktop_wallpaper", {
+                            "image_path": fpath,
+                            "mode": "image",
+                        })
                     if _on_applied_ref:
                         _on_applied_ref()
                     self._send_json({"status": "ok", "image_path": fpath, "mode": "image"})

@@ -20,6 +20,7 @@ import window_utils
 from config import ConfigManager
 from custom_menu import CustomMenu
 from window_utils import (
+    launch_target,
     set_tool_window,
     update_layered_pil,
     release_layered_surface,
@@ -1748,7 +1749,8 @@ class DockWindow:
                     bname = os.path.basename(ic_p)
                     if ("cache" in ic_p.lower() and "icons" in ic_p.lower()) and not (bname.startswith("v2_") or bname.startswith("custom_")):
                         it["icon_path"] = ""
-                raw_ic = icon_extractor.get_or_create_icon(it, size=ic_sz)
+                raw_ic = icon_extractor.get_or_create_icon(
+                    it, size=ic_sz, appearance=self.config_mgr.data.get("appearance", {}))
                 self.icon_cache[it_id] = self._apply_item_icon_sizing(raw_ic, it)
 
         # Re-attach dynamic icons if show_open_windows is active
@@ -4094,6 +4096,13 @@ class DockWindow:
         self._place_above_desktop_below_apps()
 
     def _check_edge_sensor(self):
+        # An immediate check replaces the scheduled one.
+        job = getattr(self, "edge_check_job", None)
+        self.edge_check_job = None
+        if job:
+            self.root.after_cancel(job)
+        if getattr(self, "user_wants_exit", False):
+            return
         was_revealed = self.is_revealed
         autohide = self.config_mgr.get("general", "autohide", True)
         pos = self.config_mgr.get("general", "position", "bottom")
@@ -5310,17 +5319,7 @@ class DockWindow:
             self._trigger_launch_effect(it_id)
 
         try:
-            if target.startswith("http://") or target.startswith("https://") or target.startswith("shell:"):
-                os.startfile(target)
-            elif target.lower() in ("explorer.exe", "explorer") and args and args.strip().lower().startswith("shell:"):
-                subprocess.Popen(["explorer.exe", args.strip()])
-            elif os.path.exists(target) or target.lower().endswith(".exe"):
-                if args:
-                    subprocess.Popen(f'"{target}" {args}', shell=True)
-                else:
-                    os.startfile(target)
-            else:
-                os.startfile(target)
+            launch_target(target, args)
         except Exception as e:
             messagebox.showerror("Error al abrir", f"No se pudo iniciar '{target}':\n{e}", parent=self.root)
 

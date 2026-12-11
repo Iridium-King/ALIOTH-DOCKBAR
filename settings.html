@@ -2884,6 +2884,26 @@
           </div>
           <div class="card-body">
           <div class="setting-row">
+            <div class="setting-info"><span class="setting-label">Estilo de las carpetas del dock</span><span class="setting-desc">Se aplica a los iconos de grupo automáticos. Los iconos personalizados conservan su imagen.</span></div>
+            <div class="folder-styles dock-folder-styles" role="group" aria-label="Estilo de las carpetas del dock"><button type="button" class="folder-style" data-folder-style="outline" data-dock-folder-style="outline" onclick="setDockFolderStyle('outline')"><span class="folder-style-shape"></span>Contorno</button><button type="button" class="folder-style" data-folder-style="acrylic" data-dock-folder-style="acrylic" onclick="setDockFolderStyle('acrylic')"><span class="folder-style-shape"></span>Acrílico</button><button type="button" class="folder-style" data-folder-style="glass" data-dock-folder-style="glass" onclick="setDockFolderStyle('glass')"><span class="folder-style-shape"></span>Cristal</button><button type="button" class="folder-style" data-folder-style="classic" data-dock-folder-style="classic" onclick="setDockFolderStyle('classic')"><span class="folder-style-shape"></span>Clásico</button></div>
+          </div>
+          <div class="setting-row">
+            <div class="setting-info"><span class="setting-label">Color del icono de carpeta</span><span class="setting-desc">Tono del fondo del icono de grupo.</span></div>
+            <input type="color" id="folder_group_color" value="#202736" aria-label="Color del icono de carpeta" style="width:38px;height:30px;padding:2px;border:1px solid var(--border);border-radius:8px;background:transparent;cursor:pointer;" onchange="updateSetting('appearance', 'folder_group_color', this.value)">
+          </div>
+          <div class="setting-row">
+            <div class="setting-info"><span class="setting-label">Opacidad del icono de carpeta</span><span class="setting-desc">Cada estilo inicia con una transparencia que puedes ajustar.</span></div>
+            <div class="slider-container"><input type="range" id="folder_group_opacity" min="0" max="1" step="0.01" value="0.91" aria-label="Opacidad del icono de carpeta" oninput="updateLabel('lbl-folder_group_opacity', Math.round(this.value * 100) + '%')" onchange="updateSetting('appearance', 'folder_group_opacity', Number(this.value))"><span class="slider-val" id="lbl-folder_group_opacity"></span></div>
+          </div>
+          <div class="setting-row">
+            <div class="setting-info"><span class="setting-label">Borde del icono de carpeta</span><span class="setting-desc">Mostrar u ocultar su contorno.</span></div>
+            <label class="switch"><input type="checkbox" id="folder_group_outline_enabled" aria-label="Mostrar borde de las carpetas del dock" checked onchange="updateSetting('appearance', 'folder_group_outline_enabled', this.checked)"><span class="slider"></span></label>
+          </div>
+          <div class="setting-row">
+            <div class="setting-info"><span class="setting-label">Color y grosor del borde</span><span class="setting-desc">Apariencia del contorno del icono.</span></div>
+            <div style="display:flex;gap:10px;align-items:center;"><input type="color" id="folder_group_outline_color" value="#ffffff" aria-label="Color del borde de carpeta" style="width:38px;height:30px;padding:2px;border:1px solid var(--border);border-radius:8px;background:transparent;cursor:pointer;" onchange="updateSetting('appearance', 'folder_group_outline_color', this.value)"><div class="slider-container"><input type="range" id="folder_group_outline_width" min="0.5" max="3" step="0.1" value="1.5" aria-label="Grosor del borde de carpeta" oninput="updateLabel('lbl-folder_group_outline_width', this.value + ' px')" onchange="updateSetting('appearance', 'folder_group_outline_width', Number(this.value))"><span class="slider-val" id="lbl-folder_group_outline_width"></span></div></div>
+          </div>
+          <div class="setting-row">
             <div class="setting-info">
               <span class="setting-label">Transparencia / Opacidad del Fondo de Carpetas</span>
               <span class="setting-desc">Controla qué tan transparente u opaco se ve el panel de fondo al abrir una carpeta (los iconos permanecen 100% nítidos)</span>
@@ -2941,6 +2961,22 @@
             </label>
           </div>
           <div class="setting-row">
+            <div class="setting-info"><span class="setting-label">Líneas de los nombres</span><span class="setting-desc">Cantidad de líneas debajo de cada icono; los nombres largos terminan en puntos suspensivos.</span></div>
+            <select class="select-input" id="folder_label_lines" aria-label="Líneas de los nombres" onchange="updateSetting('appearance', 'folder_label_lines', Number(this.value))"><option value="1">1 línea</option><option value="2">2 líneas</option><option value="3">3 líneas</option><option value="4">4 líneas</option></select>
+          </div>
+          <div class="setting-row">
+            <div class="setting-info"><span class="setting-label">Ancho de los nombres</span><span class="setting-desc">Más espacio para leer nombres largos.</span></div>
+            <select class="select-input" id="folder_label_width" aria-label="Ancho de los nombres" onchange="updateSetting('appearance', 'folder_label_width', Number(this.value))"><option value="0">Automático</option><option value="108">Compacto · 108 px</option><option value="150">Cómodo · 150 px</option><option value="190">Amplio · 190 px</option><option value="230">Muy amplio · 230 px</option></select>
+          </div>
+          <div class="setting-row">
+            <div class="setting-info"><span class="setting-label">Alineación de los nombres</span><span class="setting-desc">Posición del texto dentro de cada columna.</span></div>
+            <select class="select-input" id="folder_label_align" aria-label="Alineación de los nombres" onchange="updateSetting('appearance', 'folder_label_align', this.value)"><option value="left">Izquierda</option><option value="center">Centrado</option><option value="right">Derecha</option></select>
+          </div>
+          <div class="setting-row">
+            <div class="setting-info"><span class="setting-label">Separación entre icono y nombre</span><span class="setting-desc">0 usa la separación automática.</span></div>
+            <div class="slider-container"><input type="range" id="folder_label_gap" min="0" max="30" step="1" value="0" aria-label="Separación entre icono y nombre" oninput="updateLabel('lbl-folder_label_gap', Number(this.value) === 0 ? 'Auto' : this.value + ' px')" onchange="updateSetting('appearance', 'folder_label_gap', Number(this.value))"><span class="slider-val" id="lbl-folder_label_gap"></span></div>
+          </div>
+          <div class="setting-row">
             <div class="setting-info">
               <span class="setting-label">Fuente y Tamaño en Carpetas</span>
               <span class="setting-desc">Tipografía de los nombres debajo de cada icono agrupado</span>
@@ -2973,6 +3009,22 @@
               <input type="color" id="folder_label_fg_input" style="opacity:0; width:0; height:0;" onchange="updateLabelColor('folder_label_fg', 'folder-lbl-fg-swatch', this.value)">
               <div class="color-swatch" id="folder-lbl-fg-swatch" title="Color de texto en carpetas" onclick="document.getElementById('folder_label_fg_input').click()"></div>
             </div>
+          </div>
+          <div class="setting-row">
+            <div class="setting-info"><span class="setting-label">Nombre completo al pasar el cursor</span><span class="setting-desc">Muestra el aviso cuando el nombre está recortado o los nombres están ocultos. Usa la fuente y tamaño elegidos arriba.</span></div>
+            <label class="switch"><input type="checkbox" id="folder_show_tooltips" aria-label="Mostrar nombre completo al pasar el cursor" checked onchange="updateSetting('appearance', 'folder_show_tooltips', this.checked)"><span class="slider"></span></label>
+          </div>
+          <div class="setting-row">
+            <div class="setting-info"><span class="setting-label">Colores del aviso flotante</span><span class="setting-desc">Fondo, texto y borde del nombre completo.</span></div>
+            <div style="display:flex;gap:10px;align-items:center;"><input type="color" id="folder_tooltip_bg" value="#080a10" aria-label="Fondo del aviso flotante" style="width:38px;height:30px;padding:2px;border:1px solid var(--border);border-radius:8px;background:transparent;cursor:pointer;" onchange="updateSetting('appearance', 'folder_tooltip_bg', this.value)"><input type="color" id="folder_tooltip_fg" value="#ffffff" aria-label="Texto del aviso flotante" style="width:38px;height:30px;padding:2px;border:1px solid var(--border);border-radius:8px;background:transparent;cursor:pointer;" onchange="updateSetting('appearance', 'folder_tooltip_fg', this.value)"><input type="color" id="folder_tooltip_border" value="#60a5fa" aria-label="Borde del aviso flotante" style="width:38px;height:30px;padding:2px;border:1px solid var(--border);border-radius:8px;background:transparent;cursor:pointer;" onchange="updateSetting('appearance', 'folder_tooltip_border', this.value)"></div>
+          </div>
+          <div class="setting-row">
+            <div class="setting-info"><span class="setting-label">Opacidad del aviso flotante</span><span class="setting-desc">Con 0% se muestra únicamente el texto.</span></div>
+            <div class="slider-container"><input type="range" id="folder_tooltip_opacity" min="0" max="1" step="0.01" value="0.99" aria-label="Opacidad del aviso flotante" oninput="updateLabel('lbl-folder_tooltip_opacity', Math.round(this.value * 100) + '%')" onchange="updateSetting('appearance', 'folder_tooltip_opacity', Number(this.value))"><span class="slider-val" id="lbl-folder_tooltip_opacity"></span></div>
+          </div>
+          <div class="setting-row">
+            <div class="setting-info"><span class="setting-label">Bordes redondeados del aviso</span><span class="setting-desc">Curvatura del recuadro del nombre completo.</span></div>
+            <div class="slider-container"><input type="range" id="folder_tooltip_radius" min="4" max="24" step="1" value="9" aria-label="Bordes redondeados del aviso" oninput="updateLabel('lbl-folder_tooltip_radius', this.value + ' px')" onchange="updateSetting('appearance', 'folder_tooltip_radius', Number(this.value))"><span class="slider-val" id="lbl-folder_tooltip_radius"></span></div>
           </div>
           </div>
         </div>
@@ -3928,6 +3980,7 @@
 
   <footer>
     <span style="font-size:12px; color:var(--text-muted);">Alioth Dockbar • Edición Corporativa sin Permisos de Admin</span>
+    <span id="settings-save-error" role="alert" hidden style="font-size:12px; color:var(--danger);"></span>
     <button class="btn" onclick="closeProjectPanel()">Cerrar Ventana</button>
   </footer>
 
@@ -5230,6 +5283,25 @@
       updateLabel('lbl-label-op', Math.round(parseFloat(lBgOp) * 100) + '%');
 
       // Folder icons & shortcut labels
+      const dockFolderDefaults = {
+        folder_group_color: '#202736', folder_group_opacity: 232/255,
+        folder_group_outline_enabled: true, folder_group_outline_color: '#ffffff', folder_group_outline_width: 1.5,
+        folder_label_lines: 2, folder_label_width: 0, folder_label_align: 'center', folder_label_gap: 0,
+        folder_show_tooltips: true, folder_tooltip_bg: '#080a10', folder_tooltip_fg: '#ffffff',
+        folder_tooltip_border: '#60a5fa', folder_tooltip_opacity: .99, folder_tooltip_radius: 9
+      };
+      for (const [key, fallback] of Object.entries(dockFolderDefaults)) {
+        const input = document.getElementById(key);
+        if (!input) continue;
+        const value = app[key] ?? fallback;
+        if (input.type === 'checkbox') input.checked = !!value;
+        else input.value = value;
+        const suffix = key.includes('opacity') ? Math.round(Number(value)*100)+'%' :
+          key === 'folder_label_gap' && Number(value) === 0 ? 'Auto' : value+' px';
+        updateLabel('lbl-'+key, suffix);
+      }
+      markDockFolderStyle(app.folder_group_style || 'classic');
+
       const fBgOp = app.folder_bg_opacity ?? 0.92;
       const fBgOpEl = document.getElementById('folder_bg_opacity');
       if (fBgOpEl) fBgOpEl.value = fBgOp;
@@ -5602,14 +5674,36 @@
       if (data.items) renderItems(data.items);
     }
 
-    async function updateSetting(section, key, value) {
+    async function saveSettingsPatch(patch, status = null) {
       try {
-        await fetch('/api/config', {
+        const response = await fetch('/api/config', {
           method: 'POST',
           headers: {'Content-Type': 'application/json'},
-          body: JSON.stringify({[section]: {[key]: value}})
+          body: JSON.stringify(patch)
         });
-      } catch (e) { console.error(e); }
+        if (!response.ok) throw new Error((await response.json()).error || 'Error al guardar');
+        if (status) status.hidden = true;
+      } catch (error) {
+        if (status) {
+          status.textContent = 'No se guardó el cambio de carpeta. Vuelve a intentarlo.';
+          status.hidden = false;
+        }
+        console.error(error);
+      }
+    }
+
+    let dockFolderSaveQueue = Promise.resolve();
+    function saveDockFolderPatch(appearance) {
+      dockFolderSaveQueue = dockFolderSaveQueue.then(() =>
+        saveSettingsPatch({appearance}, document.getElementById('settings-save-error')));
+      return dockFolderSaveQueue;
+    }
+
+    function updateSetting(section, key, value) {
+      if (section === 'appearance' && key.startsWith('folder_group_')) {
+        return saveDockFolderPatch({[key]: value});
+      }
+      return saveSettingsPatch({[section]: {[key]: value}});
     }
 
     function setWidgetsOnDockHover(val) {
@@ -6938,6 +7032,23 @@
       await resetItemIcon(idx, cIdx);
     }
 
+    function markDockFolderStyle(style) {
+      document.querySelectorAll('[data-dock-folder-style]').forEach(button => {
+        button.setAttribute('aria-pressed', String(button.dataset.dockFolderStyle === style));
+      });
+    }
+
+    function setDockFolderStyle(style) {
+      const opacity = {outline: .04, acrylic: .65, glass: .25, classic: 232/255}[style];
+      if (opacity === undefined) return;
+      markDockFolderStyle(style);
+      document.getElementById('folder_group_opacity').value = opacity;
+      updateLabel('lbl-folder_group_opacity', Math.round(opacity*100)+'%');
+      const appearance = {folder_group_style: style, folder_group_opacity: opacity};
+      if (currentConfig) Object.assign(currentConfig.appearance ||= {}, appearance);
+      return saveDockFolderPatch(appearance);
+    }
+
     let _groupFolderStyle = 'outline';
     let _folderSaveQueue = Promise.resolve();
 
@@ -6969,7 +7080,7 @@
       const ctx = canvas.getContext('2d');
       const appearance = groupFolderAppearance();
       const outlined = appearance.group_outline_enabled;
-      document.querySelectorAll('[data-folder-style]').forEach(button => {
+      document.querySelectorAll('.folder-styles:not(.dock-folder-styles) [data-folder-style]').forEach(button => {
         button.setAttribute('aria-pressed', String(button.dataset.folderStyle === _groupFolderStyle));
       });
       document.getElementById('w_dg_outline_color').disabled = !outlined;

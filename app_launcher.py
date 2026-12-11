@@ -8,7 +8,6 @@ import json
 import queue
 import math
 import os
-import subprocess
 import threading
 import time
 import tkinter as tk
@@ -19,6 +18,7 @@ import app_search
 import icon_extractor
 from custom_menu import CustomMenu
 from window_utils import (
+    launch_target,
     FLYOUT_ANIM_STYLES,
     GWL_EXSTYLE,
     WS_EX_NOACTIVATE,
@@ -529,14 +529,7 @@ class CustomAppLauncher:
         if not target:
             return
         try:
-            if target.lower() in ("explorer.exe", "explorer") and args.lower().startswith("shell:"):
-                subprocess.Popen(["explorer.exe", args])
-            elif target.startswith(("http://", "https://", "shell:")):
-                os.startfile(target)
-            elif args:
-                subprocess.Popen(f'"{target}" {args}', shell=True)
-            else:
-                os.startfile(target)
+            launch_target(target, args)
         except Exception as e:
             print(f"[Launcher] Launch error: {e}")
 

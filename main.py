@@ -7,11 +7,16 @@ if __name__ == "__main__" and sys.argv[1:] == ["--desktop-group-recovery"]:
     run_recovery()
     sys.exit(0)
 
+if __name__ == "__main__" and sys.argv[1:] == ["--stop"]:
+    from local_state import request_stop
+
+    sys.exit(0 if request_stop() else 1)
+
 import time
 import traceback
 import ctypes
 from ctypes import wintypes
-from local_state import create_instance_mutex, close_instance_mutex, desktop_name
+from local_state import create_instance_mutex, close_instance_mutex, create_stop_event, desktop_name, stop_requested
 from app_paths import app_dir
 
 # Enable True Native Per-Monitor V2 High-DPI Awareness for razor-sharp fonts and graphics
@@ -85,6 +90,7 @@ def run_dock():
     widgets_ref = [None]
     ui_queue = queue.SimpleQueue()
     ui_job = [None]
+    stop_event = None
 
     def _sync_widgets():
         runtime = widgets_ref[0]
@@ -147,6 +153,9 @@ def run_dock():
 
     def _drain_ui_queue():
         ui_job[0] = None
+        if stop_requested(stop_event):
+            dock.close()
+            return
         try:
             while not ui_queue.empty():
                 action = ui_queue.get_nowait()
@@ -183,6 +192,7 @@ def run_dock():
         ui_queue.put(_run)
 
     # Pre-start lightweight HTML settings API server in background thread
+    settings_server = None
     try:
         import settings_server
         settings_server.start_server(
@@ -197,9 +207,7 @@ def run_dock():
             dock_status_fn=dock.get_debug_status
         )
     except Exception as e:
-        print(f"[Settings Server] No se inició otra instancia: {e}")
-        dock.root.destroy()
-        return True
+        print(f"[Settings Server] Panel HTML no disponible: {e}")
 
     # Global Hotkey Manager (Spotlight & Launchpad)
     hotkey_mgr = None
@@ -216,17 +224,23 @@ def run_dock():
 
     # Widgets reuse this process while retaining independent desktop windows.
     try:
+        try:
+            stop_event = create_stop_event("dock")
+        except OSError as e:
+            print(f"[Dockbar] No se pudo registrar el cierre externo: {e}")
         _sync_widgets()
         dock.root.mainloop()
         return getattr(dock, 'user_wants_exit', False)
     finally:
+        close_instance_mutex(stop_event)
         if hotkey_mgr:
             try:
                 hotkey_mgr.stop()
             except Exception:
                 pass
         _before_close()
-        settings_server.stop_server()
+        if settings_server is not None:
+            settings_server.stop_server()
         if not dock.user_wants_exit:
             dock.close()
 

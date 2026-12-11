@@ -7,11 +7,12 @@ import ctypes
 from ctypes import wintypes
 import tkinter as tk
 from tkinter import simpledialog, filedialog, messagebox
-from PIL import Image, ImageTk, ImageDraw, ImageFont, ImageFilter, ImageChops
+from PIL import Image, ImageTk, ImageDraw, ImageFont, ImageFilter, ImageChops, ImageColor
 
 import icon_extractor
 from custom_menu import CustomMenu
 from window_utils import (
+    get_screen_metrics,
     FLYOUT_ANIM_STYLES,
     animate_window,
     cancel_window_animation,
@@ -106,6 +107,7 @@ class GroupFlyout:
         self.drag_x = 0
         self.drag_y = 0
         self.drag_target_idx = -1
+        self.first_row = 0
 
         self._load_icons()
         self._calculate_dimensions()
@@ -139,14 +141,37 @@ class GroupFlyout:
             cache[key] = f
         return f
 
+    def _folder_option(self, key, default):
+        return self.config_mgr.get("appearance", key, default) if self.config_mgr else default
+
+    def _folder_number(self, key, default, low, high):
+        try:
+            return max(low, min(high, float(self._folder_option(key, default))))
+        except (ValueError, TypeError, OverflowError):
+            return default
+
+    def _folder_color(self, key, default):
+        try:
+            rgb = ImageColor.getrgb(self._folder_option(key, default))
+            return rgb if len(rgb) == 3 else ImageColor.getrgb(default)
+        except (ValueError, TypeError, AttributeError):
+            return ImageColor.getrgb(default)
+
+    def _group_icon_options(self):
+        config = getattr(self, "config_mgr", None)
+        appearance = config.data.get("appearance", {}) if config else {}
+        return {key: value for key, value in appearance.items() if key.startswith("folder_group_")}
+
     def _load_icons(self):
         items = self._get_items_list()
         self.child_icons.clear()
         self._icon_variants = {}
+        self._folder_icon_options = self._group_icon_options()
         for it in items:
             it_id = it.get("id")
             try:
-                self.child_icons[it_id] = icon_extractor.get_or_create_icon(it, size=128)
+                self.child_icons[it_id] = icon_extractor.get_or_create_icon(
+                    it, size=128, appearance=self._folder_icon_options)
             except Exception:
                 self.child_icons[it_id] = None
         self._bg_cache = None
@@ -171,7 +196,8 @@ class GroupFlyout:
             if src is None and it_id not in self.child_icons:
                 item = next((it for it in self._get_items_list() if it.get('id') == it_id), None)
                 if item is not None:
-                    src = icon_extractor.get_or_create_icon(item, size=128)
+                    src = icon_extractor.get_or_create_icon(
+                        item, size=128, appearance=self._group_icon_options())
                     self.child_icons[it_id] = src
             if src is None:
                 return None, None
@@ -225,16 +251,16 @@ class GroupFlyout:
             self.cols = 5
         else:
             self.cols = 6
-        self.rows = max(1, math.ceil(max(1, n) / self.cols))
-
         icon_sz, _icon_hov = self._icon_sizes()
         self._last_icon_sz = icon_sz
         show_labels, _fam, fsz, _bold, _italic, _fg = self._label_style()
         line_step = max(13, int(fsz * 1.28))
+        label_lines = int(self._folder_number("folder_label_lines", 2, 1, 4))
         if show_labels:
-            label_gap = max(9, int(fsz * 0.75))
-            self.cell_w = max(108, icon_sz + 48, 76 + fsz * 3, int(fsz * 5.6))
-            self.cell_h = max(106, 11 + icon_sz + label_gap + int(line_step * 1.8) + 12)
+            label_gap = int(self._folder_number("folder_label_gap", 0, 0, 30)) or max(9, int(fsz * 0.75))
+            label_width = int(self._folder_number("folder_label_width", 0, 0, 260))
+            self.cell_w = max(icon_sz + 24, label_width) if label_width else max(108, icon_sz + 48, 76 + fsz * 3, int(fsz * 5.6))
+            self.cell_h = max(106, 11 + icon_sz + label_gap + int(line_step * (label_lines - .2)) + 12)
         else:
             self.cell_w = max(72, icon_sz + 36)
             self.cell_h = max(64, icon_sz + 24)
@@ -243,8 +269,22 @@ class GroupFlyout:
         self.footer_h = 38
         self.pad_bottom = 10
 
-        self.card_w = max(210, self.cols * self.cell_w + self.pad_x * 2)
-        self.card_h = self.pad_top + self.rows * self.cell_h + self.footer_h + self.pad_bottom
+        ix1, iy1, ix2, iy2 = self.item_rect
+        self.screen = get_screen_metrics(point=(
+            self.parent.winfo_rootx() + (ix1 + ix2) // 2,
+            self.parent.winfo_rooty() + (iy1 + iy2) // 2,
+        ))
+        available_w = max(1, self.screen["work_w"] - self.SHADOW_M * 2 - 8)
+        grid_w = max(1, available_w - self.pad_x * 2)
+        self.cell_w = min(self.cell_w, grid_w)
+        self.cols = max(1, min(self.cols, grid_w // self.cell_w))
+        self.rows = max(1, math.ceil(max(1, n) / self.cols))
+        chrome_h = self.pad_top + self.footer_h + self.pad_bottom
+        grid_h = self.screen["work_h"] - self.SHADOW_M * 2 - chrome_h - 8
+        self.visible_rows = max(1, min(self.rows, grid_h // self.cell_h))
+        self.first_row = min(self.first_row, self.rows - self.visible_rows)
+        self.card_w = min(available_w, max(210, self.cols * self.cell_w + self.pad_x * 2))
+        self.card_h = chrome_h + self.visible_rows * self.cell_h
         self.win_w = self.card_w + self.SHADOW_M * 2
         self.win_h = self.card_h + self.SHADOW_M * 2
         self._bg_cache = None
@@ -253,6 +293,8 @@ class GroupFlyout:
         if not self.window or not self.window.winfo_exists():
             return
         self._stop_open_animation(render_final=False)
+        if self._group_icon_options() != self._folder_icon_options:
+            self._load_icons()
         cur_icon_sz, _ = self._icon_sizes()
         if getattr(self, "_last_icon_sz", None) != cur_icon_sz:
             self._icon_variants = {}
@@ -262,8 +304,6 @@ class GroupFlyout:
 
     def _compute_geometry(self):
         """Positions the card so its caret points at the dock icon, clamped to screen."""
-        sw = self.parent.winfo_screenwidth()
-        sh = self.parent.winfo_screenheight()
         parent_x = self.parent.winfo_rootx()
         parent_y = self.parent.winfo_rooty()
         ix1, iy1, ix2, iy2 = self.item_rect
@@ -288,8 +328,8 @@ class GroupFlyout:
             x = s_ix1 - gap - C - M - self.card_w
             y = icy - self.win_h // 2
 
-        x = max(4 - M, min(sw - self.win_w + M - 4, x))
-        y = max(4 - M, min(sh - self.win_h + M - 4, y))
+        x = max(self.screen["work_left"] + 4, min(self.screen["work_right"] - self.win_w - 4, x))
+        y = max(self.screen["work_top"] + 4, min(self.screen["work_bottom"] - self.win_h - 4, y))
         self.win_x, self.win_y = int(x), int(y)
         self.caret_side = pos
         lo = M + self.CARD_R + C
@@ -338,8 +378,10 @@ class GroupFlyout:
         self.canvas.bind("<B1-Motion>", self._on_drag)
         self.canvas.bind("<ButtonRelease-1>", self._on_release)
         self.canvas.bind("<Button-3>", self._on_right_click)
+        self.canvas.bind("<MouseWheel>", self._on_wheel)
 
         self.window.bind("<Escape>", lambda e: self.close())
+        self.window.bind("<Destroy>", self._on_window_destroyed, add="+")
 
         self.window.update_idletasks()
         self.esc_was_released = False
@@ -420,7 +462,7 @@ class GroupFlyout:
         )
 
     def _check_click_outside(self):
-        if not self.window or not self.window.winfo_exists():
+        if getattr(self, "_closing", False) or not self.window or not self.window.winfo_exists():
             return
 
         now = time.time()
@@ -609,7 +651,10 @@ class GroupFlyout:
         item_font = resolve_styled_font(lbl_fam, lbl_sz, bold=lbl_bold, italic=lbl_italic)
         line_step = max(13, int(lbl_sz * 1.28))
         btn_font = self._font("btn")
-        tip_font = self._font("tip")
+        tip_font = item_font
+        label_lines = int(self._folder_number("folder_label_lines", 2, 1, 4))
+        label_align = self._folder_option("folder_label_align", "center")
+        show_tooltips = bool(self._folder_option("folder_show_tooltips", True))
         items = self._get_items_list()
 
         self.action_boxes = []
@@ -628,8 +673,11 @@ class GroupFlyout:
             draw.text((w / 2.0, grid_top + self.cell_h / 2.0 - 8), "Carpeta vacía", fill=(203, 213, 225, 235), font=self._font("empty"), anchor="mm")
             draw.text((w / 2.0, grid_top + self.cell_h / 2.0 + 12), "Clic derecho para añadir", fill=(148, 163, 184, 220), font=self._font("item"), anchor="mm")
 
-        for idx, child in enumerate(items):
-            row, col = divmod(idx, self.cols)
+        first = self.first_row * self.cols
+        stop = min(len(items), first + self.visible_rows * self.cols)
+        for idx in range(first, stop):
+            child = items[idx]
+            row, col = divmod(idx - first, self.cols)
             cx1 = gx0 + col * self.cell_w
             cy1 = grid_top + row * self.cell_h
             cx2, cy2 = cx1 + self.cell_w, cy1 + self.cell_h
@@ -686,16 +734,19 @@ class GroupFlyout:
             full = child.get("name", "App") or "App"
             truncated = False
             if show_labels:
-                lines, truncated = self._wrap_label(draw, full, item_font, self.cell_w - 10)
-                ly = cy1 + 11 + icon_sz + max(9, int(lbl_sz * 0.75))
+                lines, truncated = self._wrap_label(draw, full, item_font, self.cell_w - 10, label_lines)
+                label_gap = self._folder_number("folder_label_gap", 0, 0, 30) or max(9, int(lbl_sz * 0.75))
+                ly = cy1 + 11 + icon_sz + label_gap
                 if cascade_t is not None:
                     ly += (1.0 - (1.0 - (1.0 - ip) ** 3)) * 8.0
                     lbl_a = int(round(255 * min(1.0, ip / 0.72)))
                     col_txt = (*lbl_rgb, lbl_a)
                 else:
-                    col_txt = (255, 255, 255, 255) if (is_hov or is_drag_tgt) else ((148, 163, 184, 210) if is_drag_src else (*lbl_rgb, 255))
+                    col_txt = (148, 163, 184, 210) if is_drag_src else (*lbl_rgb, 255)
+                label_x, anchor = ((cx1 + 5, "lm") if label_align == "left" else
+                                   (cx2 - 5, "rm") if label_align == "right" else ((cx1 + cx2) / 2, "mm"))
                 for li, ln in enumerate(lines):
-                    draw.text(((cx1 + cx2) / 2.0, ly + li * line_step), ln, fill=col_txt, font=item_font, anchor="mm")
+                    draw.text((label_x, ly + li * line_step), ln, fill=col_txt, font=item_font, anchor=anchor)
 
             # Subtle running-app indicator dot below cell when open
             if self.get_item_windows_fn and cascade_t is None:
@@ -708,12 +759,13 @@ class GroupFlyout:
                 except Exception:
                     pass
 
-            if is_hov and truncated and show_labels and not self.is_dragging:
+            if is_hov and show_tooltips and (truncated or not show_labels) and not self.is_dragging:
                 hovered_tip = (cx1, cy1, cx2, cy2, full)
 
-        # Minimalist Footer: single centered "Desagrupar" pill button
+        # Keep the footer visible while the grid scrolls.
         footer_y = h - M - self.footer_h - self.pad_bottom + 8
-        btn_w = min(136, self.card_w - self.pad_x * 2)
+        scrollable = self.rows > self.visible_rows
+        btn_w = min(136, self.card_w - self.pad_x * 2 - (60 if scrollable else 0))
         bh = 28
         bx1 = ox + (self.card_w - btn_w) // 2
         bx2 = bx1 + btn_w
@@ -736,6 +788,19 @@ class GroupFlyout:
         alpha_rounded_rect(composite, [sx + 6, cy + 2, sx + 10, cy + 6], radius=1, fill=txt_col)
         draw.text((sx + gw, cy), label, fill=txt_col, font=btn_font, anchor="lm")
 
+        if scrollable:
+            for action, left, glyph, enabled in (
+                ("previous", bx1 - 30, "‹", self.first_row > 0),
+                ("next", bx2 + 4, "›", self.first_row + self.visible_rows < self.rows),
+            ):
+                right = left + 26
+                if enabled:
+                    self.action_boxes.append((left, by1, right, by2, action))
+                fill = (96, 165, 250, 68) if self.hovered_action == action else (255, 255, 255, 16)
+                alpha_rounded_rect(composite, [left, by1, right, by2], radius=9, fill=fill)
+                color = (240, 246, 255, 255) if enabled else (148, 163, 184, 128)
+                draw.text(((left + right) / 2, cy), glyph, font=btn_font, fill=color, anchor="mm")
+
         # Floating lifted icon under cursor while drag-reordering
         if self.is_dragging and 0 <= self.pressed_idx < len(items):
             drag_child = items[self.pressed_idx]
@@ -751,15 +816,23 @@ class GroupFlyout:
         # Tooltip for truncated names (floats cleanly above hovered cell / top rim without touching labels!)
         if hovered_tip and not self.is_dragging:
             hx1, hy1, hx2, hy2, full = hovered_tip
-            tb = draw.textbbox((0, 0), full, font=tip_font)
-            tw = (tb[2] - tb[0]) + 20
-            th = (tb[3] - tb[1]) + 10
+            tip_lines, _ = self._wrap_label(draw, full, tip_font, max(32, min(560, w - 40)),
+                                            max_lines=max(1, (h - 28) // line_step))
+            tw = max((draw.textlength(line, font=tip_font) for line in tip_lines), default=0) + 20
+            th = len(tip_lines) * line_step + 12
             hcx = (hx1 + hx2) // 2
             tx1 = max(6, min(w - tw - 6, hcx - tw // 2))
-            ty1 = max(2, hy1 - th + 6)
-            ty2 = ty1 + th
-            alpha_rounded_rect(composite, [tx1, ty1, tx1 + tw, ty2], radius=9, fill=(8, 10, 16, 252), outline=(96, 165, 250, 210), width=1)
-            draw.text((tx1 + tw / 2.0, (ty1 + ty2) / 2.0), full, fill=(255, 255, 255, 255), font=tip_font, anchor="mm")
+            ty1 = max(4, min(h - th - 4, hy1 - th + 6))
+            bg_rgb = self._folder_color("folder_tooltip_bg", "#080a10")
+            fg_rgb = self._folder_color("folder_tooltip_fg", "#ffffff")
+            border_rgb = self._folder_color("folder_tooltip_border", "#60a5fa")
+            tip_alpha = round(255 * self._folder_number("folder_tooltip_opacity", .99, 0, 1))
+            tip_radius = int(self._folder_number("folder_tooltip_radius", 9, 4, 24))
+            alpha_rounded_rect(composite, (tx1, ty1, tx1 + tw, ty1 + th), radius=tip_radius,
+                               fill=(*bg_rgb, tip_alpha), outline=(*border_rgb, min(210, tip_alpha)), width=1)
+            for li, line in enumerate(tip_lines):
+                draw.text((tx1 + tw / 2, ty1 + 6 + line_step * (li + .5)), line,
+                          fill=(*fg_rgb, 255), font=tip_font, anchor="mm")
 
         if alpha_mult < 1.0 or rise:
             a = composite.getchannel("A").point(lambda v: int(v * alpha_mult))
@@ -826,7 +899,7 @@ class GroupFlyout:
     def _on_motion(self, event):
         x, y = event.x, event.y
         new_hover = -1
-        for idx, (x1, y1, x2, y2, child) in enumerate(self.item_boxes):
+        for idx, (x1, y1, x2, y2, child) in enumerate(self.item_boxes, self.first_row * self.cols):
             if x1 <= x <= x2 and y1 <= y <= y2:
                 new_hover = idx
                 break
@@ -850,6 +923,25 @@ class GroupFlyout:
             if not getattr(self, "_open_anim_job", None):
                 self._render()
 
+    def _scroll_rows(self, step):
+        row = max(0, min(self.rows - self.visible_rows, self.first_row + step))
+        if row == self.first_row:
+            return
+        self._stop_open_animation(render_final=False)
+        self.first_row = row
+        self.hovered_idx = -1
+        self.hovered_action = None
+        self.drag_target_idx = -1
+        self._render()
+
+    def _on_wheel(self, event):
+        if event.delta and (self.pressed_idx < 0 or self.is_dragging):
+            steps = max(1, abs(event.delta) // 120)
+            self._scroll_rows(-steps if event.delta > 0 else steps)
+            if self.is_dragging:
+                self._on_drag(event)
+        return "break"
+
     def _on_press(self, event):
         self._stop_open_animation(render_final=True)
         x, y = event.x, event.y
@@ -866,7 +958,7 @@ class GroupFlyout:
                 self.pressed_action = action
                 return
 
-        for idx, (x1, y1, x2, y2, _child) in enumerate(self.item_boxes):
+        for idx, (x1, y1, x2, y2, _child) in enumerate(self.item_boxes, self.first_row * self.cols):
             if x1 <= x <= x2 and y1 <= y <= y2:
                 self.pressed_idx = idx
                 return
@@ -885,7 +977,7 @@ class GroupFlyout:
         self.drag_y = event.y
         best_idx = self.pressed_idx
         best_dist = float("inf")
-        for idx, (x1, y1, x2, y2, _child) in enumerate(self.item_boxes):
+        for idx, (x1, y1, x2, y2, _child) in enumerate(self.item_boxes, self.first_row * self.cols):
             cx, cy = (x1 + x2) * 0.5, (y1 + y2) * 0.5
             d = math.hypot(event.x - cx, event.y - cy)
             if d < best_dist:
@@ -923,13 +1015,17 @@ class GroupFlyout:
             return
 
         x, y = event.x, event.y
-        if src_action == "unpack":
+        if src_action is not None:
             for x1, y1, x2, y2, action in self.action_boxes:
-                if action == "unpack" and x1 <= x <= x2 and y1 <= y <= y2:
-                    self._unpack_group()
+                if action == src_action and x1 <= x <= x2 and y1 <= y <= y2:
+                    if action == "unpack":
+                        self._unpack_group()
+                    else:
+                        self._scroll_rows(-1 if action == "previous" else 1)
                     return
             return
 
+        src_idx -= self.first_row * self.cols
         if 0 <= src_idx < len(self.item_boxes):
             x1, y1, x2, y2, child = self.item_boxes[src_idx]
             if x1 <= x <= x2 and y1 <= y <= y2:
@@ -1330,13 +1426,20 @@ class GroupFlyout:
         else:
             self._finish_close()
 
+    def _on_window_destroyed(self, event):
+        if event.widget is self.window:
+            self._closing = True
+            self.window = None
+            self._finish_close()
+
     def _finish_close(self):
         self._stop_open_animation(render_final=False)
         if self._refresh_job:
             self.parent.after_cancel(self._refresh_job)
             self._refresh_job = None
-        if self.window:
-            cancel_window_animation(self.window)
+        window, self.window = self.window, None
+        if window:
+            cancel_window_animation(window)
         if getattr(self, "active_menu", None):
             try:
                 self.active_menu.close()
@@ -1362,12 +1465,11 @@ class GroupFlyout:
             release_layered_surface(self.top_hwnd)
             self.top_hwnd = None
 
-        if self.window:
+        if window:
             try:
-                self.window.destroy()
+                window.destroy()
             except Exception:
                 pass
-            self.window = None
 
         self.photo_ref = None
         self.canvas = None

@@ -15,7 +15,6 @@ import ctypes
 from ctypes import wintypes
 import os
 import queue
-import subprocess
 import threading
 import time
 import tkinter as tk
@@ -27,6 +26,7 @@ import icon_extractor
 from custom_menu import CustomMenu
 from launchpad_window import _PIL_ICON_CACHE, _PIL_LOCK
 from window_utils import (
+    launch_target,
     alpha_rounded_rect,
     copy_files_to_clipboard,
     copy_text_to_clipboard,
@@ -505,17 +505,9 @@ class UniversalSpotlight:
                 self._notify(f"Copiado: {val}")
             return
         try:
-            if target.lower() in ("explorer.exe", "explorer") and args.lower().startswith("shell:"):
-                subprocess.Popen(["explorer.exe", args])
-            elif args:
-                subprocess.Popen(f'"{target}" {args}', shell=True)
-            else:
-                os.startfile(target)
-        except Exception:
-            try:
-                subprocess.Popen([target], shell=True)
-            except Exception as e:
-                print(f"[Spotlight] Error al ejecutar: {e}")
+            launch_target(target, args)
+        except Exception as e:
+            print(f"[Spotlight] Error al ejecutar: {e}")
 
     def _launch_selected(self):
         if not self.results:

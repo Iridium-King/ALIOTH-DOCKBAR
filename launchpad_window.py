@@ -16,7 +16,6 @@ from ctypes import wintypes
 import math
 import os
 import queue
-import subprocess
 import threading
 import time
 import tkinter as tk
@@ -27,6 +26,7 @@ import app_launcher
 import icon_extractor
 from custom_menu import CustomMenu
 from window_utils import (
+    launch_target,
     force_window_foreground,
     open_file_location,
     resolve_shortcut_target,
@@ -1223,14 +1223,7 @@ class FullscreenLaunchpad:
         if not target:
             return
         try:
-            if target.lower() in ("explorer.exe", "explorer") and args.lower().startswith("shell:"):
-                subprocess.Popen(["explorer.exe", args])
-            elif target.startswith(("http://", "https://", "shell:")):
-                os.startfile(target)
-            elif args:
-                subprocess.Popen(f'"{target}" {args}', shell=True)
-            else:
-                os.startfile(target)
+            launch_target(target, args)
         except Exception as e:
             print(f"[Launchpad] Error ejecutando app: {e}")
 

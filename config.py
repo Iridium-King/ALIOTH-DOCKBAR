@@ -2,6 +2,7 @@ import os
 import sys
 import time
 import json
+import math
 import uuid
 import copy
 from functools import wraps
@@ -143,6 +144,22 @@ DEFAULT_CONFIG = {
         "label_bold": False,
         "label_italic": False,
         "label_bg_opacity": 0.90,
+        "folder_group_style": "classic",
+        "folder_group_color": "#202736",
+        "folder_group_opacity": 232 / 255,
+        "folder_group_outline_enabled": True,
+        "folder_group_outline_color": "#ffffff",
+        "folder_group_outline_width": 1.5,
+        "folder_label_lines": 2,
+        "folder_label_align": "center",
+        "folder_label_width": 0,
+        "folder_label_gap": 0,
+        "folder_show_tooltips": True,
+        "folder_tooltip_bg": "#080a10",
+        "folder_tooltip_fg": "#ffffff",
+        "folder_tooltip_border": "#60a5fa",
+        "folder_tooltip_opacity": 0.99,
+        "folder_tooltip_radius": 9,
         "folder_icon_size": 56,
         "folder_bg_opacity": 0.92,
         "folder_open_animation": "despliegue", # "elevacion", "despliegue", "rebote_suave", "zoom_suave", "cascada", "cortina", "energia", "pulso_borde", "ninguno"
@@ -376,6 +393,22 @@ def _config_write(fn):
     return locked
 
 
+def _validate_settings_patch(updates, defaults, check_values=False):
+    for key, value in updates.items():
+        default = defaults.get(key)
+        if isinstance(default, dict):
+            if not isinstance(value, dict):
+                raise ValueError(f"{key} debe ser un objeto.")
+            _validate_settings_patch(value, default, check_values or key in ("general", "appearance"))
+        elif isinstance(default, list) and not isinstance(value, list):
+            raise ValueError(f"{key} debe ser una lista.")
+        elif check_values and type(default) in (str, bool) and type(value) is not type(default):
+            raise ValueError(f"Tipo inválido para {key}.")
+        elif check_values and type(default) in (int, float):
+            if type(value) not in (int, float) or not math.isfinite(value):
+                raise ValueError(f"{key} debe ser un número válido.")
+
+
 class ConfigManager:
     def __init__(self, config_path=DEFAULT_CONFIG_PATH):
         self.config_path = config_path
@@ -446,8 +479,7 @@ class ConfigManager:
 
     @_config_write
     def save(self, data=None):
-        if data is not None:
-            self.data = data
+        current = self.data if data is None else data
         tmp_path = f"{self.config_path}.{os.getpid()}.tmp"
         with _ConfigFileMutex():
             try:
@@ -457,7 +489,7 @@ class ConfigManager:
                         disk_data = json.load(rf)
                     if not isinstance(disk_data, dict):
                         raise ValueError('La configuración debe ser un objeto JSON.')
-                merged = merge_changes(self._baseline, self.data, disk_data)
+                merged = merge_changes(self._baseline, current, disk_data)
                 _deep_merge_defaults(merged, DEFAULT_CONFIG)
                 with open(tmp_path, "w", encoding="utf-8") as f:
                     json.dump(merged, f, indent=4, ensure_ascii=False)
@@ -507,6 +539,53 @@ class ConfigManager:
     def get_widget(self, name, key, default=None):
         return self.data.get("widgets", {}).get(name, {}).get(key, default)
 
+    @_config_write
+    def apply_settings(self, updates):
+        """Validate a panel patch and save it as one change."""
+        if any(not isinstance(value, dict) for value in updates.values()):
+            raise ValueError("Cada sección de configuración debe ser un objeto.")
+        _validate_settings_patch(updates, DEFAULT_CONFIG)
+        widgets = updates.get("widgets", {})
+        if any(not isinstance(value, dict) for value in widgets.values()):
+            raise ValueError("Los ajustes de cada widget deben ser un objeto.")
+        sides = updates.get("side_panels", {})
+        if any(side not in ("left", "right") for side in sides):
+            raise ValueError("Panel lateral inválido.")
+        general = updates.get("general", {})
+        if "position" in general and general["position"] not in ("top", "bottom", "left", "right"):
+            raise ValueError("Posición del dock inválida.")
+        appearance = updates.get("appearance", {})
+        ranges = {
+            "folder_group_opacity": (0, 1), "folder_group_outline_width": (0.5, 3),
+            "folder_label_lines": (1, 4), "folder_label_width": (0, 260),
+            "folder_label_gap": (0, 30), "folder_tooltip_opacity": (0, 1),
+            "folder_tooltip_radius": (4, 24),
+        }
+        for key in appearance.keys() & ranges.keys():
+            value = appearance[key]
+            low, high = ranges[key]
+            if not low <= value <= high:
+                raise ValueError(f"{key} debe estar entre {low} y {high}.")
+
+        draft = copy.deepcopy(self.load())
+        for section, values in updates.items():
+            if section in ("widgets", "side_panels"):
+                continue
+            if not isinstance(draft.get(section), dict):
+                draft[section] = {}
+            draft[section].update(values)
+        if widgets and not isinstance(draft.get("widgets"), dict):
+            draft["widgets"] = copy.deepcopy(DEFAULT_CONFIG["widgets"])
+        for name, values in widgets.items():
+            current = draft["widgets"].get(name)
+            if not isinstance(current, dict):
+                current = copy.deepcopy(DEFAULT_CONFIG["widgets"].get(name, {}))
+                draft["widgets"][name] = current
+            current.update(values)
+        for side, values in sides.items():
+            self._apply_side_panel(draft.setdefault("side_panels", {}), side, values)
+        self.save(draft)
+
     def set_widget(self, name, key, value):
         self.update_widget(name, {key: value})
 
@@ -518,9 +597,14 @@ class ConfigManager:
 
     @_config_write
     def update_side_panel(self, side, settings):
+        self._apply_side_panel(self.data.setdefault("side_panels", {}), side, settings)
+        self._dirty_sections.add("side_panels")
+        self.save()
+
+    @staticmethod
+    def _apply_side_panel(sp, side, settings):
         side_key = "left" if str(side).lower() == "left" else "right"
         other_key = "right" if side_key == "left" else "left"
-        sp = self.data.setdefault("side_panels", {})
         cur = sp.setdefault(side_key, {})
         clean = dict(settings or {})
         if "widgets" in clean and isinstance(clean["widgets"], list):
@@ -549,8 +633,6 @@ class ConfigManager:
             except Exception:
                 clean.pop("panel_width", None)
         cur.update(clean)
-        self._dirty_sections.add("side_panels")
-        self.save()
 
     def get_items(self):
         return list(self.data.get("items", []))

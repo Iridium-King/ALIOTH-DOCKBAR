@@ -16,6 +16,7 @@ from tkinter import messagebox, filedialog, simpledialog
 from PIL import Image, ImageTk, ImageDraw, ImageFont, ImageOps, ImageFilter
 
 from window_utils import (
+    launch_target,
     set_tool_window, update_layered_pil, release_layered_surface, animate_window, cancel_window_animation,
     flatten_pil_for_colorkey, alpha_rounded_rect, alpha_ellipse,
     alpha_line, resolve_styled_font, find_lowest_app_above_desktop,
@@ -166,25 +167,9 @@ def _hex_to_rgb(hex_str, default=(255, 255, 255)):
 def _launch_target_item(target, args="", url=""):
     """Safely launches an app, shell:AppsFolder AUMID, Chrome/Edge PWA proxy, file, or URL."""
     target = (target or "").strip()
-    args = (args or "").strip()
     url = (url or "").strip()
-    if target.lower() in ("explorer.exe", "explorer") and args.lower().startswith("shell:"):
-        subprocess.Popen(["explorer.exe", args])
-        return
-    if target.lower().startswith("shell:"):
-        os.startfile(target)
-        return
     if target:
-        if target.lower().startswith(("http://", "https://")):
-            os.startfile(target)
-            return
-        if os.path.exists(target) or target.lower().endswith(".exe"):
-            if args:
-                subprocess.Popen(f'"{target}" {args}', shell=True)
-            else:
-                os.startfile(target)
-            return
-        os.startfile(target)
+        launch_target(target, args)
         return
     if url:
         for edge_path in (
@@ -2637,13 +2622,114 @@ class TodoListWidget(BaseDesktopWidget):
                     self._render()
                     return
 
+    def _get_task_tags(self):
+        custom = self.get_cfg("custom_tags", []) or []
+        return self.PRIORITY_TAGS + [
+            (tag["id"], tag["name"], tag["color"]) for tag in custom
+            if isinstance(tag, dict) and all(tag.get(k) for k in ("id", "name", "color"))
+        ]
+
+    def _open_create_tag_modal(self, task_id=None):
+        if not self._finish_inline_task():
+            return
+        self._hide_task_tooltip()
+        self._close_modal()
+        metrics = self._get_modal_metrics()
+        s = metrics["dpi_scale"]
+        modal = tk.Toplevel(self.root)
+        self._active_modal = modal
+        modal.title("Crear etiqueta")
+        modal.resizable(False, False)
+        modal.attributes("-topmost", True)
+        modal.configure(bg="#111622")
+        modal.protocol("WM_DELETE_WINDOW", self._close_modal)
+
+        body = tk.Frame(modal, bg="#111622", padx=int(18 * s), pady=int(16 * s))
+        body.pack(fill=tk.BOTH, expand=True)
+        tk.Label(body, text="Nombre (máximo 14 caracteres)", bg="#111622", fg="#cbd5e1",
+                 font=("Segoe UI", 9), anchor="w").pack(fill=tk.X)
+        name_var = tk.StringVar(master=modal)
+        entry = tk.Entry(body, textvariable=name_var, bg="#1e293b", fg="#f8fafc",
+                         insertbackground="#f8fafc", relief=tk.FLAT, font=("Segoe UI", 11),
+                         highlightthickness=1, highlightbackground="#334155", highlightcolor="#3b82f6")
+        entry.pack(fill=tk.X, pady=(int(6 * s), int(14 * s)), ipady=int(6 * s))
+        color_label = tk.Label(body, text="Color: Azul", bg="#111622", fg="#cbd5e1",
+                               font=("Segoe UI", 9), anchor="w")
+        color_label.pack(fill=tk.X)
+        palette = tk.Frame(body, bg="#111622")
+        palette.pack(fill=tk.X, pady=(int(6 * s), int(8 * s)))
+        selected = [self.NOTEBOOK_PALETTE[0]]
+        swatches = []
+
+        def _select_color(index):
+            selected[0] = self.NOTEBOOK_PALETTE[index]
+            color_label.configure(text=f"Color: {self.COLOR_NAMES[index]}")
+            for i, button in enumerate(swatches):
+                button.set_pill_style(new_border="#f8fafc" if i == index else "#334155")
+
+        for i, color in enumerate(self.NOTEBOOK_PALETTE):
+            button = self._make_rounded_btn(
+                palette, "●", lambda idx=i: _select_color(idx), bg="#1e293b", fg=color,
+                hover_bg="#334155", border_col="#f8fafc" if i == 0 else "#334155",
+                pad_x=10, pad_y=5, radius=10, parent_bg="#111622", scale=s)
+            swatches.append(button)
+        palette.bind("<Configure>", lambda e: self._relayout_pills(
+            palette, swatches, e.width, gap_x=int(6 * s), gap_y=int(6 * s)))
+        error = tk.Label(body, text="", bg="#111622", fg="#f87171", font=("Segoe UI", 9),
+                         anchor="w", height=2, wraplength=int(310 * s), justify=tk.LEFT)
+        error.pack(fill=tk.X, pady=(0, int(8 * s)))
+
+        def _save(_event=None):
+            name = " ".join(name_var.get().split())
+            if not name or len(name) > 14:
+                error.configure(text="Escribe un nombre de 1 a 14 caracteres.")
+                entry.focus_set()
+                return
+            try:
+                self.config_mgr.load()
+                if any(label.casefold() == name.casefold() for _, label, _ in self._get_task_tags()):
+                    error.configure(text="Ya existe una etiqueta con ese nombre.")
+                    entry.focus_set()
+                    return
+                tag = {"id": f"custom_{uuid.uuid4().hex}", "name": name, "color": selected[0]}
+                custom = copy.deepcopy(self.get_cfg("custom_tags", []) or [])
+                custom.append(tag)
+                self.set_cfg("custom_tags", custom)
+            except Exception:
+                error.configure(text="No se pudo guardar la etiqueta. Inténtalo de nuevo.")
+                return
+            self._close_modal()
+            if task_id is not None:
+                self._change_inline_task(task_id, tag=tag["id"], tag_label=name, tag_color=tag["color"])
+
+        foot = tk.Frame(body, bg="#111622")
+        foot.pack(fill=tk.X)
+        self._make_rounded_btn(
+            foot, "Crear etiqueta", _save, bg="#2563eb", hover_bg="#1d4ed8",
+            border_col="#3b82f6", scale=s).pack(side=tk.RIGHT)
+        self._make_rounded_btn(
+            foot, "Cancelar", self._close_modal, bg="#1e293b", fg="#cbd5e1", hover_bg="#334155",
+            border_col="#334155", scale=s).pack(side=tk.RIGHT, padx=int(8 * s))
+        modal.bind("<Return>", _save)
+        modal.bind("<Escape>", lambda _e: self._close_modal())
+        modal.update_idletasks()
+        self._relayout_pills(palette, swatches, int(310 * s), gap_x=int(6 * s), gap_y=int(6 * s))
+        modal.update_idletasks()
+        mw, mh = fit_window_to_screen(int(350 * s), body.winfo_reqheight(), metrics=metrics)
+        self._position_modal(modal, mw, mh, metrics=metrics)
+        _apply_win11_rounded_modal(modal)
+        animate_window(modal)
+        modal.after(30, lambda: (modal.focus_force(), entry.focus_set()))
+
     def _append_inline_task_options(self, menu, task, notebook_id):
         tid = task["id"]
         labels = menu.add_section("Etiqueta")
-        for key, label, color in self.PRIORITY_TAGS:
+        for key, label, color in self._get_task_tags():
             labels.add_command(label, lambda k=key, l=label, c=color: self._change_inline_task(
                 tid, tag=k, tag_label=l if k else "", tag_color=c if k else ""),
                 checked=task.get("tag", "") == key, swatch=color if key else None)
+        labels.add_separator()
+        labels.add_command("+ Crear etiqueta...", lambda: self._open_create_tag_modal(tid))
         colors = menu.add_section("Color")
         for color, label in zip(self.NOTEBOOK_PALETTE, self.COLOR_NAMES):
             colors.add_command(label, lambda c=color: self._change_inline_task(
@@ -3053,6 +3139,7 @@ class TodoListWidget(BaseDesktopWidget):
                 menu.add_separator()
 
         menu.add_command("+ Nueva Tarea...", self._open_new_task_modal)
+        menu.add_command("+ Crear etiqueta...", self._open_create_tag_modal)
         sec_nb_opts = menu.add_section(f"Cuaderno: {active_nb.get('name', 'Tareas')}", expanded=False)
         sec_nb_opts.add_command("Configuración de Pestañas...", self._open_notebooks_modal)
         sec_nb_opts.add_command("Ver tareas completadas", lambda: (self.set_cfg("show_completed", not show_comp), self._render()), checked=show_comp)
@@ -5133,7 +5220,7 @@ class DesktopWidgetManager:
         self.side_panels = SidePanelController(root, config_mgr, self, on_open_settings=on_open_settings)
         self.dock_lift_active = False
         self.folder_groups = None
-        self._folder_groups_failed = False
+        self._folder_groups_failed_hwnd = None
         self.start()
         self._last_configs = copy.deepcopy(self.config_mgr.data.get("widgets", {}))
         self._last_side_panels = copy.deepcopy(self.config_mgr.data.get("side_panels", {}))
@@ -5217,7 +5304,6 @@ class DesktopWidgetManager:
         Windows 'Mostrar escritorio' (Taskbar corner, Dockbar button, or Win+D) and cleanly below
         normal app windows during regular work. Background wallpaper layers stay strictly below icons.
         """
-        self._sync_folder_groups()
         for widget in self.widgets.instantiated_values():
             if getattr(widget, "is_desktop_background", False) and widget.is_enabled():
                 try:
@@ -5243,16 +5329,21 @@ class DesktopWidgetManager:
                         widget._apply_z_order(lowest_app_override=lowest_app, desk_cover_override=desk_cover, exclude_hwnds=excl)
 
         self.side_panels.sync_z_order()
-        if self.folder_groups is not None and not self.folder_groups.menu_open:
-            self.folder_groups._sync_z_order()
+        # Escritorio+ orders its layers after the other widgets have been positioned.
+        self._sync_folder_groups()
 
     def _sync_folder_groups(self):
         if not self.config_mgr.get_widget("desktop_groups", "enabled", False):
-            self._folder_groups_failed = False
+            self._folder_groups_failed_hwnd = None
             self._close_folder_groups()
             return
-        if self._folder_groups_failed:
-            return
+        from desktop_group_recovery import desktop_icon_window
+
+        if self._folder_groups_failed_hwnd is not None:
+            desktop = desktop_icon_window()
+            if not desktop or desktop == self._folder_groups_failed_hwnd:
+                return
+            self._folder_groups_failed_hwnd = None
         try:
             if self.folder_groups is None:
                 from desktop_folder_groups import DesktopFolderGroups
@@ -5268,7 +5359,7 @@ class DesktopWidgetManager:
             }
             self.folder_groups.tick(self.get_all_hwnds())
         except Exception as exc:
-            self._folder_groups_failed = True
+            self._folder_groups_failed_hwnd = self.folder_groups.desktop if self.folder_groups else desktop_icon_window()
             self._close_folder_groups()
             print(f"[DesktopGroups] Se desactivó la vista agrupada: {exc}")
             self.root.after_idle(lambda: messagebox.showerror(

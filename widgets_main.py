@@ -4,7 +4,7 @@ import time
 import ctypes
 import traceback
 from ctypes import wintypes
-from local_state import create_instance_mutex, close_instance_mutex, desktop_name
+from local_state import close_instance_mutex, create_stop_event, stop_requested
 from app_paths import app_dir
 import tkinter as tk
 
@@ -60,11 +60,26 @@ def main():
             print(f'[Widgets] Error al abrir configuración: {exc}')
 
     runtime = None
+    stop_event = None
+
+    def check_stop():
+        if stop_requested(stop_event):
+            root.quit()
+        else:
+            root.after(350, check_stop)
+
     try:
         runtime = WidgetRuntime(root, config_mgr, on_open_settings=open_settings, on_idle=root.quit)
         if runtime.active:
+            try:
+                stop_event = create_stop_event("widgets")
+            except OSError as e:
+                print(f"[Widgets] No se pudo registrar el cierre externo: {e}")
+            if stop_event:
+                root.after(350, check_stop)
             root.mainloop()
     finally:
+        close_instance_mutex(stop_event)
         if runtime:
             runtime.close()
         root.destroy()
