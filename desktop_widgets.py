@@ -2758,7 +2758,7 @@ class TodoListWidget(BaseDesktopWidget):
         menu = CustomMenu(self.window)
         menu.add_command("Editar texto", lambda: self._open_edit_task_modal(task_id))
         self._append_inline_task_options(menu, task, active["id"])
-        menu.add_command("Eliminar tarea", lambda: self._delete_task(task_id), danger=True)
+        menu.add_command("Eliminar tarea", lambda: self._delete_task(task_id), danger=True, accent=CustomMenu.RED)
         x = event.x_root if event else self.window.winfo_rootx() + self.win_w - 30
         y = event.y_root if event else self.window.winfo_rooty() + 80
         menu.show(x, y)
@@ -3135,7 +3135,7 @@ class TodoListWidget(BaseDesktopWidget):
                 menu.add_command("Mover abajo", lambda k=tid: self._move_task_step(k, 1))
                 tog_lbl = "Marcar como pendiente" if t_obj.get("done") else "Marcar como completada"
                 menu.add_command(tog_lbl, lambda k=tid: self._toggle_task(k))
-                menu.add_command("Eliminar tarea", lambda k=tid: self._delete_task(k), danger=True)
+                menu.add_command("Eliminar tarea", lambda k=tid: self._delete_task(k), danger=True, accent=CustomMenu.RED)
                 menu.add_separator()
 
         menu.add_command("+ Nueva Tarea...", self._open_new_task_modal)
@@ -3978,7 +3978,7 @@ class QuickAccessWidget(BaseDesktopWidget):
         if 0 <= hit_idx < len(items):
             it_name = items[hit_idx].get("name", "Elemento")[:24]
             menu.add_command(f"Abrir {it_name}", lambda it=items[hit_idx]: _launch_target_item(it.get("target", ""), it.get("args", ""), it.get("url", "")))
-            menu.add_command(f"Eliminar '{it_name}'", lambda i=hit_idx: self._remove_item_at(i), danger=True)
+            menu.add_command(f"Eliminar '{it_name}'", lambda i=hit_idx: self._remove_item_at(i), danger=True, accent=CustomMenu.RED)
             menu.add_separator()
         menu.add_command("+ Añadir Archivo o Acceso...", self._add_item_dialog)
         sec_mode = menu.add_section("Modo de Interacción", expanded=False)

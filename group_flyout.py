@@ -1116,23 +1116,23 @@ class GroupFlyout:
                         sec_sh.add_command("Enviar enlace por correo...", lambda p=raw_tgt, n=name: share_path_via_email(p, n))
 
             sec_el = menu.add_section("Editar elemento", expanded=False)
-            sec_el.add_command("Cambiar icono...", lambda c=clicked_child: self._pick_child_icon(c))
+            sec_el.add_command("Cambiar icono...", lambda c=clicked_child: self._pick_child_icon(c), accent=CustomMenu.YELLOW)
             if (not is_action) or clicked_child.get("icon_path"):
-                sec_el.add_command("Restaurar icono original", lambda c=clicked_child: self._restore_child_icon(c))
+                sec_el.add_command("Restaurar icono original", lambda c=clicked_child: self._restore_child_icon(c), accent=CustomMenu.RED)
             sec_el.add_command("Cambiar nombre...", lambda c=clicked_child: self._rename_child(c))
             if not is_action:
                 sec_el.add_separator()
                 sec_el.add_command("Ejecutar como administrador", lambda: self._launch_as_admin(clicked_child))
             sec_el.add_separator()
             sec_el.add_command("Sacar a la Dockbar", lambda c=clicked_child: self._extract_from_group(c))
-            sec_el.add_command("Quitar de esta carpeta", lambda c=clicked_child: self._remove_from_group(c), danger=True)
+            sec_el.add_command("Quitar de esta carpeta", lambda c=clicked_child: self._remove_from_group(c), danger=True, accent=CustomMenu.RED)
             menu.add_separator()
 
         sec_folder = menu.add_section("Opciones de carpeta", expanded=(clicked_child is None))
         sec_folder.add_command("Añadir archivo a esta carpeta...", self._add_file_to_group)
-        sec_folder.add_command("Cambiar icono de la carpeta...", self._pick_group_icon)
+        sec_folder.add_command("Cambiar icono de la carpeta...", self._pick_group_icon, accent=CustomMenu.YELLOW)
         if self.group_item.get("icon_path"):
-            sec_folder.add_command("Restaurar icono original de la carpeta", self._restore_group_icon)
+            sec_folder.add_command("Restaurar icono original de la carpeta", self._restore_group_icon, accent=CustomMenu.RED)
         sec_folder.add_command("Cambiar nombre de la carpeta...", self._rename_group)
         sec_folder.add_command("Desagrupar todos los elementos", self._unpack_group)
 

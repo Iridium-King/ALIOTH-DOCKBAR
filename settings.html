@@ -1752,6 +1752,16 @@
                     Circular
                   </button>
                 </div>
+                <div class="setting-row" id="dg-icon-scale-row" hidden>
+                  <label class="setting-info" for="w_dg_icon_scale">
+                    Tamaño del icono dentro del círculo
+                    <span class="setting-desc">Para todos los grupos. El 100 % conserva el tamaño original.</span>
+                  </label>
+                  <div class="slider-container">
+                    <input type="range" id="w_dg_icon_scale" min="50" max="150" step="5" value="100" oninput="renderGroupFolderPreview()" onchange="saveGroupFolderAppearance()">
+                    <span class="slider-val" id="lbl-dg-icon-scale">100 %</span>
+                  </div>
+                </div>
                 <div class="setting-row">
                   <label class="setting-info" for="w_dg_folder_transparency">
                     Transparencia de la carpeta
@@ -5549,6 +5559,7 @@
       updateLabel('lbl-dg-tip-size', tooltipSize + ' px');
       updateLabel('lbl-dg-tip-opacity', tooltipOpacity + '%');
       _groupFolderStyle = ['outline', 'acrylic', 'glass', 'classic', 'circle'].includes(dg.group_folder_style) ? dg.group_folder_style : 'outline';
+      document.getElementById('w_dg_icon_scale').value = dg.group_icon_scale ?? 100;
       document.getElementById('w_dg_folder_transparency').value = Math.round((1-(dg.group_folder_opacity ?? .04))*100);
       updateLabel('lbl-dg-folder-transparency', document.getElementById('w_dg_folder_transparency').value+'%');
       document.getElementById('w_dg_outline_enabled').checked = dg.group_outline_enabled !== false;
@@ -7161,6 +7172,7 @@
     function groupFolderAppearance() {
       return {
         group_folder_style: _groupFolderStyle,
+        group_icon_scale: Number(document.getElementById('w_dg_icon_scale').value),
         group_folder_opacity: 1-Number(document.getElementById('w_dg_folder_transparency').value)/100,
         group_outline_enabled: document.getElementById('w_dg_outline_enabled').checked,
         group_outline_color: document.getElementById('w_dg_outline_color').value,
@@ -7196,6 +7208,8 @@
       ctx.translate(94, 24);
       const classic = _groupFolderStyle === 'classic';
       const circle = _groupFolderStyle === 'circle';
+      document.getElementById('dg-icon-scale-row').hidden = !circle;
+      document.getElementById('lbl-dg-icon-scale').textContent = appearance.group_icon_scale + ' %';
       ctx.beginPath();
       if (circle) {
         ctx.arc(66, 66, 65, 0, Math.PI*2);
@@ -7229,6 +7243,15 @@
         if (!classic && !circle) {
           ctx.globalAlpha = .5; ctx.beginPath(); ctx.moveTo(14, 77); ctx.lineTo(118, 77); ctx.stroke(); ctx.globalAlpha = 1;
         }
+      }
+      if (circle) {
+        ctx.beginPath();
+        ctx.arc(66, 66, outlined ? 64 - ctx.lineWidth / 2 : 65, 0, Math.PI*2);
+        ctx.clip();
+        const scale = appearance.group_icon_scale / 100;
+        ctx.translate(66, 66);
+        ctx.scale(scale, scale);
+        ctx.translate(-66, -66);
       }
       for (let index = 0; index < 3; index++) {
         const x = circle ? [33, 77, 55][index] : 26+(index%2)*44;

@@ -22,10 +22,11 @@ class _MenuSection:
     def __init__(self, section_dict):
         self._section = section_dict
 
-    def add_command(self, label, command, danger=False, checked=None, swatch=None):
+    def add_command(self, label, command, danger=False, checked=None, swatch=None, accent=None):
         self._section["children"].append({
             "type": "item",
             "label": label,
+            "accent": accent,
             "command": command,
             "danger": danger,
             "checked": checked,
@@ -60,6 +61,8 @@ class CustomMenu:
 
     active_count = 0
     _active_menus = set()
+    YELLOW = (255, 218, 76)
+    RED = (255, 116, 116)
 
     # Subtle translucent section band tints (RGBA fill + faint border)
     # Refined 2-tone monochrome dark-glass section palette (dark / slightly lighter neutral charcoal)
@@ -205,10 +208,11 @@ class CustomMenu:
         self._layout = []
         self._section_bands = []
 
-    def add_command(self, label, command, danger=False, checked=None, swatch=None):
+    def add_command(self, label, command, danger=False, checked=None, swatch=None, accent=None):
         self.items.append({
             "type": "item",
             "label": label,
+            "accent": accent,
             "command": command,
             "danger": danger,
             "checked": checked,
@@ -253,10 +257,11 @@ class CustomMenu:
                     ImageFont.truetype("segoeui.ttf", font_size),
                     ImageFont.truetype("seguisb.ttf", font_size),
                     ImageFont.truetype("segoeuib.ttf", font_header_size),
+                    ImageFont.truetype("segoeuib.ttf", font_size),
                 )
             except Exception:
                 d = ImageFont.load_default()
-                fonts = (d, d, d)
+                fonts = (d, d, d, d)
             if len(fcache) >= 8:
                 fcache.clear()
             fcache[fkey] = fonts
@@ -264,7 +269,7 @@ class CustomMenu:
 
     def _compute_width(self):
         s = self.scale
-        font, font_sec, font_header = self._get_fonts(s)
+        font, font_sec, font_header, font_bold = self._get_fonts(s)
         probe = ImageDraw.Draw(Image.new("RGBA", (8, 8)))
         max_w = 0.0
         has_check = False
@@ -282,12 +287,13 @@ class CustomMenu:
             else:
                 if it.get("checked") is not None:
                     has_check = True
+                label_font = font_bold if it.get("accent") else font
                 if "\t" in lbl:
                     left_lbl, right_lbl = lbl.split("\t", 1)
-                    w_txt = (probe.textlength(left_lbl, font=font) + probe.textlength(right_lbl, font=font)
+                    w_txt = (probe.textlength(left_lbl, font=label_font) + probe.textlength(right_lbl, font=font)
                              + int(64 * s) + (int(18 * s) if it.get("checked") is not None else 0))
                 else:
-                    w_txt = probe.textlength(lbl, font=font) + int(44 * s) + (int(18 * s) if it.get("checked") is not None else 0)
+                    w_txt = probe.textlength(lbl, font=label_font) + int(44 * s) + (int(18 * s) if it.get("checked") is not None else 0)
                 if it.get("swatch"):
                     w_txt += int(22 * s)
             if w_txt > max_w:
@@ -368,6 +374,7 @@ class CustomMenu:
                     rows.append((cur_y, y2, {
                         "kind": "item",
                         "label": it["label"],
+                        "accent": it.get("accent"),
                         "command": it.get("command"),
                         "danger": is_d,
                         "checked": it.get("checked"),
@@ -553,7 +560,7 @@ class CustomMenu:
 
         ov = Image.new("RGBA", (w, h), (0, 0, 0, 0))
         draw = ImageDraw.Draw(ov)
-        font, font_sec, font_header = self._get_fonts(s)
+        font, font_sec, font_header, font_bold = self._get_fonts(s)
         has_swatches = any(row.get("swatch") for _, _, row in self._layout)
 
         for i, (y1, y2, row) in enumerate(self._layout):
@@ -601,9 +608,14 @@ class CustomMenu:
             else:
                 is_hovered = (i == self.hovered_row_idx)
                 item_rect = [11, y1 + 1, w - 11, y2 - 1]
+                accent = row.get("accent")
+                label_font = font_bold if accent else font
 
                 if is_hovered:
-                    if row.get("danger"):
+                    if accent:
+                        fill_color = (*accent, 24)
+                        border_color = (*accent, 108)
+                    elif row.get("danger"):
                         fill_color = (220, 38, 38, 185)
                         border_color = (248, 113, 113, 210)
                     else:
@@ -618,7 +630,9 @@ class CustomMenu:
                         width=1,
                     )
 
-                if row.get("danger"):
+                if accent:
+                    text_color = accent
+                elif row.get("danger"):
                     text_color = (255, 255, 255, 255) if is_hovered else (248, 113, 113, 245)
                 else:
                     text_color = (255, 255, 255, 255) if is_hovered else (232, 234, 238, 245)
@@ -649,11 +663,11 @@ class CustomMenu:
                     label_x += int(22 * s)
                 if "\t" in row["label"]:
                     left_lbl, right_lbl = row["label"].split("\t", 1)
-                    draw.text((label_x, mid_y), left_lbl, fill=text_color, font=font, anchor="lm")
+                    draw.text((label_x, mid_y), left_lbl, fill=text_color, font=label_font, anchor="lm")
                     hint_color = (255, 255, 255, 215) if is_hovered else (156, 163, 175, 195)
                     draw.text((w - int(19 * s), mid_y), right_lbl, fill=hint_color, font=font, anchor="rm")
                 else:
-                    draw.text((label_x, mid_y), row["label"], fill=text_color, font=font, anchor="lm")
+                    draw.text((label_x, mid_y), row["label"], fill=text_color, font=label_font, anchor="lm")
 
         return Image.alpha_composite(img, ov)
 
@@ -727,6 +741,7 @@ class CustomMenu:
                     danger=ch.get("danger", False),
                     checked=ch.get("checked"),
                     swatch=ch.get("swatch"),
+                    accent=ch.get("accent"),
                 )
 
         m = get_screen_metrics(self.parent, point=(int(self._cur_x), int(self._cur_y + row_y1)))

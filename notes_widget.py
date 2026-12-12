@@ -816,7 +816,7 @@ class NotesWidget(BaseDesktopWidget):
             menu.add_command("Copiar como imagen", lambda: self._copy(True))
             menu.add_command("Desfijar nota" if note.get("pinned") else "Fijar nota primero",
                              lambda: self._save_note(dict(note, pinned=not note.get("pinned", False))))
-            menu.add_command("Eliminar nota", lambda: self._delete_note(note["id"]), danger=True)
+            menu.add_command("Eliminar nota", lambda: self._delete_note(note["id"]), danger=True, accent=CustomMenu.RED)
         menu.add_separator()
         menu.add_command("Buscar, categorías, etiquetas y grupos", self._open_filters)
         menu.add_command("Administrar categorías", lambda: self._open_organizer("categories"))
@@ -1266,7 +1266,7 @@ class NotesWidget(BaseDesktopWidget):
         menu.add_command("Desfijar nota" if note.get("pinned") else "Fijar nota",
                          lambda: self._change_note(nid, pinned=not note.get("pinned", False)))
         menu.add_command("Copiar como imagen", lambda: self._copy(True, note))
-        menu.add_command("Eliminar nota", lambda: self._delete_note(nid), danger=True)
+        menu.add_command("Eliminar nota", lambda: self._delete_note(nid), danger=True, accent=CustomMenu.RED)
         x = event.x_root if event else self.window.winfo_rootx() + self.win_w - 30
         y = event.y_root if event else self.window.winfo_rooty() + 100
         menu.show(x, y)

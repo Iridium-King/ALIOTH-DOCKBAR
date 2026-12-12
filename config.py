@@ -277,6 +277,7 @@ DEFAULT_CONFIG = {
             "group_background_color": "#263953",
             "group_background_opacity": 1.0,
             "group_folder_style": "outline",
+            "group_icon_scale": 100,
             "group_folder_opacity": 0.04,
             "group_outline_enabled": True,
             "group_outline_color": "#7dd3fc",

@@ -39,7 +39,23 @@ def scan_folder(path):
     return sorted(visible, key=lambda item: os.path.basename(item).casefold())
 
 
-def icon_bitmap(path, size, custom_icon=None, previews=True):
+def icon_bitmap(path, size, custom_icon=None, previews=True, circle=None):
+    image = _icon_bitmap(path, size, custom_icon, previews)
+    if image is None or not circle:
+        return image
+    from PIL import Image, ImageChops, ImageDraw
+
+    diameter, dx, dy = circle
+    left = image.width//2 - dx - diameter//2
+    top = image.height//2 - dy - diameter//2
+    mask = Image.new("L", (image.width*3, image.height*3))
+    ImageDraw.Draw(mask).ellipse((left*3, top*3, (left+diameter)*3-1, (top+diameter)*3-1), fill=255)
+    image = image.convert("RGBA")
+    image.putalpha(ImageChops.multiply(image.getchannel("A"), mask.resize(image.size, Image.Resampling.BOX)))
+    return image
+
+
+def _icon_bitmap(path, size, custom_icon, previews):
     import ctypes
     from stat import FILE_ATTRIBUTE_OFFLINE
 
@@ -564,6 +580,71 @@ def shell_menu(owner, paths, x, y, can_ungroup=False, extended=False, desktop_op
                               desktop_options=desktop_options, aligned=aligned)
 
 
+class _MeasureItem(ctypes.Structure):
+    _fields_ = [("kind", wintypes.UINT), ("control", wintypes.UINT), ("command", wintypes.UINT),
+                ("width", wintypes.UINT), ("height", wintypes.UINT), ("data", ctypes.c_size_t)]
+
+
+class _DrawItem(ctypes.Structure):
+    _fields_ = [("kind", wintypes.UINT), ("control", wintypes.UINT), ("command", wintypes.UINT),
+                ("action", wintypes.UINT), ("state", wintypes.UINT), ("menu", wintypes.HMENU),
+                ("dc", wintypes.HDC), ("rect", wintypes.RECT), ("data", ctypes.c_size_t)]
+
+
+class _ShellMenuAccents:
+    def __init__(self, menu, point, commands):
+        import win32gui_struct
+        from custom_menu import CustomMenu
+        from window_utils import get_screen_metrics
+
+        self.menu = menu
+        self.items = {}
+        self.scale = get_screen_metrics(point=point)["dpi_scale"]
+        self.font, _, _, self.bold = CustomMenu._get_fonts(self.scale)
+        for index in range(win32gui.GetMenuItemCount(menu)):
+            command = win32gui.GetMenuItemID(menu, index)
+            if command not in commands:
+                continue
+            buf, extras = win32gui_struct.EmptyMENUITEMINFO()
+            win32gui.GetMenuItemInfo(menu, index, True, buf)
+            item = win32gui_struct.UnpackMENUITEMINFO(buf)
+            if not item.text or item.fType & win32con.MFT_OWNERDRAW:
+                continue
+            label, _, hint = item.text.replace("&", "").partition("\t")
+            color = CustomMenu.YELLOW if command == 8 else CustomMenu.RED
+            self.items[command] = label, hint, color
+            buf, extras = win32gui_struct.PackMENUITEMINFO(
+                fType=item.fType | win32con.MFT_OWNERDRAW, dwItemData=item.dwItemData)
+            win32gui.SetMenuItemInfo(menu, index, True, buf)
+
+    def handle(self, message, lparam):
+        from PIL import Image, ImageDraw, ImageWin
+
+        measure = message == win32con.WM_MEASUREITEM
+        item = (_MeasureItem if measure else _DrawItem).from_address(lparam)
+        if item.kind != win32con.ODT_MENU or item.command not in self.items:
+            return False
+        label, hint, color = self.items[item.command]
+        if measure:
+            item.width = round(self.bold.getlength(label) + self.font.getlength(hint) + 58*self.scale)
+            item.height = round(26*self.scale)
+            return True
+        if item.menu != self.menu:
+            return False
+        r = item.rect
+        width, height = r.right-r.left, r.bottom-r.top
+        selected = item.state & win32con.ODS_SELECTED
+        image = Image.new("RGB", (width, height), "#353942" if selected else "#1c1e24")
+        draw = ImageDraw.Draw(image)
+        if item.state & (win32con.ODS_DISABLED | win32con.ODS_GRAYED):
+            color = "#999da8"
+        draw.text((round(28*self.scale), height//2), label, font=self.bold, fill=color, anchor="lm")
+        if hint:
+            draw.text((width-round(12*self.scale), height//2), hint, font=self.font, fill="#ced1da", anchor="rm")
+        ImageWin.Dib(image).draw(item.dc, (r.left, r.top, r.right, r.bottom))
+        return True
+
+
 def _native_shell_menu(owner, paths, x, y, can_ungroup=False, extended=False, desktop_options=False, aligned=False):
     from desktop_widgets import SUBCLASSPROC, comctl32
 
@@ -575,6 +656,8 @@ def _native_shell_menu(owner, paths, x, y, can_ungroup=False, extended=False, de
     custom = {4: "compress", 5: "align", 6: "front", 7: "back", 8: "icon", 9: "reset_icon", 10: "delete",
               11: "properties", 12: "open_with", 13: "shortcut_location", 14: "default_application", 15: "refresh"}
     installed = False
+    accents = None
+    accent_commands = {ungroup_command, 8, 9, 10}
     subclass_id = 754
     menu2 = menu3 = None
     try:
@@ -589,6 +672,9 @@ def _native_shell_menu(owner, paths, x, y, can_ungroup=False, extended=False, de
     def dispatch(hwnd, message, wparam, lparam, subclass, data):
         if message in (win32con.WM_INITMENUPOPUP, win32con.WM_DRAWITEM, win32con.WM_MEASUREITEM, win32con.WM_MENUCHAR):
             try:
+                if accents and lparam and message in (win32con.WM_DRAWITEM, win32con.WM_MEASUREITEM):
+                    if accents.handle(message, lparam):
+                        return 1
                 if menu3:
                     return menu3.HandleMenuMsg2(message, wparam, lparam) or 0
                 if menu2 and message != win32con.WM_MENUCHAR:
@@ -609,6 +695,8 @@ def _native_shell_menu(owner, paths, x, y, can_ungroup=False, extended=False, de
                 command = win32gui.GetMenuItemID(menu, index)
                 verb = _command_verb(context, command-first_command) if command >= first_command else ""
                 existing_verbs.add(verb)
+                if verb == "delete":
+                    accent_commands.add(command)
                 if command == -1:
                     text = ctypes.create_unicode_buffer(256)
                     get_label = ctypes.windll.user32.GetMenuStringW
@@ -645,8 +733,10 @@ def _native_shell_menu(owner, paths, x, y, can_ungroup=False, extended=False, de
             win32gui.AppendMenu(menu, win32con.MF_STRING, 7, "Enviar iconos detrás de los widgets")
         if can_ungroup:
             win32gui.AppendMenu(menu, win32con.MF_STRING, ungroup_command, "Sacar del grupo")
-        if menu2 or menu3:
+        if menu2 or menu3 or not system:
             installed = comctl32.SetWindowSubclass(owner, dispatch, subclass_id, 0)
+        if installed and not system:
+            accents = _ShellMenuAccents(menu, (x, y), accent_commands)
         if system:
             try:
                 win32gui.SetForegroundWindow(owner)

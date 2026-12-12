@@ -329,6 +329,53 @@ class DesktopGroupsReconciliationTests(unittest.TestCase):
 
 
 class GroupFolderAppearanceTests(unittest.TestCase):
+    def test_group_menu_keeps_action_colors_on_hover(self):
+        from custom_menu import CustomMenu
+
+        ctrl = _make_group_controller(None, [{"id": "g", "items": [], "view": "small_list"}])
+        ctrl._cancel = ctrl._focus_tile = Mock()
+        ctrl._hit = Mock(return_value=("group", "g", 0, 0))
+        ctrl.expanded_group = None
+        event = SimpleNamespace(widget=Mock(), x_root=20, y_root=30, state=0)
+        with patch.object(CustomMenu, "show", autospec=True) as show, patch.object(dfg, "has_clipboard_files", return_value=False):
+            ctrl._context(event, panel=False)
+        menu = show.call_args.args[0]
+        rows, _, _ = menu._build_layout()
+        expected = {"Cambiar icono…": CustomMenu.YELLOW, "Restaurar icono del grupo": CustomMenu.RED,
+                    "Eliminar grupo": CustomMenu.RED}
+        self.assertEqual({row["label"]: row["accent"] for _, _, row in rows if row.get("accent")}, expected)
+        for index, (top, bottom, row) in enumerate(rows):
+            if row.get("accent"):
+                menu.hovered_row_idx = index
+                image = menu.render_to_pil().convert("RGB").crop((0, top, menu.width, bottom))
+                self.assertIn(row["accent"], image.getdata())
+
+    def test_circle_scale_applies_to_custom_and_preview_icons_only(self):
+        ctrl = _make_group_controller(None, [])
+        values = {"custom_icons": {file_key("group:g"): {"icon": "image.png"}}}
+        ctrl.config.get_widget = lambda key, field, default: values.get(field, default)
+        ctrl.appearance = None
+        ctrl.desktop_icon_slots, ctrl.icon_images = {}, []
+        ctrl._draw_icon = Mock()
+        ctrl._matches = lambda item: True
+        group = {"items": [{"path": "one.txt"}]}
+
+        def draw(style):
+            values["group_folder_style"] = style
+            ctrl._draw_group_icon(None, "g", group, ctrl._folder_appearance(), 64, 80, 90, ())
+            return ctrl._draw_icon.call_args
+
+        ctrl._sync_appearance()
+        self.assertEqual(draw("circle").args[2:5], (40, 80, 90))
+        values["group_icon_scale"] = 150
+        self.assertTrue(ctrl._sync_appearance())
+        enlarged = draw("circle")
+        self.assertEqual(enlarged.args[2:5], (60, 80, 90))
+        self.assertEqual(enlarged.kwargs["circle"], (60, 0, 0))
+        self.assertEqual(draw("classic").args[2], 64)
+        values["custom_icons"].clear()
+        self.assertEqual(draw("circle").args[2:5], (52, 80, 90))
+
     def test_saved_styles_preserve_existing_group_members_and_positions(self):
         import json
         from config import ConfigManager
@@ -341,12 +388,15 @@ class GroupFolderAppearanceTests(unittest.TestCase):
             path.write_text(json.dumps({"widgets": {"desktop_groups": {"groups": groups, "positions": positions}}}), encoding="utf-8")
             config = ConfigManager(config_path=str(path))
             self.assertEqual(config.get_widget("desktop_groups", "group_folder_style"), "outline")
+            self.assertEqual(config.get_widget("desktop_groups", "group_icon_scale"), 100)
+            config.apply_settings({"widgets": {"desktop_groups": {"group_icon_scale": 135}}})
             config.update_widget("desktop_groups", {"group_folder_style": "acrylic", "group_folder_opacity": 0,
                                                    "group_outline_enabled": False})
             loaded = ConfigManager(config_path=str(path))
             self.assertEqual(loaded.get_widget("desktop_groups", "groups"), groups)
             self.assertEqual(loaded.get_widget("desktop_groups", "positions"), positions)
             self.assertEqual(loaded.get_widget("desktop_groups", "group_folder_style"), "acrylic")
+            self.assertEqual(loaded.get_widget("desktop_groups", "group_icon_scale"), 135)
             self.assertEqual(loaded.get_widget("desktop_groups", "group_folder_opacity"), 0)
             self.assertFalse(loaded.get_widget("desktop_groups", "group_outline_enabled"))
 

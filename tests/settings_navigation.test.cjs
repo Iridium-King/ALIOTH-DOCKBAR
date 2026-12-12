@@ -24,6 +24,7 @@ function context() {
     return elements.get(id);
   };
   element('w_dg_folder_transparency').value = '96';
+  element('w_dg_icon_scale').value = '100';
   element('w_dg_outline_enabled').checked = true;
   element('w_dg_outline_color').value = '#7dd3fc';
   element('w_dg_outline_width').value = '1.2';
@@ -74,6 +75,22 @@ test('folder settings save in order and retain a disabled outline', async () => 
   assert.equal(saved[1].settings.group_outline_enabled, false);
   assert.equal(element('w_dg_outline_color').disabled, true);
   assert.equal(element('w_dg_outline_width').disabled, true);
+});
+
+test('the desktop icon scale previews and saves only inside circular groups', async () => {
+  const {ctx, element, saved} = context();
+  const scales = [];
+  element('dg-folder-preview').getContext().scale = (x, y) => scales.push([x, y]);
+  vm.runInContext("setGroupFolderStyle('circle')", ctx);
+  assert.equal(element('dg-icon-scale-row').hidden, false);
+  element('w_dg_icon_scale').value = '150';
+  await vm.runInContext('saveGroupFolderAppearance()', ctx);
+  assert.equal(element('lbl-dg-icon-scale').textContent, '150 %');
+  assert.equal(saved[1].id, 'desktop_groups');
+  assert.equal(saved[1].settings.group_icon_scale, 150);
+  vm.runInContext("setGroupFolderStyle('classic')", ctx);
+  assert.equal(element('dg-icon-scale-row').hidden, true);
+  assert.deepEqual(scales, [[1, 1], [1.5, 1.5]]);
 });
 
 test('dock folder style and opacity changes share one save queue', async () => {

@@ -287,6 +287,7 @@ class DesktopFolderGroups:
                 return default
 
         size = bounded("desktop_icon_size", 32, 24, 64)
+        group_scale = bounded("group_icon_scale", 100, 50, 150) / 100
         font_size = bounded("label_font_size", 9, 7, 16)
         gap = bounded("label_gap", 5, 2, 16)
         background = self.config.get_widget(KEY, "show_icon_background", False)
@@ -294,13 +295,14 @@ class DesktopFolderGroups:
                 bounded("spacing_x", 0, 0, 96), bounded("spacing_y", 0, 0, 96))
         group_size = max((g.get("desktop_size") if g.get("desktop_size") in ICON_SIZES else size
                           for g in self.groups+[self.config.get_widget(KEY, "overflow_view", {})]), default=size)
-        appearance = (size, font_size, gap, background, grid, group_size)
+        appearance = (size, font_size, gap, background, grid, group_size, group_scale)
         if appearance == self.appearance:
             return False
         self.appearance = appearance
         self.tile_background = background
         self.grid_width, self.grid_height, self.spacing_x, self.spacing_y = grid
         self.max_group_size = group_size
+        self.group_icon_scale = group_scale
         self.icon_metrics = None
         self._set_icon_metrics(size, font_size, gap)
         return True
@@ -793,11 +795,11 @@ class DesktopFolderGroups:
             self.z_order[hwnd] = anchor
             anchor = hwnd
 
-    def _draw_icon(self, canvas, path, size, x, y, slots, images, tags=()):
+    def _draw_icon(self, canvas, path, size, x, y, slots, images, tags=(), circle=None):
         override = self.config.get_widget(KEY, "custom_icons", {}).get(file_key(path), {})
         custom = override.get("icon") if override and (
             not override.get("id") or override["id"] == file_identity(path)) else None
-        key = (path, size, custom, True, self.icon_generation)
+        key = (path, size, custom, True, circle, self.icon_generation)
         if slots is self.panel_icon_slots:
             self.panel_cache_keys.add(key)
         slot = canvas.create_image(x, y, tags=tags)
@@ -970,7 +972,7 @@ class DesktopFolderGroups:
         self.group_bounds.clear()
         rectangles = {}
         backgrounds = set()
-        folder_style = self._folder_appearance()[0]
+        folder_appearance = self._folder_appearance()
         for source, key, label, pos in placed:
             x, y = pos
             token = file_key(key) if source in ("file", "system") else "group:"+key
@@ -993,29 +995,8 @@ class DesktopFolderGroups:
                 backgrounds.add(key)
             if source in ("file", "system"):
                 self._draw_icon(canvas, key, size, cx, cy, self.desktop_icon_slots, self.icon_images)
-            elif self.config.get_widget(KEY, "custom_icons", {}).get(file_key("group:"+key)):
-                icon_size = round(size*.62) if folder_style == "circle" else size
-                self._draw_icon(canvas, "group:"+key, icon_size, cx, cy, self.desktop_icon_slots, self.icon_images, tags=tags)
             else:
-                group = self._get_group(key)
-                preview = [item["path"] for item in group["items"][:4] if self._matches(item)] if group else []
-                if preview and folder_style == "circle":
-                    from icon_extractor import circular_preview
-                    miniature, points = circular_preview(size, len(preview))
-                    origin_x, origin_y = cx-size//2+miniature//2, cy-size//2+miniature//2
-                    for path, (px, py) in zip(preview, points):
-                        self._draw_icon(canvas, path, miniature, origin_x+px, origin_y+py,
-                                        self.desktop_icon_slots, self.icon_images, tags=tags)
-                elif preview:
-                    padding = max(3, size//8)
-                    miniature = max(8, (size-2*padding-2)//2) if folder_style == "classic" else max(4, round(size*.29))
-                    offset = (miniature+2)//2
-                    preview_y = cy if folder_style == "classic" else cy+round(size*.08)
-                    for i, path in enumerate(preview):
-                        self._draw_icon(canvas, path, miniature, cx-offset+(i%2)*(miniature+2), preview_y-offset+(i//2)*(miniature+2),
-                                        self.desktop_icon_slots, self.icon_images, tags=tags)
-                elif folder_style in ("classic", "circle"):
-                    canvas.create_text(cx, cy, text="\uE8B7", fill="#a3ccff", font=("Segoe MDL2 Assets", -int(size*.68)), tags=tags)
+                self._draw_group_icon(canvas, key, group, folder_appearance, size, cx, cy, tags)
             y_label = dy+8+size+self.label_gap
             self.desktop_labels[(source, key)] = (canvas, cx-(self.cell_w-12)//2, y_label,
                                                  self.cell_w-12, 2*self.desktop_font.metrics("linespace")+6, self.desktop_font)
@@ -1042,6 +1023,37 @@ class DesktopFolderGroups:
         if self.tooltip_signature and self.tooltip_signature[1][0] == "desktop":
             self._refresh_tooltip()
         self._sync_z_order()
+
+    def _draw_group_icon(self, canvas, key, group, appearance, size, cx, cy, tags):
+        style, _, outlined, _, width = appearance
+        scaled = round(size * self.group_icon_scale) if style == "circle" else size
+        inset = math.ceil(width + .5) if outlined else 1
+
+        def draw(path, side, dx=0, dy=0):
+            circle = (size-2*inset, dx, dy) if scaled > size else None
+            self._draw_icon(canvas, path, side, cx+dx, cy+dy, self.desktop_icon_slots,
+                            self.icon_images, tags=tags, circle=circle)
+
+        if self.config.get_widget(KEY, "custom_icons", {}).get(file_key("group:"+key)):
+            draw("group:"+key, round(scaled*.62) if style == "circle" else size)
+            return
+        preview = [item["path"] for item in group["items"][:4] if self._matches(item)] if group else []
+        if preview and style == "circle":
+            from icon_extractor import circular_preview
+            miniature, points = circular_preview(scaled, len(preview))
+            offset = scaled//2 - miniature//2
+            for path, (px, py) in zip(preview, points):
+                draw(path, miniature, px-offset, py-offset)
+        elif preview:
+            padding = max(3, size//8)
+            miniature = max(8, (size-2*padding-2)//2) if style == "classic" else max(4, round(size*.29))
+            offset = (miniature+2)//2
+            preview_y = 0 if style == "classic" else round(size*.08)
+            for i, path in enumerate(preview):
+                draw(path, miniature, (i%2)*(miniature+2)-offset, preview_y+(i//2)*(miniature+2)-offset)
+        elif style in ("classic", "circle"):
+            canvas.create_text(cx, cy, text="\uE8B7", fill="#a3ccff",
+                               font=("Segoe MDL2 Assets", -min(size, int(scaled*.68))), tags=tags)
 
     def _group_style(self, group):
         color = group.get("background_color") or self.config.get_widget(KEY, "group_background_color", "#263953")
@@ -3987,8 +3999,8 @@ class DesktopFolderGroups:
                 menu.add_separator()
                 if len(paths) == 1:
                     menu.add_command("Renombrar\tF2", lambda: self._rename_path(path))
-                    menu.add_command("Cambiar icono…", lambda: self._change_icon(path))
-                    menu.add_command("Restaurar icono o miniatura", lambda: self._change_icon(path, reset=True))
+                    menu.add_command("Cambiar icono…", lambda: self._change_icon(path), accent=CustomMenu.YELLOW)
+                    menu.add_command("Restaurar icono o miniatura", lambda: self._change_icon(path, reset=True), accent=CustomMenu.RED)
                 menu.add_command("Mostrar en el Explorador", lambda: show_in_explorer(paths))
                 if all(p.lower().endswith(".lnk") for p in paths):
                     menu.add_command("Abrir ubicación del archivo",
@@ -3996,10 +4008,10 @@ class DesktopFolderGroups:
                 menu.add_command("Propiedades", lambda: self._file_action("properties", paths, event.widget.winfo_toplevel()))
                 menu.add_command("Comprimir a ZIP…", lambda: self._compress(paths))
             if source:
-                menu.add_command("Sacar del grupo", lambda: self._move_icons(paths, None, source=source))
+                menu.add_command("Sacar del grupo", lambda: self._move_icons(paths, None, source=source), accent=CustomMenu.RED)
             if available:
                 menu.add_separator()
-                menu.add_command("Eliminar…\tSupr", lambda: self._delete_paths(paths), danger=True)
+                menu.add_command("Eliminar…\tSupr", lambda: self._delete_paths(paths), danger=True, accent=CustomMenu.RED)
         elif panel and self.folder:
             menu.add_command("Nueva carpeta…", lambda folder=self.folder: self._create_folder(folder))
             if has_clipboard_files():
@@ -4038,9 +4050,9 @@ class DesktopFolderGroups:
                 menu.add_separator()
             if group_id and group_id != OVERFLOW:
                 menu.add_command("Renombrar", lambda: self._edit_group(group_id))
-                menu.add_command("Cambiar icono…", lambda: self._change_icon("group:"+group_id))
-                menu.add_command("Restaurar icono del grupo", lambda: self._change_icon("group:"+group_id, reset=True))
-                menu.add_command("Eliminar grupo", lambda: self._edit_group(group_id, remove=True))
+                menu.add_command("Cambiar icono…", lambda: self._change_icon("group:"+group_id), accent=CustomMenu.YELLOW)
+                menu.add_command("Restaurar icono del grupo", lambda: self._change_icon("group:"+group_id, reset=True), accent=CustomMenu.RED)
+                menu.add_command("Eliminar grupo", lambda: self._edit_group(group_id, remove=True), accent=CustomMenu.RED)
                 if members:
                     menu.add_command("Comprimir a ZIP…", lambda: self._compress(members))
         tokens = tuple(file_key(p) for p in paths) if paths else (("group:"+cell[1],) if cell and cell[0] == "group" else ())

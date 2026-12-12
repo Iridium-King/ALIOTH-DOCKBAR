@@ -4986,7 +4986,7 @@ class DockWindow:
             item = self.items[idx]
             if item.get("type") == "app":
                 menu.add_header(f"Elemento · {(item.get('name') or 'Aplicación')[:24]}")
-                menu.add_command("Cambiar icono...", lambda: self._pick_custom_icon(item))
+                menu.add_command("Cambiar icono...", lambda: self._pick_custom_icon(item), accent=CustomMenu.YELLOW)
                 wins, can_kill = self.get_matching_windows(item)
                 if wins:
                     if len(wins) == 1:
@@ -5011,13 +5011,13 @@ class DockWindow:
                 self._add_icon_size_submenu(menu, item)
 
                 sec_item = menu.add_section("Editar y gestionar", expanded=False)
-                sec_item.add_command("Restaurar icono original", lambda it=item: self._restore_original_icon(it))
+                sec_item.add_command("Restaurar icono original", lambda it=item: self._restore_original_icon(it), accent=CustomMenu.RED)
                 sec_item.add_command("Cambiar nombre...", lambda: self._rename_item(item))
                 sec_item.add_separator()
                 sec_item.add_command("Ejecutar como administrador", lambda: self._launch_as_admin(item))
                 sec_item.add_command("Insertar separador aquí", lambda: self._insert_separator(idx))
                 sec_item.add_separator()
-                sec_item.add_command("Quitar del Dock", lambda: self._remove_item(item), danger=True)
+                sec_item.add_command("Quitar del Dock", lambda: self._remove_item(item), danger=True, accent=CustomMenu.RED)
 
                 sec_mv = menu.add_section("Mover a carpeta", expanded=False)
                 sec_mv.add_command("Crear nueva carpeta con este elemento...", lambda it=item: self._wrap_item_in_new_group(it))
@@ -5031,7 +5031,7 @@ class DockWindow:
                 menu.add_separator()
             elif item.get("type") == "group":
                 menu.add_header(f"Carpeta · {(item.get('name') or 'Carpeta')[:24]}")
-                menu.add_command("Cambiar icono de carpeta...", lambda: self._pick_custom_icon(item))
+                menu.add_command("Cambiar icono de carpeta...", lambda: self._pick_custom_icon(item), accent=CustomMenu.YELLOW)
                 wins, can_kill = self.get_matching_windows(item)
                 menu.add_command(f"Abrir carpeta {item.get('name')}", lambda: self._open_group_flyout(item, self.item_rects[idx]))
                 if wins:
@@ -5043,12 +5043,12 @@ class DockWindow:
 
                 sec_grp = menu.add_section("Opciones de carpeta", expanded=False)
                 if item.get("icon_path"):
-                    sec_grp.add_command("Restaurar icono original de carpeta", lambda it=item: self._restore_original_icon(it))
+                    sec_grp.add_command("Restaurar icono original de carpeta", lambda it=item: self._restore_original_icon(it), accent=CustomMenu.RED)
                 sec_grp.add_command("Renombrar carpeta...", lambda: self._rename_item(item))
                 sec_grp.add_command("Desagrupar elementos", lambda: self._ungroup_item(item))
                 sec_grp.add_command("Insertar separador aquí", lambda: self._insert_separator(idx))
                 sec_grp.add_separator()
-                sec_grp.add_command("Quitar carpeta del Dock", lambda: self._remove_item(item), danger=True)
+                sec_grp.add_command("Quitar carpeta del Dock", lambda: self._remove_item(item), danger=True, accent=CustomMenu.RED)
 
                 sec_grp_act = menu.add_section("Añadir acción a esta carpeta", expanded=False)
                 gid = item.get("id")
@@ -5061,18 +5061,18 @@ class DockWindow:
                 menu.add_separator()
             elif item.get("type") == "action":
                 menu.add_header(f"Acción · {(item.get('name') or 'Sistema')[:24]}")
-                menu.add_command("Cambiar icono...", lambda: self._pick_custom_icon(item))
+                menu.add_command("Cambiar icono...", lambda: self._pick_custom_icon(item), accent=CustomMenu.YELLOW)
                 menu.add_command(f"Ejecutar {item.get('name')}", lambda: self._execute_system_action(item.get("action_type"), owner_item=item))
 
                 self._add_icon_size_submenu(menu, item)
 
                 sec_act = menu.add_section("Editar y gestionar", expanded=False)
                 if item.get("icon_path"):
-                    sec_act.add_command("Restaurar icono original", lambda it=item: self._restore_original_icon(it))
+                    sec_act.add_command("Restaurar icono original", lambda it=item: self._restore_original_icon(it), accent=CustomMenu.RED)
                 sec_act.add_command("Cambiar nombre...", lambda: self._rename_item(item))
                 sec_act.add_command("Insertar separador aquí", lambda: self._insert_separator(idx))
                 sec_act.add_separator()
-                sec_act.add_command("Quitar del Dock", lambda: self._remove_item(item), danger=True)
+                sec_act.add_command("Quitar del Dock", lambda: self._remove_item(item), danger=True, accent=CustomMenu.RED)
 
                 sec_mv = menu.add_section("Mover a carpeta", expanded=False)
                 sec_mv.add_command("Crear nueva carpeta con esta acción...", lambda it=item: self._wrap_item_in_new_group(it))
@@ -5110,7 +5110,7 @@ class DockWindow:
                     sec_bs.add_command(bst_lbl, lambda s=bst_id: self._set_dock_battery_style(s), checked=(cur_bs == bst_id))
                 menu.add_command("Configuración de Energía Windows...", self._open_power_options)
                 menu.add_command("Insertar separador aquí", lambda: self._insert_separator(idx))
-                menu.add_command("Quitar batería del Dock", lambda: self._remove_item(item), danger=True)
+                menu.add_command("Quitar batería del Dock", lambda: self._remove_item(item), danger=True, accent=CustomMenu.RED)
                 menu.add_separator()
             elif item.get("type") == "clock":
                 menu.add_header("Widget de Reloj en Dockbar")
@@ -5169,10 +5169,10 @@ class DockWindow:
                 menu.add_command("Mostrar fecha", lambda: self._set_dock_clock_opt("dock_clock_show_date", not bool(self.config_mgr.get("appearance", "dock_clock_show_date", True))), checked=bool(self.config_mgr.get("appearance", "dock_clock_show_date", True)))
                 menu.add_command("Fecha y Hora de Windows...", lambda: os.startfile("ms-settings:dateandtime"))
                 menu.add_command("Insertar separador aquí", lambda: self._insert_separator(idx))
-                menu.add_command("Quitar reloj del Dock", lambda: self._remove_item(item), danger=True)
+                menu.add_command("Quitar reloj del Dock", lambda: self._remove_item(item), danger=True, accent=CustomMenu.RED)
                 menu.add_separator()
             elif item.get("type") == "separator" and not item.get("is_dynamic"):
-                menu.add_command("Quitar separador", lambda: self._remove_item(item), danger=True)
+                menu.add_command("Quitar separador", lambda: self._remove_item(item), danger=True, accent=CustomMenu.RED)
                 menu.add_separator()
 
         # General Dock options (categorized with clean monochrome headers)
