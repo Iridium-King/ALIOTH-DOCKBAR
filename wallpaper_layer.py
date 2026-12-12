@@ -402,13 +402,15 @@ def resolve_desktop_host():
         return None
 
     res = ctypes.c_size_t(0)
-    try:
-        user32.SendMessageTimeoutW(progman, 0x052C, 0x0000000D, 0x00000001, SMTO_NORMAL, 1000, ctypes.byref(res))
-    except Exception:
-        pass
-
     defview_in_progman = user32.FindWindowExW(progman, 0, "SHELLDLL_DefView", None)
     workerw_in_progman = user32.FindWindowExW(progman, 0, "WorkerW", None)
+    if not (defview_in_progman and workerw_in_progman):
+        try:
+            user32.SendMessageTimeoutW(progman, 0x052C, 0x0000000D, 0x00000001, SMTO_NORMAL, 1000, ctypes.byref(res))
+        except Exception:
+            pass
+        defview_in_progman = user32.FindWindowExW(progman, 0, "SHELLDLL_DefView", None)
+        workerw_in_progman = user32.FindWindowExW(progman, 0, "WorkerW", None)
     progman_ex = user32.GetWindowLongW(progman, GWL_EXSTYLE)
 
     # Windows 11 24H2 / 25H2 Raised Desktop model

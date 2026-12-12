@@ -10,7 +10,7 @@ import uuid
 from collections import OrderedDict
 from functools import lru_cache
 from pathlib import Path
-from tkinter import colorchooser, filedialog, font as tkfont, messagebox, ttk
+from tkinter import colorchooser, filedialog, font as tkfont, messagebox, simpledialog, ttk
 
 import pythoncom
 import win32api
@@ -47,6 +47,12 @@ HEADER_HEIGHT = 44
 PAD = 10
 ICON_SIZES = (24, 32, 48, 64, 96)
 CTRL_MASK = 0x0004
+
+
+def _valid_windows_name(name):
+    return (bool(name) and not name.endswith((".", " "))
+            and not any(c in '<>:"/\\|?*' or ord(c) < 32 for c in name)
+            and not (os.path.isreserved(name) if hasattr(os.path, "isreserved") else Path(name).is_reserved()))
 
 
 def _rounded(canvas, x, y, right, bottom, radius, **options):
@@ -101,6 +107,7 @@ class IconRecovery:
                 self.hwnd = hwnd
                 self.process.stdin.write(f"{self.owner}\n".encode("ascii"))
                 self.process.stdin.flush()
+                self.started = time.monotonic()
         exit_code = self.process.poll()
         if exit_code is not None:
             raise RuntimeError(f"El proceso de recuperación de iconos terminó (código {exit_code}).")
@@ -247,6 +254,7 @@ class DesktopFolderGroups:
         self.cols = self.col_w = self.row_h = self.visible_rows = 0
         self.menu_open = False
         self.next_rebuild = 0
+        self.last_tick = 0.0
         self.z_order = {}
         self._z_order_errors = set()
         self.recovery = None
@@ -309,29 +317,36 @@ class DesktopFolderGroups:
         self.cell_h = max(self.grid_height, 8 + largest + gap + 2*self.desktop_font.metrics("linespace") + 8)
         self.step_x, self.step_y = self.cell_w+self.spacing_x, self.cell_h+self.spacing_y
 
-    def show(self):
+    def show(self, *, initial=True):
         self.desktop = desktop_icon_window()
-        if not self.desktop:
+        areas = self._monitor_areas() if self.desktop else ()
+        if not areas:
             self.next_rebuild = time.monotonic() + 1
             return
+        # The helper waits for update() before hiding Explorer's icons.
+        self.root_hwnd = self._hwnd(self.root)
+        self.recovery = IconRecovery(self.root_hwnd)
         self.roots = desktop_roots()
         for path in self.roots:
             try:
                 self.watches.append(win32file.FindFirstChangeNotification(path, False, 0x001F))
             except (OSError, Win32Error):
                 pass
-        self._read_desktop(initial=True)
-        self._build_surfaces(self._monitor_areas())
+        self._read_desktop(initial=initial)
+        self._build_surfaces(areas)
         self.root.update_idletasks()
-        self.root_hwnd = self._hwnd(self.root)
-        self.recovery = IconRecovery(self.root_hwnd)
+        self.last_tick = time.monotonic()
         if not self.external_drag_job:
             self.external_drag_job = self.root.after(60, self._poll_external_drag)
 
     @staticmethod
     def _monitor_areas():
-        return tuple(tuple(win32api.GetMonitorInfo(handle)["Work"])
-                     for handle, _, _ in win32api.EnumDisplayMonitors())
+        try:
+            areas = tuple(tuple(win32api.GetMonitorInfo(handle)["Work"])
+                          for handle, _, _ in win32api.EnumDisplayMonitors())
+        except Win32Error:
+            return ()
+        return areas if all(left < right and top < bottom for left, top, right, bottom in areas) else ()
 
     @staticmethod
     def _hwnd(window):
@@ -636,12 +651,19 @@ class DesktopFolderGroups:
         self.excluded = excluded
         now = time.monotonic()
         hwnd = desktop_icon_window()
+        if not hwnd:
+            return
         if hwnd != self.desktop or (not self.recovery and now >= self.next_rebuild):
+            initial = not self.last_tick
             self.close()
-            self.show()
+            self.show(initial=initial)
         if not self.recovery:
             return
         self.recovery.update()
+        paused = now - self.last_tick > 5
+        self.last_tick = now
+        if paused:
+            self.z_order.clear()
         if self.drag or self.lasso or self.rename_state or self.animate_job or self.external_drag:
             self._sync_z_order()
             return
@@ -655,12 +677,20 @@ class DesktopFolderGroups:
                    self.config.get_widget(KEY, "group_background_color", "#263953"),
                    self.config.get_widget(KEY, "group_background_opacity", 1.0),
                    self._folder_appearance())
-        options_changed = options != self.desktop_options
+        options_changed = self.desktop_options is not None and options != self.desktop_options
         self.desktop_options = options
         areas = self._monitor_areas()
+        if not areas:
+            return
         if areas != tuple(area for area, _, _ in self.surfaces):
             self.close_panel(immediate=True)
             self._build_surfaces(areas)
+            appearance_changed = options_changed = False
+        elif paused and not self.menu_open:
+            for item in self.group_backgrounds.values():
+                item["signature"] = None
+            options_changed = True
+            print("[DesktopGroups] Redibujando tras una pausa de la interfaz.")
         changed = False
         for watch in self.watches:
             if win32event.WaitForSingleObject(watch, 0) == win32event.WAIT_OBJECT_0:
@@ -709,10 +739,12 @@ class DesktopFolderGroups:
             if window.state() != "withdrawn":
                 layers[self._hwnd(window)] = 3.5 if front else 1.5
         for item in self.group_backgrounds.values():
-            layers[item["hwnd"]] = item["layer"]
+            if item["visible"]:
+                layers[item["hwnd"]] = item["layer"]
         for item in self.tile_overlays.values():
             if item["visible"]:
                 layers[item["hwnd"]] = item["layer"]
+        desktop_layers = set(layers)
         if self.panel and self.panel.state() != "withdrawn":
             layers[self._hwnd(self.panel)] = 5
         if self.tooltip_signature is not None:
@@ -734,12 +766,16 @@ class DesktopFolderGroups:
                 if not win32gui.IsWindow(hwnd) or win32process.GetWindowThreadProcessId(hwnd)[1] != process_id:
                     self.z_order.pop(hwnd, None)
                     continue
+                if hwnd in desktop_layers and (not win32gui.IsWindowVisible(hwnd) or win32gui.IsIconic(hwnd)):
+                    win32gui.ShowWindow(hwnd, win32con.SW_SHOWNOACTIVATE)
+                    self.z_order.pop(hwnd, None)
                 if anchor and not win32gui.IsWindow(anchor):
                     self.z_order.pop(hwnd, None)
                     continue
                 topmost = win32gui.GetWindowLong(hwnd, win32con.GWL_EXSTYLE) & win32con.WS_EX_TOPMOST
-                misplaced = bool(anchor and is_hwnd_behind(anchor, hwnd))
-                if self.z_order.get(hwnd) == anchor and not topmost and not misplaced and not (desktop and is_hwnd_behind(hwnd, desktop)):
+                if (self.z_order.get(hwnd) == anchor and not topmost
+                        and not (anchor and is_hwnd_behind(anchor, hwnd))
+                        and not (desktop and is_hwnd_behind(hwnd, desktop))):
                     anchor = hwnd
                     continue
                 if topmost:
@@ -958,11 +994,19 @@ class DesktopFolderGroups:
             if source in ("file", "system"):
                 self._draw_icon(canvas, key, size, cx, cy, self.desktop_icon_slots, self.icon_images)
             elif self.config.get_widget(KEY, "custom_icons", {}).get(file_key("group:"+key)):
-                self._draw_icon(canvas, "group:"+key, size, cx, cy, self.desktop_icon_slots, self.icon_images, tags=tags)
+                icon_size = round(size*.62) if folder_style == "circle" else size
+                self._draw_icon(canvas, "group:"+key, icon_size, cx, cy, self.desktop_icon_slots, self.icon_images, tags=tags)
             else:
                 group = self._get_group(key)
                 preview = [item["path"] for item in group["items"][:4] if self._matches(item)] if group else []
-                if preview:
+                if preview and folder_style == "circle":
+                    from icon_extractor import circular_preview
+                    miniature, points = circular_preview(size, len(preview))
+                    origin_x, origin_y = cx-size//2+miniature//2, cy-size//2+miniature//2
+                    for path, (px, py) in zip(preview, points):
+                        self._draw_icon(canvas, path, miniature, origin_x+px, origin_y+py,
+                                        self.desktop_icon_slots, self.icon_images, tags=tags)
+                elif preview:
                     padding = max(3, size//8)
                     miniature = max(8, (size-2*padding-2)//2) if folder_style == "classic" else max(4, round(size*.29))
                     offset = (miniature+2)//2
@@ -970,7 +1014,7 @@ class DesktopFolderGroups:
                     for i, path in enumerate(preview):
                         self._draw_icon(canvas, path, miniature, cx-offset+(i%2)*(miniature+2), preview_y-offset+(i//2)*(miniature+2),
                                         self.desktop_icon_slots, self.icon_images, tags=tags)
-                elif folder_style == "classic":
+                elif folder_style in ("classic", "circle"):
                     canvas.create_text(cx, cy, text="\uE8B7", fill="#a3ccff", font=("Segoe MDL2 Assets", -int(size*.68)), tags=tags)
             y_label = dy+8+size+self.label_gap
             self.desktop_labels[(source, key)] = (canvas, cx-(self.cell_w-12)//2, y_label,
@@ -1031,7 +1075,7 @@ class DesktopFolderGroups:
 
     def _folder_appearance(self):
         style = self.config.get_widget(KEY, "group_folder_style", "outline")
-        if style not in ("outline", "acrylic", "glass", "classic"):
+        if style not in ("outline", "acrylic", "glass", "classic", "circle"):
             style = "outline"
         color = self.config.get_widget(KEY, "group_outline_color", "#7dd3fc")
         try:
@@ -1054,7 +1098,9 @@ class DesktopFolderGroups:
         mask = Image.new("L", (w, h))
         draw = ImageDraw.Draw(mask)
         radius = max(2, round(min(w, h)*.1))
-        if style == "classic":
+        if style == "circle":
+            draw.ellipse((1, 1, w-2, h-2), fill=255)
+        elif style == "classic":
             draw.rounded_rectangle((1, 1, w-2, h-2), radius=radius*2, fill=255)
         else:
             draw.rounded_rectangle((w*.04, h*.20, w*.96, h*.95), radius=radius, fill=255)
@@ -1084,7 +1130,7 @@ class DesktopFolderGroups:
             border = Image.new("RGBA", (w, h), ImageColor.getrgb(outline_color))
             border.putalpha(edge)
             image.alpha_composite(border)
-            if style != "classic":
+            if style not in ("classic", "circle"):
                 ImageDraw.Draw(image).line((w*.10, h*.58, w*.90, h*.58),
                                           fill=(*ImageColor.getrgb(outline_color), 130), width=max(1, stroke//2))
         return image.resize((width, height), Image.Resampling.LANCZOS)
@@ -3197,7 +3243,7 @@ class DesktopFolderGroups:
         self._apply_pending_drop()
         if self.surfaces:
             areas = self._monitor_areas()
-            if areas != tuple(area for area, _, _ in self.surfaces):
+            if areas and areas != tuple(area for area, _, _ in self.surfaces):
                 self.close_panel(immediate=True)
                 self._build_surfaces(areas)
             else:
@@ -3325,9 +3371,46 @@ class DesktopFolderGroups:
                 self._refresh_panel()
             self._schedule_close()
 
-    def _add_desktop_options(self, menu, tokens=()):
+    def _create_folder(self, folder=None):
+        title = "Nueva carpeta"
+        was_open, self.menu_open = self.menu_open, True
+        try:
+            destination = folder or self._drop_root()
+            if not destination:
+                messagebox.showerror(title, "El escritorio no está disponible.", parent=self.root)
+                return
+            name = title
+            while True:
+                name = simpledialog.askstring(title, "Nombre de la carpeta", initialvalue=name, parent=self.root)
+                if name is None:
+                    return
+                try:
+                    if not _valid_windows_name(name):
+                        raise ValueError("Escribe un nombre de carpeta válido para Windows.")
+                    os.mkdir(os.path.join(destination, name))
+                except FileExistsError:
+                    messagebox.showerror(title, "Ya existe un elemento con ese nombre.", parent=self.root)
+                except ValueError as exc:
+                    messagebox.showerror(title, str(exc), parent=self.root)
+                except OSError as exc:
+                    messagebox.showerror(title, str(exc), parent=self.root)
+                    return
+                else:
+                    break
+            if folder is None:
+                self._read_desktop()
+                self._draw_desktop()
+            elif self.folder == folder:
+                self._refresh_panel()
+        finally:
+            self.menu_open = was_open
+            self._schedule_close()
+
+    def _add_desktop_options(self, menu, tokens=(), *, panel=False):
         if menu.items:
             menu.add_separator()
+        if not panel:
+            menu.add_command("Nueva carpeta…", self._create_folder)
         menu.add_command("Actualizar escritorio\tF5", self._refresh_desktop)
         menu.add_command("Alinear iconos a la cuadrícula",
                          lambda: self._set_desktop_option("align_to_grid", not self.config.get_widget(KEY, "align_to_grid", False)),
@@ -3718,8 +3801,7 @@ class DesktopFolderGroups:
         old = os.path.basename(path)
         if name == old:
             return
-        if (not name or name.endswith((".", " ")) or any(c in '<>:"/\\|?*' or ord(c) < 32 for c in name)
-                or (os.path.isreserved(name) if hasattr(os.path, "isreserved") else Path(name).is_reserved())):
+        if not _valid_windows_name(name):
             raise ValueError("Escribe un nombre de archivo válido para Windows.")
         if identity and file_identity(path) != identity:
             raise ValueError("El elemento cambió mientras se editaba el nombre.")
@@ -3919,6 +4001,7 @@ class DesktopFolderGroups:
                 menu.add_separator()
                 menu.add_command("Eliminar…\tSupr", lambda: self._delete_paths(paths), danger=True)
         elif panel and self.folder:
+            menu.add_command("Nueva carpeta…", lambda folder=self.folder: self._create_folder(folder))
             if has_clipboard_files():
                 menu.add_command("Pegar\tCtrl+V", lambda folder=self.folder: self._paste_files("folder", folder))
                 menu.add_separator()
@@ -3961,7 +4044,7 @@ class DesktopFolderGroups:
                 if members:
                     menu.add_command("Comprimir a ZIP…", lambda: self._compress(members))
         tokens = tuple(file_key(p) for p in paths) if paths else (("group:"+cell[1],) if cell and cell[0] == "group" else ())
-        self._add_desktop_options(menu, tokens)
+        self._add_desktop_options(menu, tokens, panel=panel)
         if menu.items:
             menu.show(event.x_root, event.y_root)
 

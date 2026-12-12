@@ -1474,9 +1474,12 @@
     }
     .folder-styles {
       display:grid;
-      grid-template-columns:repeat(4,minmax(0,1fr));
+      grid-template-columns:repeat(auto-fit,minmax(72px,1fr));
       gap:8px;
       margin-bottom:12px;
+    }
+    .dock-folder-styles {
+      flex:1 1 400px;
     }
     .folder-style {
       display:flex;
@@ -1528,6 +1531,14 @@
       border-radius:9px;
       border-color:#526a86;
     }
+    [data-folder-style="circle"] .folder-style-shape {
+      width:34px;
+      height:34px;
+      margin-top:1px;
+      border-radius:50%;
+      background:#263953;
+    }
+    [data-folder-style="circle"] .folder-style-shape::before,
     [data-folder-style="classic"] .folder-style-shape::before {
       display:none;
     }
@@ -1735,6 +1746,10 @@
                     <span class="folder-style-shape">
                     </span>
                     Clásico
+                  </button>
+                  <button type="button" class="folder-style" data-folder-style="circle" onclick="setGroupFolderStyle('circle')">
+                    <span class="folder-style-shape"></span>
+                    Circular
                   </button>
                 </div>
                 <div class="setting-row">
@@ -2955,7 +2970,13 @@
           <div class="card-body">
           <div class="setting-row">
             <div class="setting-info"><span class="setting-label">Estilo de las carpetas del dock</span><span class="setting-desc">Se aplica a los iconos de grupo automáticos. Los iconos personalizados conservan su imagen.</span></div>
-            <div class="folder-styles dock-folder-styles" role="group" aria-label="Estilo de las carpetas del dock"><button type="button" class="folder-style" data-folder-style="outline" data-dock-folder-style="outline" onclick="setDockFolderStyle('outline')"><span class="folder-style-shape"></span>Contorno</button><button type="button" class="folder-style" data-folder-style="acrylic" data-dock-folder-style="acrylic" onclick="setDockFolderStyle('acrylic')"><span class="folder-style-shape"></span>Acrílico</button><button type="button" class="folder-style" data-folder-style="glass" data-dock-folder-style="glass" onclick="setDockFolderStyle('glass')"><span class="folder-style-shape"></span>Cristal</button><button type="button" class="folder-style" data-folder-style="classic" data-dock-folder-style="classic" onclick="setDockFolderStyle('classic')"><span class="folder-style-shape"></span>Clásico</button></div>
+            <div class="folder-styles dock-folder-styles" role="group" aria-label="Estilo de las carpetas del dock">
+              <button type="button" class="folder-style" data-folder-style="outline" data-dock-folder-style="outline" onclick="setDockFolderStyle('outline')"><span class="folder-style-shape"></span>Contorno</button>
+              <button type="button" class="folder-style" data-folder-style="acrylic" data-dock-folder-style="acrylic" onclick="setDockFolderStyle('acrylic')"><span class="folder-style-shape"></span>Acrílico</button>
+              <button type="button" class="folder-style" data-folder-style="glass" data-dock-folder-style="glass" onclick="setDockFolderStyle('glass')"><span class="folder-style-shape"></span>Cristal</button>
+              <button type="button" class="folder-style" data-folder-style="classic" data-dock-folder-style="classic" onclick="setDockFolderStyle('classic')"><span class="folder-style-shape"></span>Clásico</button>
+              <button type="button" class="folder-style" data-folder-style="circle" data-dock-folder-style="circle" onclick="setDockFolderStyle('circle')"><span class="folder-style-shape"></span>Circular</button>
+            </div>
           </div>
           <div class="setting-row">
             <div class="setting-info"><span class="setting-label">Color del icono de carpeta</span><span class="setting-desc">Tono del fondo del icono de grupo.</span></div>
@@ -5527,7 +5548,7 @@
       document.getElementById('w_dg_tip_opacity').value = tooltipOpacity;
       updateLabel('lbl-dg-tip-size', tooltipSize + ' px');
       updateLabel('lbl-dg-tip-opacity', tooltipOpacity + '%');
-      _groupFolderStyle = ['outline', 'acrylic', 'glass', 'classic'].includes(dg.group_folder_style) ? dg.group_folder_style : 'outline';
+      _groupFolderStyle = ['outline', 'acrylic', 'glass', 'classic', 'circle'].includes(dg.group_folder_style) ? dg.group_folder_style : 'outline';
       document.getElementById('w_dg_folder_transparency').value = Math.round((1-(dg.group_folder_opacity ?? .04))*100);
       updateLabel('lbl-dg-folder-transparency', document.getElementById('w_dg_folder_transparency').value+'%');
       document.getElementById('w_dg_outline_enabled').checked = dg.group_outline_enabled !== false;
@@ -7124,7 +7145,7 @@
     }
 
     function setDockFolderStyle(style) {
-      const opacity = {outline: .04, acrylic: .65, glass: .25, classic: 232/255}[style];
+      const opacity = {outline: .04, acrylic: .65, glass: .25, classic: 232/255, circle: 232/255}[style];
       if (opacity === undefined) return;
       markDockFolderStyle(style);
       document.getElementById('folder_group_opacity').value = opacity;
@@ -7174,8 +7195,11 @@
       ctx.save();
       ctx.translate(94, 24);
       const classic = _groupFolderStyle === 'classic';
+      const circle = _groupFolderStyle === 'circle';
       ctx.beginPath();
-      if (classic) {
+      if (circle) {
+        ctx.arc(66, 66, 65, 0, Math.PI*2);
+      } else if (classic) {
         ctx.roundRect(0, 0, 132, 132, 24);
       } else {
         ctx.moveTo(8, 26); ctx.lineTo(8, 22); ctx.quadraticCurveTo(8, 16, 16, 16);
@@ -7202,12 +7226,13 @@
         ctx.lineWidth = appearance.group_outline_width*1.6;
         ctx.strokeStyle = appearance.group_outline_color;
         ctx.stroke();
-        if (!classic) {
+        if (!classic && !circle) {
           ctx.globalAlpha = .5; ctx.beginPath(); ctx.moveTo(14, 77); ctx.lineTo(118, 77); ctx.stroke(); ctx.globalAlpha = 1;
         }
       }
       for (let index = 0; index < 3; index++) {
-        const x = 26+(index%2)*44, y = 40+Math.floor(index/2)*39;
+        const x = circle ? [33, 77, 55][index] : 26+(index%2)*44;
+        const y = circle ? (index === 2 ? 72 : 30) : 40+Math.floor(index/2)*39;
         ctx.fillStyle = '#ecf3f5'; ctx.beginPath(); ctx.roundRect(x, y, 27, 30, 3); ctx.fill();
         ctx.fillStyle = index === 1 ? '#6585be' : '#238750';
         ctx.fillRect(x-4, y+10, 17, 17);

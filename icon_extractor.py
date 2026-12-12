@@ -399,10 +399,23 @@ def import_custom_icon(source_path, size=128):
             print(f"[IconExtractor] Error saving custom icon: {e}")
     return None
 
+def circular_preview(size, count):
+    side = max(1, round(size * (.54 if count == 1 else .35 if count == 2 else .28)))
+    center = (size - side) // 2
+    offset = round(size * (.20 if count == 2 else .16))
+    if count == 1:
+        return side, [(center, center)]
+    left, right = center - offset, center + offset
+    if count == 2:
+        return side, [(left, center), (right, center)]
+    bottom = [(center, right)] if count == 3 else [(left, right), (right, right)]
+    return side, [(left, left), (right, left), *bottom]
+
+
 def _group_folder_tile(size, appearance):
     options = appearance or {}
     style = options.get("folder_group_style", "classic")
-    if style not in ("outline", "acrylic", "glass", "classic"):
+    if style not in ("outline", "acrylic", "glass", "classic", "circle"):
         style = "classic"
     def color(key, default):
         try:
@@ -421,7 +434,10 @@ def _group_folder_tile(size, appearance):
     side = size * 2
     mask = Image.new("L", (side, side))
     shape = ImageDraw.Draw(mask)
-    if style == "classic":
+    if style == "circle":
+        pad = max(1, round(side * .03))
+        shape.ellipse((pad, pad, side-pad-1, side-pad-1), fill=255)
+    elif style == "classic":
         shape.rounded_rectangle((8, 8, side - 9, side - 9), radius=int(side * .24), fill=255)
     else:
         radius = max(2, round(side * .08))
@@ -468,7 +484,7 @@ def generate_group_icon(group_item, size=128, appearance=None):
 
     sub_items = group_item.get("children", group_item.get("items", []))
     if not sub_items:
-        if style != "classic":
+        if style not in ("classic", "circle"):
             return base_tile
         # Draw a crisp empty-folder vector silhouette inside the frosted glass tile
         s = size / 128.0
@@ -489,17 +505,15 @@ def generate_group_icon(group_item, size=128, appearance=None):
         return base_tile
 
     # 2x2 grid for up to 4 crisp mini icons
-    inner_pad = int(size * (0.14 if style == "classic" else 0.18))
-    grid_gap = int(size * 0.08)
-    sub_size = max(1, (size - (inner_pad * 2) - grid_gap) // 2)
-    top = inner_pad if style == "classic" else int(size * .32)
-
-    positions = [
-        (inner_pad, top),
-        (inner_pad + sub_size + grid_gap, top),
-        (inner_pad, top + sub_size + grid_gap),
-        (inner_pad + sub_size + grid_gap, top + sub_size + grid_gap)
-    ]
+    if style == "circle":
+        sub_size, positions = circular_preview(size, len(sub_items))
+    else:
+        inner_pad = int(size * (0.14 if style == "classic" else 0.18))
+        grid_gap = int(size * 0.08)
+        sub_size = max(1, (size - (inner_pad * 2) - grid_gap) // 2)
+        top = inner_pad if style == "classic" else int(size * .32)
+        step = sub_size + grid_gap
+        positions = [(inner_pad + i%2*step, top + i//2*step) for i in range(4)]
 
     for idx, sub_it in enumerate(sub_items[:4]):
         sub_img = get_or_create_icon(sub_it, size=sub_size, appearance=appearance)

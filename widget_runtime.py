@@ -23,16 +23,12 @@ class WidgetRuntime:
         if not self.active:
             return
         try:
-            import todo_store
             from desktop_widgets import DesktopWidgetManager
             self.inbox = os.path.join(os.path.dirname(config.config_path), 'todo_inbox.json')
-            todo_store.ensure_inbox_file(self.inbox)
             self.next_retry = 0.0
-            self.inbox_stamp = None
-            self._ingest()
-            config.load()
-            self.manager = DesktopWidgetManager(root, config, on_open_settings=on_open_settings)
+            self.inbox_stamp = ()  # Force the first inbox check after the desktop is visible.
             self.config_stamp = self._stamp(config.config_path)
+            self.manager = DesktopWidgetManager(root, config, on_open_settings=on_open_settings)
             self.empty_since = 0.0
             self.job = root.after(350, self._watch)
         except BaseException:

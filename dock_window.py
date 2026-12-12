@@ -510,7 +510,7 @@ class DockWindow:
         self._subclass_proc_ref = None
 
         # Effects and Indicators
-        self.bouncing_items = {}       # item_id -> start_time
+        self.bouncing_items = {}       # item_id -> (first frame time, effect)
         self.running_exes = set()      # set of running non-shell executable basenames
         self.running_windows = []      # list of (exe_base, title_lower, cls_lower)
         self._last_running_sig = ()
@@ -566,7 +566,7 @@ class DockWindow:
         # Start loops
         self._start_animation_loop()
         self._start_edge_sensor_loop()
-        self._scan_running_apps()
+        self._scan_job = self.root.after(350, self._scan_running_apps)
         self._idle_trim_job = self.root.after(4500, lambda: self._idle_memory_trim(force=True))
 
     def _warm_launcher_bg(self):
@@ -1269,6 +1269,10 @@ class DockWindow:
             disp_to_pinned = list(range(len(pinned)))
 
         self.items = combined
+        if getattr(self, "bouncing_items", None):
+            visible = {item.get("id") for item in combined}
+            for item_id in self.bouncing_items.keys() - visible:
+                self.bouncing_items.pop(item_id)
         self._indicator_states = None
         self._disp_to_pinned = disp_to_pinned
         self.current_sizes = [prev_sz_by_id.get(it.get("id"), base_size) for it in combined]
@@ -1276,7 +1280,7 @@ class DockWindow:
         self._rest_wave_size = None
         self._dirty = True
 
-    def _activate_window(self, hwnd, tuck_after=True):
+    def _activate_window(self, hwnd, tuck_after=True, item_id=None):
         try:
             if not hwnd or not user32.IsWindow(hwnd):
                 return
@@ -1306,6 +1310,8 @@ class DockWindow:
                     except Exception:
                         pass
 
+            if item_id and self._trigger_launch_effect(item_id, reveal=True):
+                return
             if tuck_after and self.config_mgr.get("general", "autohide", True):
                 self.root.after(60, lambda: self._tuck_behind_windows(reason="activate"))
         except Exception as e:
@@ -1911,17 +1917,34 @@ class DockWindow:
         valid = {"gota_energia", "rebote", "gota_rebote", "pulso_neon", "levitacion", "pop_elastico", "ninguno"}
         return eff if eff in valid else "gota_energia"
 
-    def _trigger_launch_effect(self, item_id, force=False):
-        if not item_id:
-            return
+    def _launch_effect_duration(self):
+        speed = float(self.config_mgr.get("appearance", "launch_effect_speed", 1.0) or 1.0)
+        return 1.38 / max(0.35, min(3.0, speed))
+
+    def _launch_effect_remaining(self, item_id):
+        entry = self.bouncing_items.get(item_id)
+        if not entry:
+            return 0
+        start, _ = entry
+        elapsed = 0 if start is None else time.monotonic() - start
+        return max(0, self._launch_effect_duration() - elapsed)
+
+    def _trigger_launch_effect(self, item_id, force=False, reveal=False):
+        if not item_id or not any(it.get("id") == item_id for it in self.items):
+            return False
         eff = self._get_launch_effect_name()
         if eff == "ninguno":
             if force:
                 eff = "gota_energia"
             else:
-                return
-        self.bouncing_items[item_id] = (time.time(), eff)
+                return False
+        self.bouncing_items[item_id] = (None, eff)
+        if reveal:
+            self.is_revealed = True
+            user32.SetWindowPos(self.hwnd, HWND_TOPMOST, 0, 0, 0, 0,
+                                SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW | SWP_NOACTIVATE)
         self._dirty = True
+        return True
 
     def preview_launch_effect(self):
         """Reveals the dockbar briefly and triggers the configured launch effect on a central icon."""
@@ -2230,6 +2253,11 @@ class DockWindow:
         item = self.items[idx]
         if item.get("type") not in ("app", "running_win"):
             return
+        remaining = self._launch_effect_remaining(item.get("id"))
+        if remaining:
+            self._hover_preview_timer = self.root.after(
+                math.ceil(remaining * 1000), lambda: self._trigger_hover_preview(idx))
+            return
         self._refresh_open_windows_now()
         wins, _ = self.get_matching_windows(item)
         if not wins:
@@ -2277,7 +2305,7 @@ class DockWindow:
                 item_rect,
                 dock_pos=pos,
                 app_icon_pil=self.icon_cache.get(item.get("id")),
-                on_select_window=lambda hw: self._activate_window(hw),
+                on_select_window=lambda hw: self._activate_window(hw, item_id=item.get("id")),
                 on_close_window=lambda hw: self._close_running_window(hw),
                 on_new_instance=(lambda it=item: self._launch_item(it)) if can_new else None,
                 on_close_all=lambda it=item: self.close_item_windows(it),
@@ -3273,12 +3301,12 @@ class DockWindow:
             f_cur_x = pill_left_x + slack * left_frac
         else:
             f_cur_x = (win_w - total_content_w) * 0.5
-        eff_speed = max(0.35, min(3.0, float(self.config_mgr.get("appearance", "launch_effect_speed", 1.0) or 1.0)))
-        eff_dur = 1.38 / eff_speed
+        eff_dur = self._launch_effect_duration()
         eff_rgb = hex_to_rgb(self.config_mgr.get("appearance", "launch_effect_color", "#0078d4"))
         er, eg, eb = eff_rgb
         er_hi, eg_hi, eb_hi = min(255, er + 55), min(255, eg + 115), min(255, eb + 45)
-        now_eff = time.time()
+        now_eff = time.monotonic()
+        overlays = []
 
         # Rest baseline adapts cleanly to independent dock_bg_scale without changing icon sizes
         rest_pad_v = max(4, (dock_pill_h - int(base_size)) // 2)
@@ -3311,12 +3339,12 @@ class DockWindow:
             decay = 0.0
             eff_scale = 1.0
             bounce_dy = 0.0
-            b_entry = getattr(self, "bouncing_items", {}).get(it_id)
+            b_entry = self.bouncing_items.get(it_id)
             if b_entry is not None:
-                if isinstance(b_entry, tuple):
-                    b_start, b_eff = b_entry
-                else:
-                    b_start, b_eff = float(b_entry), self._get_launch_effect_name()
+                b_start, b_eff = b_entry
+                if b_start is None:
+                    b_start = now_eff
+                    self.bouncing_items[it_id] = (b_start, b_eff)
                 p_eff = (now_eff - b_start) / max(0.12, eff_dur)
                 if 0.0 <= p_eff < 1.0 and b_eff != "ninguno":
                     active_eff = b_eff
@@ -3506,65 +3534,8 @@ class DockWindow:
                         dy_ic = max(1, int(round(icy - draw_sz * 0.5))) if draw_sz != size else max(1, int(round(item_y)))
                         composite.alpha_composite(resized, (dx_ic, dy_ic))
 
-                # Over-icon Phase 1 thick falling water-energy drop + Phase 2 rounded liquid crown & beads
-                if active_eff in ("gota_energia", "gota_rebote"):
-                    # Phase 1 (0.00 -> 0.28): Plump thick glossy water-energy teardrop plunging smoothly onto icon!
-                    if p_eff < 0.29:
-                        dp1 = min(1.0, p_eff / 0.26)
-                        fall_ease = dp1 ** 2.1
-                        start_y = max(12, int(item_y - size * 0.95))
-                        end_y = int(icy + size * 0.06)
-                        drop_cy = int(start_y + (end_y - start_y) * fall_ease)
-                        # Drop grows thick & slightly stretches vertically as it accelerates, flattens right on impact
-                        squash = 1.0 + 0.18 * dp1 if dp1 < 0.85 else max(0.65, 1.18 - (dp1 - 0.85) * 3.0)
-                        drop_rx = max(7, int(size * 0.23 / math.sqrt(squash)))
-                        drop_ry = max(9, int(size * 0.32 * squash))
-                        fade1 = 250 if dp1 < 0.88 else int(250 * max(0.0, (0.29 - p_eff) / 0.06))
-                        self._draw_liquid_droplet(composite, icx, drop_cy, drop_rx, drop_ry, (er, eg, eb), (er_hi, eg_hi, eb_hi), fade1)
-                        # Soft trailing energy bead following the main thick droplet
-                        if dp1 > 0.12 and dp1 < 0.86:
-                            tr_y = max(6, drop_cy - int(drop_ry * 1.45))
-                            self._draw_rounded_orb(composite, icx, tr_y, max(3, drop_rx * 0.42), (er, eg, eb), (er_hi, eg_hi, eb_hi), int(fade1 * 0.72))
-
-                    # Phase 2 (0.20 -> 1.00): Rounded fluid water-energy splash crown + smooth glossy beads!
-                    if p_eff >= 0.20:
-                        sp_t = min(1.0, (p_eff - 0.20) / 0.80)
-                        sp_ease = 1.0 - (1.0 - sp_t) ** 2.4
-                        sp_dec = (1.0 - sp_t) ** 1.15
-                        # Thick smooth curved liquid-energy splash arc embracing lower rim of icon
-                        cr_rx = int(size * (0.56 + 0.34 * sp_ease))
-                        cr_ry = int(size * (0.24 + 0.20 * math.sin(sp_t * math.pi)))
-                        crown_a = int(245 * sp_dec)
-                        if crown_a > 8:
-                            draw.arc([icx - cr_rx, floor_y - cr_ry * 2, icx + cr_rx, floor_y + 4], start=10, end=170, fill=(er, eg, eb, int(crown_a * 0.78)), width=9)
-                            draw.arc([icx - cr_rx + 2, floor_y - cr_ry * 2 + 2, icx + cr_rx - 2, floor_y + 2], start=14, end=166, fill=(er_hi, eg_hi, 255, crown_a), width=4)
-                            draw.arc([icx - cr_rx + 4, floor_y - cr_ry * 2 + 4, icx + cr_rx - 4, floor_y], start=24, end=156, fill=(245, 253, 255, int(crown_a * 0.85)), width=2)
-                        # 10 smooth glossy rounded water-energy beads & mini-droplets arcing fluidly outward
-                        orb_specs = [
-                            (-156, 1.05, 5.2, 0.00), (-140, 1.28, 6.8, 0.02), (-120, 1.46, 7.6, 0.00),
-                            (-102, 1.38, 6.4, 0.04), (-78, 1.40, 6.4, 0.03), (-60, 1.48, 7.6, 0.00),
-                            (-40, 1.28, 6.8, 0.02), (-24, 1.05, 5.2, 0.00), (-130, 0.92, 4.4, 0.10), (-50, 0.92, 4.4, 0.10),
-                        ]
-                        for ang_deg, spd_m, o_rad, o_dly in orb_specs:
-                            if sp_t < o_dly:
-                                continue
-                            op = min(1.0, (sp_t - o_dly) / max(0.15, 0.92 - o_dly))
-                            ang_r = math.radians(ang_deg)
-                            dist_o = size * spd_m * (1.0 - (1.0 - op) ** 2.0)
-                            grav_o = (size * 0.72) * (op ** 2.0)
-                            ox = int(icx + math.cos(ang_r) * dist_o)
-                            oy = max(6, int(icy + math.sin(ang_r) * dist_o + grav_o))
-                            oa = int(250 * (1.0 - op ** 1.45))
-                            cur_r = o_rad * (1.0 - op * 0.36)
-                            self._draw_rounded_orb(composite, ox, oy, cur_r, (er, eg, eb), (er_hi, eg_hi, eb_hi), oa)
-                elif active_eff == "pop_elastico":
-                    e_out = 1.0 - (1.0 - p_eff) ** 2.2
-                    for k_ang in range(10):
-                        ang = (k_ang * math.pi / 5.0) + (p_eff * 0.38)
-                        dist_p = size * (0.42 + 0.76 * e_out)
-                        px = int(icx + math.cos(ang) * dist_p)
-                        py = max(5, int(icy + math.sin(ang) * dist_p))
-                        self._draw_rounded_orb(composite, px, py, max(2.5, 5.5 * decay), (er, eg, eb), (er_hi, eg_hi, eb_hi), int(245 * decay))
+                if active_eff in ("gota_energia", "gota_rebote", "pop_elastico"):
+                    overlays.append((active_eff, p_eff, decay, icx, icy, item_y, size, floor_y))
 
                 # Running app indicator (customizable type, color & size)
                 if running_dots and running_dots[i]:
@@ -3607,6 +3578,67 @@ class DockWindow:
                 self.item_rects.append((cur_x, int(round(item_y)), int(round(f_cur_x + f_item_w)), int(round(item_y + f_size))))
 
             f_cur_x += f_item_w + float(spacing)
+
+        # Draw splashes after all icons so a neighboring icon cannot cover them.
+        for active_eff, p_eff, decay, icx, icy, item_y, size, floor_y in overlays:
+            if active_eff in ("gota_energia", "gota_rebote"):
+                # Phase 1 (0.00 -> 0.28): Plump thick glossy water-energy teardrop plunging smoothly onto icon!
+                if p_eff < 0.29:
+                    dp1 = min(1.0, p_eff / 0.26)
+                    fall_ease = dp1 ** 2.1
+                    end_y = int(icy + size * 0.06)
+                    start_y = min(end_y, max(12, math.ceil(size * .44), int(item_y - size * .95)))
+                    drop_cy = int(start_y + (end_y - start_y) * fall_ease)
+                    # Drop grows thick & slightly stretches vertically as it accelerates, flattens right on impact
+                    squash = 1.0 + 0.18 * dp1 if dp1 < 0.85 else max(0.65, 1.18 - (dp1 - 0.85) * 3.0)
+                    drop_rx = max(7, int(size * 0.23 / math.sqrt(squash)))
+                    drop_ry = max(9, int(size * 0.32 * squash))
+                    fade1 = 250 if dp1 < 0.88 else int(250 * max(0.0, (0.29 - p_eff) / 0.06))
+                    self._draw_liquid_droplet(composite, icx, drop_cy, drop_rx, drop_ry, (er, eg, eb), (er_hi, eg_hi, eb_hi), fade1)
+                    # Soft trailing energy bead following the main thick droplet
+                    if dp1 > 0.12 and dp1 < 0.86:
+                        tr_y = max(6, drop_cy - int(drop_ry * 1.45))
+                        self._draw_rounded_orb(composite, icx, tr_y, max(3, drop_rx * 0.42), (er, eg, eb), (er_hi, eg_hi, eb_hi), int(fade1 * 0.72))
+
+                # Phase 2 (0.20 -> 1.00): Rounded fluid water-energy splash crown + smooth glossy beads!
+                if p_eff >= 0.20:
+                    sp_t = min(1.0, (p_eff - 0.20) / 0.80)
+                    sp_ease = 1.0 - (1.0 - sp_t) ** 2.4
+                    sp_dec = (1.0 - sp_t) ** 1.15
+                    # Thick smooth curved liquid-energy splash arc embracing lower rim of icon
+                    cr_rx = int(size * (0.56 + 0.34 * sp_ease))
+                    cr_ry = int(size * (0.24 + 0.20 * math.sin(sp_t * math.pi)))
+                    crown_a = int(245 * sp_dec)
+                    if crown_a > 8:
+                        draw.arc([icx - cr_rx, floor_y - cr_ry * 2, icx + cr_rx, floor_y + 4], start=10, end=170, fill=(er, eg, eb, int(crown_a * 0.78)), width=9)
+                        draw.arc([icx - cr_rx + 2, floor_y - cr_ry * 2 + 2, icx + cr_rx - 2, floor_y + 2], start=14, end=166, fill=(er_hi, eg_hi, 255, crown_a), width=4)
+                        draw.arc([icx - cr_rx + 4, floor_y - cr_ry * 2 + 4, icx + cr_rx - 4, floor_y], start=24, end=156, fill=(245, 253, 255, int(crown_a * 0.85)), width=2)
+                    # 10 smooth glossy rounded water-energy beads & mini-droplets arcing fluidly outward
+                    orb_specs = [
+                        (-156, 1.05, 5.2, 0.00), (-140, 1.28, 6.8, 0.02), (-120, 1.46, 7.6, 0.00),
+                        (-102, 1.38, 6.4, 0.04), (-78, 1.40, 6.4, 0.03), (-60, 1.48, 7.6, 0.00),
+                        (-40, 1.28, 6.8, 0.02), (-24, 1.05, 5.2, 0.00), (-130, 0.92, 4.4, 0.10), (-50, 0.92, 4.4, 0.10),
+                    ]
+                    for ang_deg, spd_m, o_rad, o_dly in orb_specs:
+                        if sp_t < o_dly:
+                            continue
+                        op = min(1.0, (sp_t - o_dly) / max(0.15, 0.92 - o_dly))
+                        ang_r = math.radians(ang_deg)
+                        dist_o = size * spd_m * (1.0 - (1.0 - op) ** 2.0)
+                        grav_o = (size * 0.72) * (op ** 2.0)
+                        ox = int(icx + math.cos(ang_r) * dist_o)
+                        oy = max(6, int(icy + math.sin(ang_r) * dist_o + grav_o))
+                        oa = int(250 * (1.0 - op ** 1.45))
+                        cur_r = o_rad * (1.0 - op * 0.36)
+                        self._draw_rounded_orb(composite, ox, oy, cur_r, (er, eg, eb), (er_hi, eg_hi, eb_hi), oa)
+            elif active_eff == "pop_elastico":
+                e_out = 1.0 - (1.0 - p_eff) ** 2.2
+                for k_ang in range(10):
+                    ang = (k_ang * math.pi / 5.0) + (p_eff * 0.38)
+                    dist_p = size * (0.42 + 0.76 * e_out)
+                    px = int(icx + math.cos(ang) * dist_p)
+                    py = max(5, int(icy + math.sin(ang) * dist_p))
+                    self._draw_rounded_orb(composite, px, py, max(2.5, 5.5 * decay), (er, eg, eb), (er_hi, eg_hi, eb_hi), int(245 * decay))
 
         # Draw Drag & Drop Indicators (Reorder insertion line or Group Merge aura)
         if getattr(self, "is_dragging_item", False):
@@ -3664,7 +3696,8 @@ class DockWindow:
         flyout_open = bool(self.active_flyout and self.active_flyout.window and self.active_flyout.window.winfo_exists())
         preview_open = bool(self.active_preview and self.active_preview.window and self.active_preview.window.winfo_exists())
         if not flyout_open and not preview_open and self.config_mgr.get("appearance", "show_labels", True) and self.hovered_index is not None and not getattr(self, "is_dragging_item", False):
-            if 0 <= self.hovered_index < len(self.items):
+            if (0 <= self.hovered_index < len(self.items)
+                    and self.items[self.hovered_index].get("id") not in self.bouncing_items):
                 it = self.items[self.hovered_index]
                 if it.get("type") == "battery":
                     bi = self._get_battery_cached()
@@ -4373,9 +4406,10 @@ class DockWindow:
                 self._last_clock_tick = ck
                 self._dirty = True
 
-        # 1. UNCONDITIONAL hide on click-outside, focus switch, or autohide delay
+        # A click outside still takes priority over the launch animation.
         if autohide and self.is_revealed and not menu_open and not cursor_over_menu and not flyout_modal and not launcher_modal and not cursor_over_dock and not cursor_over_flyout and not cursor_over_preview and not cursor_over_launcher and not flyout_dragging and not at_edge and not is_ole_dragging and not widget_over and not widget_busy:
-            if clicked_outside or fg_changed_outside or (not btn_down_now and not flyout_open and not preview_open and not launcher_open and (time.time() - self.last_leave_time > delay)):
+            timed_out = not (btn_down_now or flyout_open or preview_open or launcher_open) and time.time() - self.last_leave_time > delay
+            if clicked_outside or ((fg_changed_outside or timed_out) and not getattr(self, "bouncing_items", None)):
                 self._tuck_behind_windows(reason="click" if clicked_outside else ("fg" if fg_changed_outside else "delay"))
         elif autohide and (not self.is_revealed):
             # Keep dock AND media capsule strictly behind apps when apps exist above desktop, OR above WorkerW during Show Desktop
@@ -4500,11 +4534,12 @@ class DockWindow:
             if item.get("type") == "app":
                 self._launch_item(item)
             elif item.get("type") == "group":
+                self._trigger_launch_effect(item.get("id"))
                 self._open_group_flyout(item, self.item_rects[idx])
             elif item.get("type") == "action":
-                self._execute_system_action(item.get("action_type"))
+                self._execute_system_action(item.get("action_type"), owner_item=item)
             elif item.get("type") == "running_win":
-                self._activate_window(item.get("hwnd"))
+                self._activate_window(item.get("hwnd"), item_id=item.get("id"))
 
     def _on_button_drag(self, event):
         if self.config_mgr.get("general", "locked", False):
@@ -4607,15 +4642,13 @@ class DockWindow:
                         wins, _ = self.get_matching_windows(item)
                         if not wins:
                             self._launch_item(item)
-                        elif len(wins) == 1:
-                            fg = user32.GetForegroundWindow()
-                            if wins[0]["hwnd"] == fg and not wins[0]["iconic"]:
-                                self._open_window_preview(item, self.item_rects[idx], wins=wins)
-                            else:
-                                self._activate_window(wins[0]["hwnd"])
+                        elif len(wins) == 1 and (wins[0]["iconic"] or wins[0]["hwnd"] != user32.GetForegroundWindow()):
+                            self._activate_window(wins[0]["hwnd"], item_id=item.get("id"))
                         else:
+                            self._trigger_launch_effect(item.get("id"))
                             self._open_window_preview(item, self.item_rects[idx], wins=wins)
                 elif it_type == "group":
+                    self._trigger_launch_effect(item.get("id"))
                     self._open_group_flyout(item, self.item_rects[idx])
                 elif it_type == "action":
                     self._execute_system_action(item.get("action_type"), anchor_rect=self.item_rects[idx], owner_item=item)
@@ -4626,7 +4659,7 @@ class DockWindow:
                     self._trigger_launch_effect(item.get("id"))
                     os.startfile("ms-settings:dateandtime")
                 elif it_type == "running_win":
-                    self._activate_window(item.get("hwnd"))
+                    self._activate_window(item.get("hwnd"), item_id=item.get("id"))
 
     def _open_group_flyout(self, group_item, item_rect):
         try:
@@ -4643,11 +4676,11 @@ class DockWindow:
 
             from group_flyout import GroupFlyout
             def on_launch(sub_item):
-                self._trigger_launch_effect(group_item.get("id"))
                 if sub_item.get("type") == "action":
+                    self._trigger_launch_effect(group_item.get("id"))
                     self._execute_system_action(sub_item.get("action_type"), anchor_rect=item_rect)
                 else:
-                    self._launch_item(sub_item)
+                    self._launch_item(sub_item, owner_id=group_item.get("id"))
             
             def on_modified(action=None, group_id=None, child_id=None):
                 if action == "ungroup" and group_id:
@@ -4684,7 +4717,7 @@ class DockWindow:
                 on_pick_child_icon=on_pick_child_icon,
                 get_item_windows_fn=self.get_matching_windows,
                 refresh_windows_fn=self._refresh_open_windows_now,
-                on_activate_window=lambda hw: self._activate_window(hw),
+                on_activate_window=lambda hw: self._activate_window(hw, item_id=group_item.get("id")),
                 on_close_windows=lambda sub: self.close_item_windows(sub),
                 on_kill_process=lambda sub: self.terminate_item_processes(sub),
                 is_locked_fn=lambda: bool(self.config_mgr.get("general", "locked", False)),
@@ -4808,7 +4841,7 @@ class DockWindow:
             anchor_x=ax,
             anchor_y=ay,
             on_close=_on_launch_done,
-            on_launch_feedback=lambda: None,
+            on_launch_feedback=lambda: self._trigger_launch_effect(owner_id),
             on_add_to_dock=self._add_app_from_launcher,
             get_dock_groups=self._get_dock_groups,
             on_add_to_group=self._add_app_from_launcher_to_group,
@@ -4818,6 +4851,8 @@ class DockWindow:
         )
 
     def _execute_system_action(self, action_type, anchor_rect=None, owner_item=None):
+        if owner_item:
+            self._trigger_launch_effect(owner_item.get("id"))
         try:
             if action_type == "spotlight":
                 self.toggle_spotlight()
@@ -4955,7 +4990,7 @@ class DockWindow:
                 wins, can_kill = self.get_matching_windows(item)
                 if wins:
                     if len(wins) == 1:
-                        menu.add_command("Mostrar ventana abierta", lambda hw=wins[0]["hwnd"]: self._activate_window(hw))
+                        menu.add_command("Mostrar ventana abierta", lambda hw=wins[0]["hwnd"]: self._activate_window(hw, item_id=item.get("id")))
                     else:
                         menu.add_command(f"Elegir ventana abierta ({len(wins)})...", lambda it=item, r=self.item_rects[idx]: self._open_window_preview(it, r))
                     menu.add_command(f"Abrir nueva ventana de {item.get('name')}", lambda: self._launch_item(item))
@@ -5027,7 +5062,7 @@ class DockWindow:
             elif item.get("type") == "action":
                 menu.add_header(f"Acción · {(item.get('name') or 'Sistema')[:24]}")
                 menu.add_command("Cambiar icono...", lambda: self._pick_custom_icon(item))
-                menu.add_command(f"Ejecutar {item.get('name')}", lambda: self._execute_system_action(item.get("action_type")))
+                menu.add_command(f"Ejecutar {item.get('name')}", lambda: self._execute_system_action(item.get("action_type"), owner_item=item))
 
                 self._add_icon_size_submenu(menu, item)
 
@@ -5052,7 +5087,7 @@ class DockWindow:
             elif item.get("type") == "running_win":
                 wins, can_kill = self.get_matching_windows(item)
                 menu.add_header("Programa / Ventana Abierta")
-                menu.add_command(f"Mostrar {item.get('name')}", lambda hw=item.get("hwnd"): self._activate_window(hw))
+                menu.add_command(f"Mostrar {item.get('name')}", lambda hw=item.get("hwnd"): self._activate_window(hw, item_id=item.get("id")))
                 menu.add_command("Anclar permanentemente a la Dockbar", lambda it=item: self._pin_running_app(it))
                 raw_tgt = (item.get("target") or "").strip()
                 if raw_tgt and os.path.exists(raw_tgt):
@@ -5261,26 +5296,22 @@ class DockWindow:
                 return i
         return None
 
-    def _launch_item(self, item):
+    def _launch_item(self, item, owner_id=None):
         if item.get("type") == "action":
-            it_id = item.get("id")
-            if it_id:
-                self._trigger_launch_effect(it_id)
-            self._execute_system_action(item.get("action_type"))
+            self._execute_system_action(item.get("action_type"), owner_item=item)
             return
         target = item.get("target", "")
         args = item.get("args", "")
         if not target:
             return
 
-        it_id = item.get("id")
-        if it_id:
-            self._trigger_launch_effect(it_id)
-
         try:
             launch_target(target, args)
         except Exception as e:
             messagebox.showerror("Error al abrir", f"No se pudo iniciar '{target}':\n{e}", parent=self.root)
+            return
+
+        self._trigger_launch_effect(owner_id or item.get("id"), reveal=True)
 
     def _launch_as_admin(self, item):
         target = item.get("target", "")

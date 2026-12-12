@@ -73,6 +73,7 @@ def _notify_running_instance():
 
 def run_dock():
     """Shares the Tk event loop and image libraries between Dockbar and widgets."""
+    started = time.monotonic()
     import queue
     import copy
     from config import ConfigManager
@@ -80,7 +81,7 @@ def run_dock():
     from widget_runtime import WidgetRuntime, any_widget_enabled
 
     config_mgr = ConfigManager()
-    if config_mgr.get("general", "start_with_windows", False):
+    if "--autostart" not in sys.argv and config_mgr.get("general", "start_with_windows", False):
         try:
             config_mgr.update_startup_shortcut(True)
         except Exception as e:
@@ -129,6 +130,7 @@ def run_dock():
                 print(f"[Settings] Error opening Tkinter settings: {e2}")
 
     dock = DockWindow(config_mgr, on_open_settings=open_settings)
+    print(f"[Startup] Barra inicializada a los {time.monotonic() - started:.2f} s")
     dock_ref[0] = dock
     dock._widget_lift_cb = lambda active: (
         widgets_ref[0].set_dock_lift(active, dock_hwnd=dock.hwnd)
@@ -189,23 +191,27 @@ def run_dock():
                 show_zone_preview_overlay(dock_ref[0].root, side, start_pct, end_pct, thickness_px, color)
         ui_queue.put(_run)
 
-    # Pre-start lightweight HTML settings API server in background thread
     settings_server = None
-    try:
-        import settings_server
-        settings_server.start_server(
-            config_mgr,
-            on_applied=lambda: ui_queue.put("update"),
-            tk_root=dock.root,
-            on_reveal=lambda: ui_queue.put("reveal"),
-            on_open_settings=lambda: ui_queue.put("open_settings"),
-            on_preview_effect=lambda: ui_queue.put("preview_effect"),
-            on_preview_side_panel=_preview_side_panel,
-            ui_dispatch=lambda fn: ui_queue.put(fn),
-            dock_status_fn=dock.get_debug_status
-        )
-    except Exception as e:
-        print(f"[Settings Server] Panel HTML no disponible: {e}")
+
+    def _start_settings_server():
+        nonlocal settings_server
+        if widgets_ref[0] and widgets_ref[0].active:
+            print(f"[Startup] Widgets inicializados a los {time.monotonic() - started:.2f} s")
+        try:
+            import settings_server
+            settings_server.start_server(
+                config_mgr,
+                on_applied=lambda: ui_queue.put("update"),
+                tk_root=dock.root,
+                on_reveal=lambda: ui_queue.put("reveal"),
+                on_open_settings=lambda: ui_queue.put("open_settings"),
+                on_preview_effect=lambda: ui_queue.put("preview_effect"),
+                on_preview_side_panel=_preview_side_panel,
+                ui_dispatch=lambda fn: ui_queue.put(fn),
+                dock_status_fn=dock.get_debug_status
+            )
+        except Exception as e:
+            print(f"[Settings Server] Panel HTML no disponible: {e}")
 
     # Global Hotkey Manager (Spotlight & Launchpad)
     hotkey_mgr = None
@@ -227,7 +233,8 @@ def run_dock():
         except OSError as e:
             print(f"[Dockbar] No se pudo registrar el cierre externo: {e}")
         ui_queue.put(_sync_widgets)
-        ui_job[0] = dock.root.after_idle(_drain_ui_queue)
+        ui_queue.put(_start_settings_server)
+        ui_job[0] = dock.root.after(0, _drain_ui_queue)
         dock.root.mainloop()
         return getattr(dock, 'user_wants_exit', False)
     finally:

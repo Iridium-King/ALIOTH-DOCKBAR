@@ -5222,7 +5222,11 @@ class DesktopWidgetManager:
         self.folder_groups = None
         self._folder_groups_retry_at = 0.0
         self._folder_groups_retry_delay = 2
-        self.start()
+        try:
+            self.start()
+        except Exception:
+            self.close()
+            raise
         self._last_configs = copy.deepcopy(self.config_mgr.data.get("widgets", {}))
         self._last_side_panels = copy.deepcopy(self.config_mgr.data.get("side_panels", {}))
 
@@ -5236,19 +5240,26 @@ class DesktopWidgetManager:
         widget._on_remove_from_panel = lambda wid=w_id: self.side_panels.remove_widget_from_panel(wid)
 
     def start(self):
+        self._show_widget("desktop_wallpaper")
+        self._sync_folder_groups()
         self.side_panels.sync_with_config()
         for w_id in self._widget_factories:
+            if w_id == "desktop_wallpaper":
+                continue
             if self.side_panels.get_assigned_side(w_id) is not None:
                 if self.widgets.is_instantiated(w_id):
                     self._wire_panel_callbacks(w_id, self.widgets[w_id])
                 continue
-            if bool(self.config_mgr.get_widget(w_id, "enabled", False)):
-                try:
-                    w = self.widgets[w_id]
-                    self._wire_panel_callbacks(w_id, w)
-                    w.show()
-                except Exception as e:
-                    print(f"[Widgets] Error showing widget {w_id}: {e}")
+            self._show_widget(w_id)
+
+    def _show_widget(self, w_id):
+        if self.config_mgr.get_widget(w_id, "enabled", False):
+            try:
+                w = self.widgets[w_id]
+                self._wire_panel_callbacks(w_id, w)
+                w.show()
+            except Exception as e:
+                print(f"[Widgets] Error showing widget {w_id}: {e}")
 
     def get_all_hwnds(self):
         hwnds = set()
@@ -5300,6 +5311,12 @@ class DesktopWidgetManager:
         return (over or sp_over), (self.has_open_modals_or_resizing() or sp_busy)
 
     def sync_z_order(self):
+        try:
+            self._sync_widget_windows()
+        finally:
+            self._sync_folder_groups()
+
+    def _sync_widget_windows(self):
         """
         Single shared Win32 Z-order scan across all active widgets: keeps widgets visible during
         Windows 'Mostrar escritorio' (Taskbar corner, Dockbar button, or Win+D) and cleanly below
@@ -5330,8 +5347,6 @@ class DesktopWidgetManager:
                         widget._apply_z_order(lowest_app_override=lowest_app, desk_cover_override=desk_cover, exclude_hwnds=excl)
 
         self.side_panels.sync_z_order()
-        # Escritorio+ orders its layers after the other widgets have been positioned.
-        self._sync_folder_groups()
 
     def _sync_folder_groups(self):
         if not self.config_mgr.get_widget("desktop_groups", "enabled", False):
