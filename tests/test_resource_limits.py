@@ -43,6 +43,18 @@ class Scheduler:
 
 
 class ScanTests(unittest.TestCase):
+    def test_desktop_order_uses_one_scan_and_rechecks_missing_windows(self):
+        order = {}
+        native = window_utils.user32
+        with patch.object(native, 'GetTopWindow', return_value=9), \
+             patch.object(native, 'GetWindow', side_effect=[4, 1, 0, 7]) as walk:
+            window_utils.find_lowest_app_above_desktop(exclude_hwnds=(9, 4, 1), z_order=order)
+            self.assertTrue(window_utils.is_hwnd_behind(4, 9, order))
+            self.assertFalse(window_utils.is_hwnd_behind(4, 1, order))
+            self.assertEqual(walk.call_count, 3)
+            self.assertTrue(window_utils.is_hwnd_behind(7, 1, order))
+            self.assertEqual(walk.call_count, 4)
+
     def test_repeated_refresh_has_one_timer_and_no_closed_window_icons(self):
         dock = DockWindow.__new__(DockWindow)
         dock.root = Scheduler()
@@ -88,6 +100,60 @@ class ImageResourceTests(unittest.TestCase):
         self.root = tk.Tk()
         self.root.withdraw()
         self.addCleanup(self.root.destroy)
+
+    def test_panel_reuses_backdrop_and_releases_sleeping_widget_pixels(self):
+        from desktop_widgets import DesktopWidgetManager
+        from side_panels import SidePanelController
+
+        for options in self.config.data['widgets'].values():
+            options['enabled'] = False
+        panel = self.config.data['side_panels']['left']
+        panel.update(enabled=True, pinned_open=False, widgets=['notes'])
+        with patch.object(SidePanelController, '_sync_guide'):
+            manager = DesktopWidgetManager(self.root, self.config)
+            self.addCleanup(manager.close)
+            panels = manager.side_panels
+            for _ in range(2):
+                panels.open_panel('left', animate=False)
+                widget = manager.widgets['notes']
+                state = panels._panels['left']
+                drawer = state['drawer_hwnd']
+                self.assertIn(widget.top_hwnd, window_utils._surface_cache)
+                self.assertIn(drawer, window_utils._surface_cache)
+                self.assertIsNone(state['drawer_surf'])
+                x, y = state['drawer_rect'][:2]
+                with patch('side_panels.update_layered_pil', wraps=window_utils.update_layered_pil) as upload:
+                    panels._present_drawer('left', x, y, 180)
+                    upload.assert_not_called()
+                    window_utils.release_layered_surface(drawer)
+                    panels._present_drawer('left', x, y)
+                    upload.assert_called_once()
+                panels.close_panel('left', animate=False)
+                self.assertIsNone(widget._card_bg_cache)
+                self.assertNotIn(widget.top_hwnd, window_utils._surface_cache)
+                self.assertNotIn(drawer, window_utils._surface_cache)
+
+    def test_wallpaper_strips_preserve_opaque_pixels_at_every_row(self):
+        from wallpaper_layer import DesktopWallpaperWidget
+
+        widget = DesktopWallpaperWidget(None, self.config)
+        self.addCleanup(widget._release_bitmap)
+        image = Image.frombytes('RGB', (513, 255), bytes(range(255)) * (513 * 3))
+        self.assertTrue(widget._upload_rgb_to_dib(image))
+        actual = ctypes.string_at(widget._bits_ptr, image.width * image.height * 4)
+        self.assertEqual(actual, image.convert('RGBA').tobytes('raw', 'BGRA'))
+
+    def test_wave_layout_updates_after_clock_or_spacing_change(self):
+        dock = DockWindow.__new__(DockWindow)
+        dock.config_mgr = self.config
+        dock.items = [{'type': 'app'}, {'type': 'clock'}]
+        self.config.data['appearance']['dock_clock_aspect'] = '1_1'
+        first = dock._wave_layout(48, 10, 1.7, 140)
+        self.assertIs(first, dock._wave_layout(48, 10, 1.7, 140))
+        self.config.data['appearance']['dock_clock_aspect'] = '2_1'
+        wide = dock._wave_layout(48, 10, 1.7, 140)
+        self.assertGreater(wide[1], first[1])
+        self.assertEqual(dock._wave_layout(48, 15, 1.7, 140)[1], wide[1] + 5)
 
     def test_pwa_cache_contains_only_display_sized_images_and_clears_on_hide(self):
         source = os.path.join(self.temp.name, 'large.png')

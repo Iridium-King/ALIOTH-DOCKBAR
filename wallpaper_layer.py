@@ -630,8 +630,10 @@ def render_wallpaper_canvas(target_rect, monitor_rects, cfg):
     if mode == "image" and img_path and os.path.isfile(img_path):
         try:
             with Image.open(img_path) as raw:
-                transposed = ImageOps.exif_transpose(raw)
-                loaded_img = transposed.convert("RGB")
+                raw.load()
+                oriented = ImageOps.exif_transpose(raw) if raw.getexif().get(274, 1) != 1 else raw
+                loaded_img = oriented if oriented.mode == "RGB" else oriented.convert("RGB")
+            del raw, oriented
         except Exception as exc:
             print(f"[WallpaperLayer] No se pudo abrir imagen '{img_path}': {exc}")
             loaded_img = None
@@ -648,6 +650,7 @@ def render_wallpaper_canvas(target_rect, monitor_rects, cfg):
             mh = max(1, m_bottom - m_top)
             tile = _render_single_monitor_wallpaper(mw, mh, cfg, loaded_img=loaded_img)
             canvas.paste(tile, (m_left - vx, m_top - vy))
+            tile.close()
         return canvas
     finally:
         if loaded_img is not None:
@@ -778,6 +781,17 @@ def _com_release(ptr):
             pass
 
 
+def _copy_opaque_bgra(image, destination):
+    """Convert strips into the destination buffer, keeping alpha opaque for DWM."""
+    width, height = image.size
+    rows = max(1, 32768 // width)
+    for top in range(0, height, rows):
+        bottom = min(height, top + rows)
+        block = image if height <= rows else image.crop((0, top, width, bottom))
+        data = block.convert("RGBA").tobytes("raw", "BGRA")
+        ctypes.memmove(destination + top * width * 4, data, len(data))
+
+
 class _DxgiSwapChainPresenter:
     """
     Lightweight D3D11 + DXGI Flip-Model SwapChain presenter for a WS_CHILD layered window.
@@ -901,20 +915,18 @@ class _DxgiSwapChainPresenter:
             _com_release(bb)
             return False, int(hr_buf)
 
-        rgba = pil_rgb.convert("RGBA")
-        raw_bytes = rgba.tobytes("raw", "BGRA")
-        rgba.close()
-
         try:
             vt_ctx = ctypes.cast(ctypes.cast(self._ctx, ctypes.POINTER(ctypes.c_void_p))[0], ctypes.POINTER(ctypes.c_void_p))
             update_subresource = ctypes.WINFUNCTYPE(
                 None, ctypes.c_void_p, ctypes.c_void_p, wintypes.UINT, ctypes.c_void_p,
                 ctypes.c_void_p, wintypes.UINT, wintypes.UINT,
             )(vt_ctx[48])
-            update_subresource(self._ctx, bb, 0, None, raw_bytes, w * 4, 0)
+            pixels = ctypes.create_string_buffer(w * h * 4)
+            _copy_opaque_bgra(pil_rgb, ctypes.addressof(pixels))
+            update_subresource(self._ctx, bb, 0, None, pixels, w * 4, 0)
+            del pixels
         finally:
             _com_release(bb)
-            del raw_bytes
 
         hr_pres = present(self._sc, 0, 0)
         return (hr_pres >= 0), int(hr_pres)
@@ -1054,18 +1066,18 @@ class DesktopWallpaperWidget:
                 hdc_mem, ctypes.byref(bmi), DIB_RGB_COLORS, ctypes.byref(bits), None, 0
             )
             if not hbm or not bits.value:
+                if hbm:
+                    gdi32.DeleteObject(hbm)
                 gdi32.DeleteDC(hdc_mem)
                 return False
-            old_bm = gdi32.SelectObject(hdc_mem, hbm)
-            # Always write opaque 0xFF alpha in byte 3 (BGRA); BGRX writes 0x00 which DWM composites as transparent on Win11 24H2+
-            rgba = pil_rgb.convert("RGBA")
-            raw_bytes = rgba.tobytes("raw", "BGRA")
-            rgba.close()
-            ctypes.memmove(bits.value, raw_bytes, w * h * 4)
-            del raw_bytes
             self._hdc_mem = hdc_mem
             self._hbm = hbm
-            self._old_bm = old_bm
+            self._old_bm = gdi32.SelectObject(hdc_mem, hbm)
+            try:
+                _copy_opaque_bgra(pil_rgb, bits.value)
+            except Exception:
+                self._release_bitmap()
+                raise
             self._bm_size = (w, h)
             self._bits_ptr = bits.value
             return True
@@ -1354,11 +1366,9 @@ class DesktopWallpaperWidget:
                     self._needs_dxgi_trim = True
                     self._last_present_ts = time.monotonic()
             else:
-                try:
+                if r_target != target_rect or r_mons != list(monitor_rects) or r_cfg != cfg:
                     img.close()
-                except Exception:
-                    pass
-                img = render_wallpaper_canvas(target_rect, monitor_rects, cfg)
+                    img = render_wallpaper_canvas(target_rect, monitor_rects, cfg)
                 if self._upload_rgb_to_dib(img):
                     self._has_presented = True
                     self._last_render_sig = sig

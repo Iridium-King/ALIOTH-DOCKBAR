@@ -296,10 +296,10 @@ class DesktopGroupsReconciliationTests(unittest.TestCase):
         menu = _FakeMenu()
         ctrl._add_desktop_options(menu)
         self.assertEqual(menu.items[1], ("sep", None))
-        self.assertEqual(menu.commands[0][0], "Actualizar escritorio\tF5")
-        self.assertEqual(menu.commands[0][1], ctrl._refresh_desktop)
+        commands = {label: callback for label, callback, _ in menu.commands}
+        self.assertEqual(commands["Actualizar escritorio\tF5"], ctrl._refresh_desktop)
 
-    def test_recycle_bin_right_click_shows_desktop_menu_before_any_action(self):
+    def test_recycle_bin_right_click_shows_only_item_actions(self):
         ctrl = _make_group_controller(self.desktop, [])
         ctrl._cancel = Mock()
         ctrl._hit = Mock(return_value=("system", dfg.RECYCLE_BIN, 20, 30))
@@ -313,7 +313,7 @@ class DesktopGroupsReconciliationTests(unittest.TestCase):
         menu = custom.return_value
         menu.show.assert_called_once_with(25, 35)
         commands = {call.args[0]: call.args[1:] for call in menu.add_command.call_args_list}
-        self.assertTrue({"Abrir", "Vaciar Papelera…", "Propiedades", "Actualizar escritorio\tF5"} <= commands.keys())
+        self.assertEqual({"Abrir", "Vaciar Papelera…", "Propiedades"}, commands.keys())
         ctrl._file_action.assert_not_called()
         commands["Vaciar Papelera…"][0]()
         ctrl._file_action.assert_called_once_with("empty_recycle_bin", (dfg.RECYCLE_BIN,), event.widget.winfo_toplevel.return_value)

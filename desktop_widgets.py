@@ -598,7 +598,7 @@ class BaseDesktopWidget:
     def is_enabled(self):
         return bool(self.get_cfg("enabled", True))
 
-    def set_panel_sleeping(self, sleeping):
+    def set_panel_sleeping(self, sleeping, *, restart=True):
         """Pauses periodic timers & hides HWND cleanly while its host Side Panel is closed."""
         want = bool(sleeping)
         if want:
@@ -626,6 +626,9 @@ class BaseDesktopWidget:
                 hwnd = self.top_hwnd or user32.GetAncestor(self.window.winfo_id(), 2) or self.window.winfo_id()
                 if hwnd:
                     user32.ShowWindow(int(hwnd), 0)
+                    release_layered_surface(int(hwnd))
+                self._card_bg_cache = None
+                self.photo_ref = None
         else:
             was = self._panel_sleeping
             self._panel_sleeping = False
@@ -633,7 +636,8 @@ class BaseDesktopWidget:
                 hwnd = self.top_hwnd or user32.GetAncestor(self.window.winfo_id(), 2) or self.window.winfo_id()
                 if hwnd:
                     user32.ShowWindow(int(hwnd), 4)
-                self._start_update_loop()
+                if restart:
+                    self._start_update_loop()
 
     def trim_memory(self):
         """Releases transient rendering caches safely when idle or panel-sleeping."""
@@ -738,7 +742,7 @@ class BaseDesktopWidget:
                 cache.clear()
         self._last_z_state = None
 
-    def _apply_z_order(self, lowest_app_override=None, desk_cover_override=None, exclude_hwnds=(), force_topmost=False):
+    def _apply_z_order(self, lowest_app_override=None, desk_cover_override=None, exclude_hwnds=(), force_topmost=False, order=None):
         """
         Places pinned desktop widgets strictly BELOW open normal app windows AND strictly ABOVE
         Windows 11's raised WorkerW Show-Desktop sheet (so Taskbar Show Desktop, Dockbar Show Desktop,
@@ -752,6 +756,7 @@ class BaseDesktopWidget:
             if user32.IsIconic(hwnd) or not user32.IsWindowVisible(hwnd):
                 user32.ShowWindow(hwnd, 4)  # SW_SHOWNOACTIVATE
                 self._last_z_state = None
+                order = None
             if force_topmost:
                 has_topmost = bool(user32.GetWindowLongW(hwnd, -20) & 0x00000008)
                 if self._last_z_state != ("dock_lift_top", 0) or not has_topmost or (desk_cover_override and is_hwnd_behind(hwnd, desk_cover_override)):
@@ -760,7 +765,7 @@ class BaseDesktopWidget:
                 return
             pinned = self.get_cfg("pinned_to_desktop", True)
             if not pinned:
-                if self._last_z_state != ("floating_top", 0) or (desk_cover_override and is_hwnd_behind(hwnd, desk_cover_override)):
+                if self._last_z_state != ("floating_top", 0) or (desk_cover_override and is_hwnd_behind(hwnd, desk_cover_override, order)):
                     user32.SetWindowPos(hwnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW)
                     self._last_z_state = ("floating_top", 0)
                 return
@@ -772,14 +777,14 @@ class BaseDesktopWidget:
                 lowest_app = lowest_app_override
                 desk_cover = desk_cover_override
 
-            behind_desk = bool(desk_cover and is_hwnd_behind(hwnd, desk_cover))
+            behind_desk = bool(desk_cover and is_hwnd_behind(hwnd, desk_cover, order))
             if behind_desk:
                 self._last_z_state = None
 
             if lowest_app:
                 state_sig = ("below_app", int(lowest_app))
                 has_topmost = bool(user32.GetWindowLongW(hwnd, -20) & 0x00000008)
-                above_lowest = bool(user32.IsWindow(int(lowest_app)) and not is_hwnd_behind(hwnd, int(lowest_app)))
+                above_lowest = bool(user32.IsWindow(int(lowest_app)) and not is_hwnd_behind(hwnd, int(lowest_app), order))
                 fg_now = user32.GetForegroundWindow()
                 above_fg = False
                 if fg_now and int(fg_now) != int(hwnd) and int(fg_now) not in set(exclude_hwnds or ()):
@@ -788,7 +793,7 @@ class BaseDesktopWidget:
                         fg_c = ctypes.create_unicode_buffer(32)
                         user32.GetClassNameW(fg_now, fg_c, 32)
                         if fg_c.value not in ("Progman", "WorkerW", "Shell_TrayWnd", "Shell_SecondaryTrayWnd"):
-                            above_fg = not is_hwnd_behind(hwnd, int(fg_now))
+                            above_fg = not is_hwnd_behind(hwnd, int(fg_now), order)
                 if self._last_z_state != state_sig or behind_desk or has_topmost or above_lowest or above_fg:
                     user32.SetWindowPos(hwnd, HWND_NOTOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE)
                     anchor = int(fg_now) if (above_fg and not above_lowest) else int(lowest_app)
@@ -1257,7 +1262,7 @@ class ClockWidget(BaseDesktopWidget):
         self._update_clock(force_draw=True)
 
     def _start_update_loop(self):
-        self._update_clock()
+        self._update_clock(force_draw=True)
 
     def _toggle_24h(self):
         self.set_cfg("format_24h", not self.get_cfg("format_24h", True))
@@ -4719,6 +4724,7 @@ class BatteryWidget(BaseDesktopWidget):
         return chosen_font, (disp.rstrip() + "…" if disp != text else disp)
 
     def _start_update_loop(self):
+        self._last_bat_sig = None
         self._update_stats()
 
     def _update_stats(self):
@@ -5339,12 +5345,14 @@ class DesktopWidgetManager:
                     if widget.window and widget.window.winfo_exists():
                         widget._apply_z_order(force_topmost=True)
             else:
-                lowest_app, desk_cover = find_lowest_app_above_desktop(exclude_hwnds=excl)
+                order = {}
+                lowest_app, desk_cover = find_lowest_app_above_desktop(exclude_hwnds=excl, z_order=order)
                 for widget in self.widgets.instantiated_values():
                     if getattr(widget, "is_desktop_background", False) or getattr(widget, "_panel_side", None) is not None:
                         continue
                     if widget.window and widget.window.winfo_exists():
-                        widget._apply_z_order(lowest_app_override=lowest_app, desk_cover_override=desk_cover, exclude_hwnds=excl)
+                        widget._apply_z_order(lowest_app_override=lowest_app, desk_cover_override=desk_cover,
+                                              exclude_hwnds=excl, order=order)
 
         self.side_panels.sync_z_order()
 

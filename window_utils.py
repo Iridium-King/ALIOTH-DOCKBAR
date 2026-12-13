@@ -329,7 +329,7 @@ def update_layered_pil(top_hwnd, x, y, pil_rgba, alpha=255):
     """
     Renders a PIL RGBA Image directly to a WS_EX_LAYERED HWND with true 32-bit
     per-pixel alpha compositing (premultiplied BGRA) using Win32 UpdateLayeredWindow.
-    Caches DIBSection + MemDC per (hwnd, w, h) and uses uint16 premultiplication for 60+ FPS.
+    Reuses a DIBSection and MemDC per window and surface size.
     """
     if not top_hwnd or pil_rgba is None:
         return False
@@ -369,15 +369,16 @@ def update_layered_pil(top_hwnd, x, y, pil_rgba, alpha=255):
             else:
                 _, _, hdc_mem, _, _, bits = entry
 
-            # Fast native C premultiplication & RGBA->BGRa swizzle directly in Pillow (zero NumPy overhead)
-            if w * h > 262144:
-                for top in range(0, h, 64):
-                    block = pil_rgba.crop((0, top, w, min(h, top + 64)))
+            # Pillow packs and premultiplies RGBA in one pass. Bound temporary buffers on large windows.
+            rows = max(1, 32768 // w)  # 128 KiB of BGRA per block
+            for top in range(0, h, rows):
+                block = pil_rgba if h <= rows else pil_rgba.crop((0, top, w, min(h, top + rows)))
+                try:
+                    data = block.tobytes('raw', 'BGRa')
+                except ValueError:
                     data = block.convert('RGBa').tobytes('raw', 'BGRa')
-                    ctypes.memmove(bits.value + top * w * 4, data, len(data))
-            else:
-                data = pil_rgba.convert('RGBa').tobytes('raw', 'BGRa')
-                ctypes.memmove(bits, data, w * h * 4)
+                ctypes.memmove(bits.value + top * w * 4, data, len(data))
+                del block, data
 
             pt_dst = wintypes.POINT(int(x), int(y))
             sz = wintypes.SIZE(int(w), int(h))
@@ -888,7 +889,7 @@ _IGNORE_APP_CLASSES = {
 }
 
 
-def find_lowest_app_above_desktop(exclude_hwnds=()):
+def find_lowest_app_above_desktop(exclude_hwnds=(), *, z_order=None):
     """
     Walks Win32 Z-order from TOP to BOTTOM (GetTopWindow -> GW_HWNDNEXT) to determine whether
     any visible normal application window is currently in front of the Windows Desktop shell
@@ -923,6 +924,8 @@ def find_lowest_app_above_desktop(exclude_hwnds=()):
     while cur and steps < 700:
         steps += 1
         cur_i = int(cur)
+        if z_order is not None:
+            z_order[cur_i] = steps
         nxt = user32.GetWindow(cur, 2)  # GW_HWNDNEXT (walk downwards)
 
         if cur_i in excl or not user32.IsWindowVisible(cur) or user32.IsIconic(cur):
@@ -982,10 +985,12 @@ def find_lowest_app_above_desktop(exclude_hwnds=()):
     return lowest_app, desk_cover
 
 
-def is_hwnd_behind(hwnd, ref_hwnd):
+def is_hwnd_behind(hwnd, ref_hwnd, order=None):
     """Returns True if hwnd sits strictly BELOW ref_hwnd in Win32 Z-order (e.g. behind raised WorkerW)."""
     if not hwnd or not ref_hwnd or int(hwnd) == int(ref_hwnd):
         return False
+    if order and hwnd in order and ref_hwnd in order:
+        return order[hwnd] > order[ref_hwnd]
     cur = user32.GetWindow(int(ref_hwnd), 2)  # GW_HWNDNEXT (walking downward from ref_hwnd)
     steps = 0
     while cur and steps < 600:

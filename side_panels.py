@@ -15,6 +15,7 @@ from PIL import Image, ImageDraw
 from window_utils import (
     set_tool_window,
     update_layered_pil,
+    update_layered_pos_alpha,
     release_layered_surface,
     alpha_rounded_rect,
     alpha_line,
@@ -598,14 +599,23 @@ class SidePanelController:
                 pass
             st["anim_job"] = None
 
+    def _present_drawer(self, side, x, y, alpha=255):
+        st = self._panels[side]
+        hwnd = st["drawer_hwnd"]
+        if st["drawer_surf"] is None:
+            if update_layered_pos_alpha(hwnd, x, y, alpha=alpha):
+                return
+            self._render_drawer_backdrop(side, force=True, present=False)
+        if update_layered_pil(hwnd, x, y, st["drawer_surf"], alpha=alpha):
+            st["drawer_surf"] = None
+
     def _animate_sidebar(self, side, showing=True, on_done=None):
         st = self._panels[side]
         self._cancel_sidebar_anim(side)
         win = st["drawer_win"]
         hwnd = st["drawer_hwnd"]
-        surf = st["drawer_surf"]
         dx, dy, dw, dh = st["drawer_rect"]
-        if not win or not win.winfo_exists() or not hwnd or surf is None or dw <= 0 or dh <= 0:
+        if not win or not win.winfo_exists() or not hwnd or st["drawer_sig"] is None or dw <= 0 or dh <= 0:
             if on_done:
                 try:
                     on_done()
@@ -641,7 +651,7 @@ class SidePanelController:
                     first_frame[0] = False
                 else:
                     user32.SetWindowPos(hwnd, 0, cur_x, dy, dw, dh, SWP_NOZORDER | SWP_NOACTIVATE | SWP_SHOWWINDOW)
-                update_layered_pil(hwnd, cur_x, dy, surf, alpha=alpha)
+                self._present_drawer(side, cur_x, dy, alpha)
             except Exception:
                 pass
             if progress < 1.0:
@@ -649,8 +659,8 @@ class SidePanelController:
             else:
                 try:
                     user32.SetWindowPos(hwnd, 0, dx, dy, dw, dh, SWP_NOZORDER | SWP_NOACTIVATE | SWP_SHOWWINDOW)
-                    if showing:
-                        update_layered_pil(hwnd, dx, dy, surf, alpha=255)
+                    if showing and st["drawer_surf"] is not None:
+                        self._present_drawer(side, dx, dy)
                 except Exception:
                     pass
                 if on_done:
@@ -683,7 +693,7 @@ class SidePanelController:
                     pass
 
         win = st["drawer_win"]
-        if animate and win and win.winfo_exists() and st["drawer_surf"] is not None:
+        if animate and win and win.winfo_exists() and st["drawer_sig"] is not None:
             def _after_fade():
                 if not st["is_open"]:
                     self._destroy_drawer(side)
@@ -945,9 +955,14 @@ class SidePanelController:
             try:
                 seed_y = w._panel_rect[1] if w._panel_rect is not None else body_top
                 w._panel_rect = (drawer_x + pad_x, seed_y, inner_w)
-                w.set_panel_sleeping(False)
-                w.show()
-                w._redraw_now()
+                waking = w._panel_sleeping
+                w.set_panel_sleeping(False, restart=False)
+                if not w.show():  # New windows already render their first frame in show().
+                    if waking:
+                        w._refresh_dimensions()
+                        w._start_update_loop()
+                    else:
+                        w._redraw_now()
             finally:
                 w._in_panel_layout = False
             measured_widgets.append((w, inner_w, max(int(48 * s), int(getattr(w, "win_h", 120) or 120))))
@@ -958,6 +973,8 @@ class SidePanelController:
             other_height = sum(wh for w, _, wh in measured_widgets if w is not widget)
             target_height = max(height, body_h - other_height - gap * max(0, len(measured_widgets) - 1))
             widget._panel_fill_h = target_height
+            if target_height == height:
+                continue
             widget._in_panel_layout = True
             try:
                 widget._redraw_now()
@@ -1195,7 +1212,7 @@ class SidePanelController:
         st["drawer_surf"] = surf
         if present:
             user32.SetWindowPos(hwnd, HWND_TOPMOST, dx, dy, dw, dh, SWP_NOZORDER | SWP_NOACTIVATE | SWP_SHOWWINDOW)
-            update_layered_pil(hwnd, dx, dy, surf)
+            self._present_drawer(side, dx, dy)
 
     def _apply_panel_z_order(self, side, visible_widgets=None):
         st = self._panels[side]

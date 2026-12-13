@@ -424,7 +424,6 @@ class DesktopFolderGroups:
         for key in tuple(self.group_backgrounds):
             self._remove_group_background(key)
         self._clear_tile_overlays()
-        self._clear_tile_overlays()
         self._clear_hit_windows()
         self._end_lasso(cancel=True)
         for _, window, _ in self.surfaces + self.front_surfaces + self.selection_surfaces:
@@ -753,7 +752,8 @@ class DesktopFolderGroups:
             layers[self.tooltip_hwnd] = 5.5
         if self.rename_state:
             layers[self._hwnd(self.rename_state["window"])] = 6
-        lowest, desktop = find_lowest_app_above_desktop(exclude_hwnds=set(layers) | self.excluded)
+        order = {}
+        lowest, desktop = find_lowest_app_above_desktop(exclude_hwnds=set(layers) | self.excluded, z_order=order)
         widgets = [hwnd for hwnd in self.excluded if win32gui.IsWindow(hwnd) and win32gui.IsWindowVisible(hwnd)
                    and not win32gui.GetWindowLong(hwnd, win32con.GWL_EXSTYLE) & win32con.WS_EX_TOPMOST]
         for hwnd in widgets:
@@ -770,16 +770,18 @@ class DesktopFolderGroups:
                     continue
                 if hwnd in desktop_layers and (not win32gui.IsWindowVisible(hwnd) or win32gui.IsIconic(hwnd)):
                     win32gui.ShowWindow(hwnd, win32con.SW_SHOWNOACTIVATE)
+                    order.clear()
                     self.z_order.pop(hwnd, None)
                 if anchor and not win32gui.IsWindow(anchor):
                     self.z_order.pop(hwnd, None)
                     continue
                 topmost = win32gui.GetWindowLong(hwnd, win32con.GWL_EXSTYLE) & win32con.WS_EX_TOPMOST
                 if (self.z_order.get(hwnd) == anchor and not topmost
-                        and not (anchor and is_hwnd_behind(anchor, hwnd))
-                        and not (desktop and is_hwnd_behind(hwnd, desktop))):
+                        and not (anchor and is_hwnd_behind(anchor, hwnd, order))
+                        and not (desktop and is_hwnd_behind(hwnd, desktop, order))):
                     anchor = hwnd
                     continue
+                order.clear()
                 if topmost:
                     win32gui.SetWindowPos(hwnd, win32con.HWND_NOTOPMOST, 0, 0, 0, 0, flags)
                 win32gui.SetWindowPos(hwnd, anchor, 0, 0, 0, 0, flags)
@@ -1260,6 +1262,9 @@ class DesktopFolderGroups:
             if not entries:
                 if overlay and overlay["visible"]:
                     win32gui.ShowWindow(overlay["hwnd"], win32con.SW_HIDE)
+                    signature = overlay["signature"]
+                    if signature and signature[2] * signature[3] > 262144:
+                        release_layered_surface(overlay["hwnd"])
                     overlay["visible"] = False
                     overlay["signature"] = None
                 continue
@@ -3418,19 +3423,18 @@ class DesktopFolderGroups:
             self.menu_open = was_open
             self._schedule_close()
 
-    def _add_desktop_options(self, menu, tokens=(), *, panel=False):
+    def _add_desktop_options(self, menu):
         if menu.items:
             menu.add_separator()
-        if not panel:
-            menu.add_command("Nueva carpeta…", self._create_folder)
+        menu.add_command("Nueva carpeta…", self._create_folder)
         menu.add_command("Actualizar escritorio\tF5", self._refresh_desktop)
         menu.add_command("Alinear iconos a la cuadrícula",
                          lambda: self._set_desktop_option("align_to_grid", not self.config.get_widget(KEY, "align_to_grid", False)),
                          checked=bool(self.config.get_widget(KEY, "align_to_grid", False)))
         menu.add_command("Traer iconos al frente de los widgets",
-                         lambda: self._set_item_layer(tokens, "front") if tokens else self._set_desktop_option("icon_layer", "front"))
+                         lambda: self._set_desktop_option("icon_layer", "front"))
         menu.add_command("Enviar iconos detrás de los widgets",
-                         lambda: self._set_item_layer(tokens, "back") if tokens else self._set_desktop_option("icon_layer", "back"))
+                         lambda: self._set_desktop_option("icon_layer", "back"))
         menu.add_separator()
         menu.add_command("Cambiar fondo de escritorio…", self._open_wallpaper_settings)
 
@@ -3909,8 +3913,7 @@ class DesktopFolderGroups:
             self.menu_open = True
             try:
                 action = shell_menu(self._hwnd(event.widget.winfo_toplevel()), (RECYCLE_BIN,), event.x_root, event.y_root,
-                                    extended=True, desktop_options=True,
-                                    aligned=bool(self.config.get_widget(KEY, "align_to_grid", False)))
+                                    extended=True)
                 if action == "align":
                     self._set_desktop_option("align_to_grid", not self.config.get_widget(KEY, "align_to_grid", False))
                 elif action == "refresh":
@@ -3933,7 +3936,6 @@ class DesktopFolderGroups:
             menu.add_command("Abrir", lambda: self._open_item(RECYCLE_BIN))
             menu.add_command("Vaciar Papelera…", lambda: self._file_action("empty_recycle_bin", (RECYCLE_BIN,), parent), danger=True)
             menu.add_command("Propiedades", lambda: self._file_action("properties", (RECYCLE_BIN,), parent))
-            self._add_desktop_options(menu, (file_key(RECYCLE_BIN),))
             menu.show(event.x_root, event.y_root)
             return "break"
         path = self.items[row] if row >= 0 else (cell[1] if cell and cell[0] == "file" else None)
@@ -3945,8 +3947,7 @@ class DesktopFolderGroups:
             try:
                 action = shell_menu(self._hwnd(event.widget.winfo_toplevel()), paths, event.x_root, event.y_root,
                                     can_ungroup=bool(source),
-                                    extended=bool(event.state & 1), desktop_options=True,
-                                    aligned=bool(self.config.get_widget(KEY, "align_to_grid", False)))
+                                    extended=bool(event.state & 1))
                 if action == "rename":
                     self._rename_path(path)
                 elif action == "ungroup":
@@ -4018,7 +4019,7 @@ class DesktopFolderGroups:
                 menu.add_command("Pegar\tCtrl+V", lambda folder=self.folder: self._paste_files("folder", folder))
                 menu.add_separator()
         else:
-            group_id = cell[1] if cell and cell[0] == "group" else self.group
+            group_id = cell[1] if cell and cell[0] == "group" else (self.group if panel else None)
             if group_id:
                 group = self._get_group(group_id)
                 members = tuple(item["path"] for item in group["items"] if self._matches(item)) if group else ()
@@ -4055,8 +4056,8 @@ class DesktopFolderGroups:
                 menu.add_command("Eliminar grupo", lambda: self._edit_group(group_id, remove=True), accent=CustomMenu.RED)
                 if members:
                     menu.add_command("Comprimir a ZIP…", lambda: self._compress(members))
-        tokens = tuple(file_key(p) for p in paths) if paths else (("group:"+cell[1],) if cell and cell[0] == "group" else ())
-        self._add_desktop_options(menu, tokens, panel=panel)
+        if not panel and not cell:
+            self._add_desktop_options(menu)
         if menu.items:
             menu.show(event.x_root, event.y_root)
 

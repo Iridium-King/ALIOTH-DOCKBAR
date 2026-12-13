@@ -445,9 +445,10 @@ class DockWindow:
         # State
         self.items = []
         self.icon_cache = {}          # item_id -> PIL.Image (128x128)
-        self._scaled_icon_cache = OrderedDict()  # (item_id, size) -> resized PIL.Image (LRU <= 256)
-        self._pill_cache = OrderedDict()         # key -> 2x supersampled glass pill PIL.Image (LRU <= 64)
-        self._pill_9slice_cache = OrderedDict()  # key -> 9-slice horizontal pill template (LRU <= 16)
+        self._scaled_icon_cache = OrderedDict()
+        self._pill_cache = OrderedDict()
+        self._pill_9slice_cache = OrderedDict()
+        self._wave_layout_cache = None
         self.current_sizes = []       # Animated item sizes
         self.target_sizes = []        # Target item sizes
         self.item_rects = []          # Bounding boxes [(x1, y1, x2, y2), ...]
@@ -2323,6 +2324,38 @@ class DockWindow:
             return 1.0 + max(0.0, float(max_zoom) - 1.0) / aspect
         return float(max_zoom)
 
+    def _wave_layout(self, base_size, spacing, max_zoom, wave_radius):
+        widths = tuple(base_size * self._item_aspect(it) for it in self.items)
+        zooms = tuple(self._wave_item_max_zoom(it, max_zoom) for it in self.items)
+        key = (base_size, spacing, wave_radius, widths, zooms)
+        cached = getattr(self, "_wave_layout_cache", None)
+        if cached and cached[0] == key:
+            return cached[1]
+
+        pitch = max(24.0, base_size + spacing)
+        radius = max(1, round(wave_radius / pitch)) * pitch
+        total = sum(widths) + spacing * max(0, len(widths) - 1)
+        centers = []
+        x = 0.0
+        for width in widths:
+            centers.append(x + width * 0.5)
+            x += width + spacing
+
+        # Maximum expansion depends on the layout, never on the animated cursor position.
+        samples = centers + [(a + b) * 0.5 for a, b in zip(centers, centers[1:])]
+        expansion = 0.0
+        for center in samples:
+            extra = 0.0
+            for i, item_center in enumerate(centers):
+                dist = abs(center - item_center)
+                if dist < radius:
+                    factor = 0.5 * (1.0 + math.cos(math.pi * (dist / radius)))
+                    extra += widths[i] * (zooms[i] - 1.0) * factor
+            expansion = max(expansion, extra)
+        layout = (widths, total, radius, zooms, expansion)
+        self._wave_layout_cache = (key, layout)
+        return layout
+
     def _calculate_wave(self, cursor_x, hover_blend=1.0):
         base_size = float(self.config_mgr.get("appearance", "base_icon_size", 48))
         max_zoom = float(self.config_mgr.get("appearance", "max_zoom", 1.7))
@@ -2349,12 +2382,8 @@ class DockWindow:
         # Separators participate in slot spacing (while keeping their drawn line fixed) so crossing them
         # never introduces a width hole or icon tremble; wide clock widgets cap horizontal growth to 1 icon budget.
         win_w = getattr(self, "dock_w", 600)
-        rest_widths = [base_size * self._item_aspect(self.items[i]) for i in range(n)]
-        rest_total_w = sum(rest_widths) + max(0, n - 1) * spacing
+        rest_widths, rest_total_w, eff_radius, zooms, _ = self._wave_layout(base_size, spacing, max_zoom, wave_radius)
         rest_x = (win_w - rest_total_w) * 0.5
-        pitch = max(24.0, base_size + spacing)
-        harmonic = max(1, int(round(wave_radius / pitch)))
-        eff_radius = harmonic * pitch
 
         closest_idx = None
         min_dist = float('inf')
@@ -2368,7 +2397,7 @@ class DockWindow:
             if dist < eff_radius:
                 u = dist / eff_radius
                 factor = 0.5 * (1.0 + math.cos(math.pi * u))
-                it_zoom = self._wave_item_max_zoom(self.items[i], max_zoom)
+                it_zoom = zooms[i]
                 self.target_sizes[i] = base_size * (1.0 + (it_zoom - 1.0) * factor * blend)
             else:
                 self.target_sizes[i] = base_size
@@ -2824,7 +2853,7 @@ class DockWindow:
                     hd.text((left_x, cy), time_disp, fill=txt_main, font=f_t, anchor="lm")
 
             img = hi.resize((out_w, out_h), Image.Resampling.LANCZOS)
-            self._clock_icon_cache = (key, img)
+            self._clock_icon_cache = (key, img, None)
             return img
 
         # Digital styles (adapt smoothly to 1:1, 4:3, 5:3, and 2:1)
@@ -2900,7 +2929,7 @@ class DockWindow:
                 hd.text((cx, cy), time_disp, fill=t_col, font=f_t, anchor="mm")
 
         img = hi.resize((out_w, out_h), Image.Resampling.LANCZOS)
-        self._clock_icon_cache = (key, img)
+        self._clock_icon_cache = (key, img, None)
         return img
 
     @staticmethod
@@ -3035,32 +3064,9 @@ class DockWindow:
 
         f_widths = [float(self.current_sizes[i]) * self._item_aspect(self.items[i]) for i in range(num_items)]
         total_content_w = sum(f_widths) + (float(spacing) * max(0, num_items - 1))
-        rest_widths = [base_size * self._item_aspect(it) for it in self.items]
-        rest_content_w = sum(rest_widths) + float(spacing) * max(0, num_items - 1)
-        rest_centers = []
-        rest_x = 0.0
-        for width in rest_widths:
-            rest_centers.append(rest_x + width * 0.5)
-            rest_x += width + float(spacing)
         max_zoom = float(self.config_mgr.get("appearance", "max_zoom", 1.7))
         wave_radius = max(24.0, float(self.config_mgr.get("appearance", "wave_radius", 140)))
-        pitch = max(24.0, float(base_size) + float(spacing))
-        harmonic = max(1, int(round(wave_radius / pitch)))
-        eff_radius = harmonic * pitch
-        sample_pts = list(rest_centers)
-        for k in range(len(rest_centers) - 1):
-            sample_pts.append(0.5 * (rest_centers[k] + rest_centers[k + 1]))
-        wave_extra = 0.0
-        for center in sample_pts:
-            extra = 0.0
-            for i, item_center in enumerate(rest_centers):
-                dist = abs(center - item_center)
-                if dist < eff_radius:
-                    factor = 0.5 * (1.0 + math.cos(math.pi * (dist / eff_radius)))
-                    it_zoom = self._wave_item_max_zoom(self.items[i], max_zoom)
-                    extra += rest_widths[i] * (it_zoom - 1.0) * factor
-            if extra > wave_extra:
-                wave_extra = extra
+        _, rest_content_w, eff_radius, zooms, wave_extra = self._wave_layout(base_size, spacing, max_zoom, wave_radius)
         pill_content_w = rest_content_w + wave_extra * self._pill_hover_blend
         dock_pill_h = max(18, int(round((base_size + (pad_y * 2)) * bg_scale)))
         tilt_inset = int(round(min(dock_pill_h * 0.72, pill_content_w * 0.16) * (bg_tilt / 40.0))) if bg_tilt > 0 else 0
@@ -3080,7 +3086,8 @@ class DockWindow:
             pill_y2 = pill_y1 + dock_pill_h
 
         # Hit-testable dropzone halo when dragging (prevents UpdateLayeredWindow alpha==0 DragLeave drops)
-        if getattr(self, "is_dragging_item", False) or getattr(self, "_external_drag_active", False):
+        drag_halo = getattr(self, "is_dragging_item", False) or getattr(self, "_external_drag_active", False)
+        if drag_halo:
             dz_x1 = max(0, pill_x1 - 24)
             dz_y1 = max(2, pill_y1 - 18)
             dz_x2 = min(win_w, pill_x2 + 24)
@@ -3163,6 +3170,7 @@ class DockWindow:
                 pill_img.paste(left_c, (0, 0))
                 pill_img.paste(mid_c, (cap_w, 0))
                 pill_img.paste(right_c, (cap_w + mid_w, 0))
+                del mid_c
         if pill_img is None:
             ss = 2
             hi_w, hi_h = pill_w_int * ss, pill_h_int * ss
@@ -3280,11 +3288,16 @@ class DockWindow:
         else:
             image_bytes = pill_img.width * pill_img.height * 4
             if image_bytes <= 2 * 1024 * 1024:
+                if can_9slice:
+                    self._pill_cache.clear()
                 while self._pill_cache and (len(self._pill_cache) >= 8 or sum(im.width * im.height * 4 for im in self._pill_cache.values()) + image_bytes > 2 * 1024 * 1024):
                     self._pill_cache.popitem(last=False)
                 self._pill_cache[pill_key] = pill_img
 
-        composite.alpha_composite(pill_img, (pill_x1, pill_y1))
+        if drag_halo:
+            composite.alpha_composite(pill_img, (pill_x1, pill_y1))
+        else:
+            composite.paste(pill_img, (pill_x1, pill_y1))
 
         # Draw Items (Icons and Separators) using pure-float center coordinates for zero step jitter
         self.item_rects = []
@@ -3502,15 +3515,19 @@ class DockWindow:
                         icon_img = icon_img.resize((draw_sz, draw_sz), Image.Resampling.BICUBIC)
                     composite.alpha_composite(icon_img, (dx_ic, dy_ic))
                 elif it_type == "clock":
-                    clk_max_z = self._wave_item_max_zoom(it, max_zoom)
+                    clk_max_z = zooms[i]
                     clk_ref_sz = max(24, int(round(float(base_size) * clk_max_z)))
                     icon_img = self._get_clock_icon_img(clk_ref_sz)
                     draw_w = max(12, int(round(f_item_w * eff_scale)))
                     draw_h = max(12, int(round(f_size * eff_scale)))
                     dx_ic = int(round(f_icx - draw_w * 0.5))
                     dy_ic = max(1, int(round(icy - draw_h * 0.5))) if abs(eff_scale - 1.0) > 0.01 else max(1, int(round(item_y)))
-                    if draw_w != icon_img.width or draw_h != icon_img.height:
-                        icon_img = icon_img.resize((draw_w, draw_h), Image.Resampling.BICUBIC)
+                    if icon_img.size != (draw_w, draw_h):
+                        key, source, scaled = self._clock_icon_cache
+                        if scaled is None or scaled.size != (draw_w, draw_h):
+                            scaled = source.resize((draw_w, draw_h), Image.Resampling.BICUBIC)
+                            self._clock_icon_cache = (key, source, scaled)
+                        icon_img = scaled
                     composite.alpha_composite(icon_img, (dx_ic, dy_ic))
                 else:
                     icon_img = self.icon_cache.get(it_id)
@@ -5618,6 +5635,7 @@ class DockWindow:
         self._scaled_icon_cache.clear()
         self._pill_cache.clear()
         self._pill_9slice_cache.clear()
+        self._clock_icon_cache = None
         self._font_cache.clear()
         self._hwnd_meta_cache.clear()
         try:
