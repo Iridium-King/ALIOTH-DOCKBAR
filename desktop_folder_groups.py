@@ -1,3 +1,4 @@
+import ctypes
 import math
 import os
 import queue
@@ -43,8 +44,8 @@ OVERFLOW = "desktop-overflow"
 TRANSPARENT = "#010203"
 BACKGROUND = "#172033"
 FOREGROUND = "#eff5ff"
-HEADER_HEIGHT = 44
-PAD = 10
+HEADER_HEIGHT = 58
+PAD = 14
 ICON_SIZES = (24, 32, 48, 64, 96)
 CTRL_MASK = 0x0004
 
@@ -233,7 +234,7 @@ class DesktopFolderGroups:
         self.status = None
         self.label_font = tkfont.Font(root=root, family="Segoe UI", size=9)
         self.desktop_font = tkfont.Font(root=root, family="Segoe UI", size=9)
-        self.header_font = tkfont.Font(root=root, family="Segoe UI", size=10, weight="bold")
+        self.header_font = tkfont.Font(root=root, family="Segoe UI", size=11, weight="bold")
         self.appearance = None
         self.icon_metrics = None
         self._sync_appearance()
@@ -668,6 +669,9 @@ class DesktopFolderGroups:
         if self.drag or self.lasso or self.rename_state or self.animate_job or self.external_drag:
             self._sync_z_order()
             return
+        groups = list(self.config.get_widget(KEY, "groups", []))
+        groups_changed = groups != self.groups
+        self.groups = groups
         appearance_changed = self._sync_appearance()
         options = (self.config.get_widget(KEY, "align_to_grid", False),
                    self.config.get_widget(KEY, "icon_layer", "back"),
@@ -677,6 +681,7 @@ class DesktopFolderGroups:
                    self.config.get_widget(KEY, "show_extensions", True),
                    self.config.get_widget(KEY, "group_background_color", "#263953"),
                    self.config.get_widget(KEY, "group_background_opacity", 1.0),
+                   self.config.get_widget(KEY, "overflow_view", {}),
                    self._folder_appearance())
         options_changed = self.desktop_options is not None and options != self.desktop_options
         self.desktop_options = options
@@ -711,11 +716,11 @@ class DesktopFolderGroups:
             self._read_desktop()
             if self.groups != prev_groups or set(self.entries) != prev_entries:
                 changed = True
-        if changed or appearance_changed or options_changed:
+        if changed or groups_changed or appearance_changed or options_changed:
             self._draw_desktop()
             if self.group and not self.folder:
                 self._refresh_panel()
-            elif self.group and appearance_changed:
+            elif self.group and (groups_changed or appearance_changed or options_changed):
                 self._layout_panel()
         if self.folder_watch and win32event.WaitForSingleObject(self.folder_watch, 0) == win32event.WAIT_OBJECT_0:
             self.icon_generation += 1
@@ -1080,10 +1085,10 @@ class DesktopFolderGroups:
         image = Image.new("RGBA", (width*scale, height*scale))
         alpha = round(opacity*255)
         rgb = ImageColor.getrgb(color)
-        radius = min(16, max(8, min(width, height)//3))
+        radius = min(20, max(8, min(width, height)//3))
         ImageDraw.Draw(image).rounded_rectangle(
             (0, 0, width*scale-1, height*scale-1), radius=radius*scale,
-            fill=(*rgb, alpha), outline=(*rgb, alpha), width=scale,
+            fill=(*rgb, alpha),
         )
         return image.resize((width, height), Image.Resampling.LANCZOS)
 
@@ -1394,6 +1399,8 @@ class DesktopFolderGroups:
         old, self.hovered_row = self.hovered_row, -1
         self._paint_row(old)
         if self.panel and _event.widget == self.rows:
+            if getattr(self, "hovered_control", None):
+                self._paint_panel_controls()
             if old >= 0:
                 self._show_panel_name(self.selected_row)
         elif self.tooltip_signature and self.tooltip_signature[1][0] == "desktop":
@@ -1524,6 +1531,9 @@ class DesktopFolderGroups:
             self.scrollbar.bind("<Enter>", lambda e: self._cancel("leave_job"))
             self.scrollbar.bind("<Leave>", self._on_leave)
             _apply_win11_rounded_modal(self.panel)
+            border = ctypes.c_uint32(0xFFFFFFFE)  # DWMWA_COLOR_NONE
+            ctypes.windll.dwmapi.DwmSetWindowAttribute(
+                ctypes.c_void_p(self.panel_hwnd), 34, ctypes.byref(border), ctypes.sizeof(border))
         changed = self.group != group_id or self.panel.state() == "withdrawn"
         self.group = group_id
         if changed:
@@ -1757,11 +1767,11 @@ class DesktopFolderGroups:
         size = group.get("icon_size")
         self.icon_size = 16 if self.compact_list else (size if size in ICON_SIZES else self._dock_icon_size())
         line = self.label_font.metrics("linespace")
-        self.row_h = self.icon_size + 2*line + 16 if self.grid else max(line, self.icon_size)+(6 if self.compact_list else 12)
-        tile_w = max(104, self.icon_size+34)
+        self.row_h = self.icon_size + 2*line + 28 if self.grid else max(line, self.icon_size)+(6 if self.compact_list else 18)
+        tile_w = max(128, self.icon_size+48)
         gutter = 16
-        columns, rows, list_width = {"small": (2, 2, 280), "large": (6, 5, 460)}.get(
-            group.get("panel_size"), (4, 3, 356))
+        columns, rows, list_width = {"small": (2, 2, 300), "large": (6, 5, 480)}.get(
+            group.get("panel_size"), (4, 3, 380))
         self.cols = min(columns, max(1, len(self.items)), max(1, (right-left-2*PAD-gutter)//tile_w)) if self.grid else 1
         self.panel_w = min(right-left, max(258, self.cols*tile_w+2*PAD+gutter) if self.grid else list_width)
         self.total_rows = (len(self.items)+self.cols-1)//self.cols
@@ -1813,6 +1823,31 @@ class DesktopFolderGroups:
             return name
         return os.path.splitext(name)[0] or name
 
+    def _panel_control_at(self, x, y):
+        if 13 <= y < HEADER_HEIGHT-13:
+            if self.panel_w-PAD-32 <= x < self.panel_w-PAD:
+                return "settings"
+            if self.panel_w-PAD-112 <= x < self.panel_w-PAD-40:
+                return "view"
+        return None
+
+    def _paint_panel_controls(self, control=None):
+        self.hovered_control = control
+        self.rows.configure(cursor="hand2" if control else "")
+        group = self._get_group(self.group)
+        if not group:
+            return
+        color, _ = self._group_style(group)
+        rgb = ImageColor.getrgb(color)
+        light = sum(c*w for c, w in zip(rgb, (0.2126, 0.7152, 0.0722))) > 160
+        edge = "#7c8c9f" if light else "#647184"
+        hover_edge = "#405a76" if light else "#c1cfdf"
+        target = 0 if light else 255
+        hover_fill = "#%02x%02x%02x" % tuple(round(c*.9+target*.1) for c in rgb)
+        for name in ("view", "settings"):
+            self.rows.itemconfigure("control-"+name, fill=hover_fill if name == control else color,
+                                    outline=hover_edge if name == control else edge)
+
     def _draw_panel(self):
         if not self.group or not self.panel:
             return
@@ -1830,19 +1865,24 @@ class DesktopFolderGroups:
         rgb = ImageColor.getrgb(color)
         self.panel_light = opacity >= 0.5 and sum(c*w for c, w in zip(rgb, (0.2126, 0.7152, 0.0722))) > 160
         foreground = "#172033" if self.panel_light else FOREGROUND
-        _rounded(self.rows, 4, 4, self.panel_w-4, HEADER_HEIGHT-3, 10, fill=color, outline="")
+        _rounded(self.rows, PAD, 8, self.panel_w-PAD, HEADER_HEIGHT-8, 10, fill=color, outline="")
         header_foreground = "#172033" if sum(c*w for c, w in zip(rgb, (0.2126, 0.7152, 0.0722))) > 160 else FOREGROUND
         title = "‹   " + os.path.basename(self.folder) if self.folder else group["name"]
-        rendered_title = self._caption(title, self.panel_w-114)
-        self.rows.create_text(15, HEADER_HEIGHT//2, anchor="w", text=rendered_title,
-                              fill=header_foreground, font=("Segoe UI", 10, "bold"))
+        rendered_title = self._caption(title, max(20, self.panel_w-2*PAD-130), font=self.header_font)
+        self.rows.create_text(PAD+4, HEADER_HEIGHT//2, anchor="w", text=rendered_title,
+                              fill=header_foreground, font=self.header_font)
         if not self.folder and self.group and self.group != OVERFLOW and rendered_title.strip():
-            tw = max(36, min(self.panel_w-100, self.header_font.measure(rendered_title)+12))
-            self.panel_title_hit = (11, 8, 15+tw, HEADER_HEIGHT-8)
-        _rounded(self.rows, self.panel_w-78, 8, self.panel_w-10, HEADER_HEIGHT-8, 8,
-                 fill="#253751", outline="#415877")
-        self.rows.create_text(self.panel_w-44, HEADER_HEIGHT//2, text="Vista  ▾", fill=FOREGROUND, font=self.label_font)
-        self.rows.create_line(PAD, HEADER_HEIGHT-2, self.panel_w-PAD, HEADER_HEIGHT-2, fill="#334563")
+            tw = min(self.panel_w-2*PAD-124, self.header_font.measure(rendered_title)+8)
+            self.panel_title_hit = (PAD, 10, PAD+4+tw, HEADER_HEIGHT-10)
+        for name, left, right in (("view", self.panel_w-PAD-112, self.panel_w-PAD-40),
+                                  ("settings", self.panel_w-PAD-32, self.panel_w-PAD)):
+            _rounded(self.rows, left, 13, right, HEADER_HEIGHT-13, 8,
+                     fill=color, outline="#647184", width=1, tags=("control-"+name,))
+        self.rows.create_text(self.panel_w-PAD-76, HEADER_HEIGHT//2, text="Vista  ▾",
+                              fill=header_foreground, font=self.label_font)
+        self.rows.create_text(self.panel_w-PAD-16, HEADER_HEIGHT//2, text="\uE713",
+                              fill=header_foreground, font=("Segoe MDL2 Assets", -18))
+        self._paint_panel_controls()
         if not self.items:
             text = self.status or ("Carpeta vacía" if self.folder else "Arrastra aquí iconos del escritorio")
             self.rows.create_text(self.panel_w//2, HEADER_HEIGHT+28, text=text,
@@ -1856,7 +1896,7 @@ class DesktopFolderGroups:
             self._paint_row(index)
             available = self._panel_item_available(path)
             cx = x+self.col_w//2 if self.grid else x+9+self.icon_size//2
-            cy = y+8+self.icon_size//2 if self.grid else y+self.row_h//2
+            cy = y+12+self.icon_size//2 if self.grid else y+self.row_h//2
             if available:
                 self._draw_icon(self.rows, path, self.icon_size, cx, cy, self.panel_icon_slots, self.panel_images)
             label = self._display_name(path)
@@ -1864,7 +1904,7 @@ class DesktopFolderGroups:
                 self.rows.create_text(cx, cy, text="—", fill="#91a3b8", font=self.label_font)
                 label = "No disponible · " + label
             label_x = cx if self.grid else x+self.icon_size+19
-            label_y = y+self.icon_size+10 if self.grid else cy
+            label_y = y+self.icon_size+18 if self.grid else cy
             width = self.col_w-12 if self.grid else self.col_w-self.icon_size-26
             self.panel_labels[path] = (self.rows, label_x-width//2 if self.grid else label_x,
                                       label_y if self.grid else label_y-self.label_font.metrics("linespace")//2,
@@ -2112,6 +2152,9 @@ class DesktopFolderGroups:
             self.closing = False
             self._animate(1.0)
         self._cancel("leave_job")
+        control = self._panel_control_at(event.x, event.y)
+        if control != getattr(self, "hovered_control", None):
+            self._paint_panel_controls(control)
         index = self._row_at(event.x, event.y)
         if index != self.hovered_row:
             old, self.hovered_row = self.hovered_row, index
@@ -2176,8 +2219,8 @@ class DesktopFolderGroups:
         toggle = bool(event.state & CTRL_MASK)
         if panel:
             if event.y < HEADER_HEIGHT:
-                control = "view" if event.x >= self.panel_w-80 else ("back" if self.folder else "header")
-                if not toggle and not self.folder and self.group and self.group != OVERFLOW and self._in_panel_title(event.x, event.y):
+                control = self._panel_control_at(event.x, event.y) or ("back" if self.folder else "header")
+                if control == "header" and not toggle and self.group and self.group != OVERFLOW and self._in_panel_title(event.x, event.y):
                     self.label_press = (True, ("group", self.group))
                 self.press = ((control, self.group), event.x_root, event.y_root)
                 return
@@ -3074,9 +3117,12 @@ class DesktopFolderGroups:
                 elif not panel:
                     self._focus_tile(("file", path))
             elif panel and pressed and 0 <= event.y < HEADER_HEIGHT and pressed[0][1] == self.group:
-                if pressed[0][0] == "view" and event.x >= self.panel_w-80:
+                control = self._panel_control_at(event.x, event.y)
+                if pressed[0][0] == "view" and control == "view":
                     self._view_menu(event.x_root, event.y_root)
-                elif pressed[0][0] == "back" and event.x < self.panel_w-80:
+                elif pressed[0][0] == "settings" and control == "settings":
+                    self._group_settings_menu(event.x_root, event.y_root)
+                elif pressed[0][0] == "back" and not control:
                     self._go_back()
             elif pressed and pressed[0][0] == "group":
                 self.open_panel(pressed[0][1], focus=True)
@@ -3521,7 +3567,7 @@ class DesktopFolderGroups:
             return "break"
         if panel:
             if event.y < HEADER_HEIGHT:
-                if event.x < self.panel_w-80 and not self.folder and self.group and self.group != OVERFLOW:
+                if not self._panel_control_at(event.x, event.y) and not self.folder and self.group and self.group != OVERFLOW:
                     self._edit_group(self.group)
                 return "break"
             row = self._row_at(event.x, event.y)
@@ -3676,6 +3722,19 @@ class DesktopFolderGroups:
         menu.show(x, y)
         self._schedule_close()
 
+    def _group_settings_menu(self, x, y):
+        from custom_menu import CustomMenu
+
+        if not self.group:
+            return
+        self._cancel("leave_job")
+        self._hide_tooltip()
+        menu = CustomMenu(self.panel)
+        self._add_view_options(menu.add_section("Vista del grupo"), self.group)
+        self._add_group_appearance_options(menu, self.group)
+        menu.show(x, y)
+        self._schedule_close()
+
     def _pick_group_color(self, group_id):
         group = self._get_group(group_id)
         if not group:
@@ -3725,7 +3784,7 @@ class DesktopFolderGroups:
                 return
             initial, suffix, identity = group["name"], "", None
             if self.group == key and self.panel and self.panel.state() != "withdrawn" and not self.closing:
-                label = (self.rows, 12, 8, max(120, self.panel_w-94), HEADER_HEIGHT-16, self.header_font)
+                label = (self.rows, PAD, 10, max(20, self.panel_w-2*PAD-124), HEADER_HEIGHT-20, self.header_font)
             else:
                 self.close_panel(immediate=True)
                 self._draw_desktop()

@@ -1815,7 +1815,7 @@
                   Color de la carpeta y del panel
                 </span>
                 <span class="setting-desc">
-                  Se aplica a los grupos que usan el fondo global. Personaliza cada grupo con clic derecho.
+                  Cambiar este color lo aplica a todos los grupos, incluidos los personalizados.
                 </span>
               </label>
               <input type="color" id="w_dg_group_bg" value="#263953" oninput="renderGroupFolderPreview()" onchange="updateWidget('desktop_groups', {group_background_color: this.value})">
@@ -2161,7 +2161,8 @@
           <div class="card-body">
             <div class="setting-row">
               <label class="setting-info" for="w_dg_group_transparency">
-                Transparencia del panel abierto
+                <span>Transparencia del panel abierto</span>
+                <span class="setting-desc">Cambiar este valor lo aplica a todos los grupos, incluidos los personalizados.</span>
               </label>
               <div class="slider-container">
                 <input type="range" id="w_dg_group_transparency" min="0" max="100" value="0" oninput="updateLabel('lbl-dg-group-transparency', this.value + '%')" onchange="updateWidget('desktop_groups', {group_background_opacity: 1-Number(this.value)/100})">

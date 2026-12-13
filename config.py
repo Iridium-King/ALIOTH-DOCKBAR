@@ -13,6 +13,11 @@ from app_paths import app_dir as _app_dir, is_frozen as _is_frozen
 
 DEFAULT_CONFIG_PATH = os.path.join(_app_dir(), "config.json")
 STARTUP_LINK_NAME = "AliothDockbar.lnk"
+_DESKTOP_GROUP_GLOBAL_FIELDS = {
+    "group_background_color": "background_color",
+    "group_background_opacity": "background_opacity",
+    "desktop_icon_size": "desktop_size",
+}
 
 DEFAULT_LAUNCHPAD_CATEGORIES = [
     {
@@ -591,7 +596,7 @@ class ConfigManager:
             if not isinstance(current, dict):
                 current = copy.deepcopy(DEFAULT_CONFIG["widgets"].get(name, {}))
                 draft["widgets"][name] = current
-            current.update(values)
+            self._apply_widget_values(current, name, values)
         for side, values in sides.items():
             self._apply_side_panel(draft.setdefault("side_panels", {}), side, values)
         self.save(draft)
@@ -601,9 +606,30 @@ class ConfigManager:
 
     @_config_write
     def update_widget(self, name, settings):
-        self.data.setdefault('widgets', {}).setdefault(name, {}).update(settings)
+        current = self.data.setdefault('widgets', {}).setdefault(name, {})
+        self._apply_widget_values(current, name, settings)
+        if name == 'desktop_groups':
+            global_fields = settings.keys() & (_DESKTOP_GROUP_GLOBAL_FIELDS.keys() | {'icon_layer'})
+            if global_fields:
+                self.load()
+                self._apply_widget_values(self.data['widgets'][name], name,
+                                          {key: settings[key] for key in global_fields})
         self._dirty_widgets.add(name)
         self.save()
+
+    @staticmethod
+    def _apply_widget_values(current, name, settings):
+        current.update(copy.deepcopy(settings))
+        if name != 'desktop_groups':
+            return
+        fields = [_DESKTOP_GROUP_GLOBAL_FIELDS[key] for key in settings.keys() & _DESKTOP_GROUP_GLOBAL_FIELDS.keys()]
+        for group in [*current.get('groups', []), current.get('overflow_view', {})]:
+            if isinstance(group, dict):
+                for field in fields:
+                    group.pop(field, None)
+        if 'icon_layer' in settings:
+            current['item_layers'] = {key: value for key, value in current.get('item_layers', {}).items()
+                                      if not key.startswith('group:')}
 
     @_config_write
     def update_side_panel(self, side, settings):

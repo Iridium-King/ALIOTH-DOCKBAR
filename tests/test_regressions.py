@@ -10,7 +10,7 @@ import tempfile
 import threading
 import time
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import config
@@ -61,6 +61,86 @@ class StateTests(unittest.TestCase):
         data = self.manager.load()
         self.assertEqual(data['appearance']['bg_color'], '#123456')
         self.assertEqual(data['widgets']['clock']['x'], 123)
+
+    def test_global_group_transparency_updates_custom_groups_without_changing_content(self):
+        groups = [
+            {'id': 'one', 'name': 'Uno', 'items': [{'path': 'report.pdf'}],
+             'background_opacity': .9, 'background_color': '#123456', 'pos': [20, 40], 'view': 'grid'},
+            {'id': 'two', 'name': 'Dos', 'items': [], 'background_opacity': .2},
+        ]
+        self.manager.update_widget('desktop_groups', {
+            'groups': groups, 'overflow_view': {'background_opacity': .8, 'view': 'list'},
+        })
+        self.manager.apply_settings({'widgets': {'desktop_groups': {'group_background_opacity': .35}}})
+        actual = self.manager.load()['widgets']['desktop_groups']
+        self.assertEqual(actual['group_background_opacity'], .35)
+        self.assertEqual(actual['groups'], [
+            {key: value for key, value in group.items() if key != 'background_opacity'} for group in groups
+        ])
+        self.assertEqual(actual['overflow_view'], {'view': 'list'})
+        custom = copy.deepcopy(actual['groups'])
+        custom[0]['background_opacity'] = .7
+        self.manager.update_widget('desktop_groups', {'groups': custom})
+        self.assertEqual(self.manager.get_widget('desktop_groups', 'groups')[0]['background_opacity'], .7)
+        self.manager.apply_settings({'widgets': {'desktop_groups': {'group_background_opacity': .35}}})
+        self.assertNotIn('background_opacity', self.manager.get_widget('desktop_groups', 'groups')[0])
+
+    def test_global_group_changes_preserve_external_edits_and_other_overrides(self):
+        groups = [{'id': 'one', 'name': 'Uno', 'items': [], 'background_color': '#112233',
+                   'background_opacity': .6, 'desktop_size': 96, 'icon_size': 48}]
+        self.manager.update_widget('desktop_groups', {'groups': groups})
+        other = config.ConfigManager(self.config_path)
+        latest = copy.deepcopy(groups)
+        latest[0]['name'] = 'Nombre actualizado'
+        latest[0]['items'] = [{'path': 'new.pdf'}]
+        latest.append({'id': 'two', 'name': 'Dos', 'items': [], 'background_color': '#334455'})
+        other.update_widget('desktop_groups', {'groups': latest})
+        self.manager.update_widget('desktop_groups', {
+            'groups': groups, 'group_background_color': '#abcdef', 'desktop_icon_size': 48,
+        })
+        actual = config.ConfigManager(self.config_path).get_widget('desktop_groups', 'groups')
+        self.assertEqual([group['name'] for group in actual], ['Nombre actualizado', 'Dos'])
+        self.assertEqual(actual[0]['items'], [{'path': 'new.pdf'}])
+        self.assertTrue(all('background_color' not in group and 'desktop_size' not in group for group in actual))
+        self.assertEqual(actual[0]['background_opacity'], .6)
+        self.assertEqual(actual[0]['icon_size'], 48)
+        other.update_widget('desktop_groups', {'item_layers': {'group:one': 'front', 'file.pdf': 'front'}})
+        self.manager.update_widget('desktop_groups', {'icon_layer': 'back'})
+        self.assertEqual(self.manager.get_widget('desktop_groups', 'item_layers'), {'file.pdf': 'front'})
+
+    def test_open_group_refreshes_after_global_change_and_reapplying_same_value(self):
+        import desktop_folder_groups as desktop
+
+        groups = [{'id': 'one', 'name': 'Uno', 'items': [], 'background_opacity': .8}]
+        self.manager.update_widget('desktop_groups', {'groups': groups})
+        controller = desktop.DesktopFolderGroups.__new__(desktop.DesktopFolderGroups)
+        controller.config, controller.groups = self.manager, copy.deepcopy(groups)
+        controller.desktop, controller.recovery = 123, Mock()
+        controller.last_tick = time.monotonic()
+        controller.drag = controller.lasso = controller.rename_state = controller.animate_job = controller.external_drag = None
+        controller.desktop_options = None
+        area = (0, 0, 1920, 1080)
+        controller.surfaces = [(area, None, None)]
+        controller._monitor_areas = Mock(return_value=(area,))
+        controller._sync_appearance = Mock(return_value=False)
+        controller._folder_appearance = Mock(return_value=())
+        controller._draw_desktop = Mock()
+        controller._refresh_panel = Mock()
+        controller._layout_panel = Mock()
+        controller._refresh_tooltip = controller._sync_z_order = Mock()
+        controller.watches, controller.recheck_desktop_at = [], 0
+        controller.folder_watch, controller.group, controller.folder, controller.menu_open = None, 'one', None, False
+        with patch.object(desktop, 'desktop_icon_window', return_value=123):
+            controller.tick(set())
+            self.manager.apply_settings({'widgets': {'desktop_groups': {'group_background_opacity': 1.0}}})
+            controller.tick(set())
+            controller._refresh_panel.assert_called_once()
+            self.assertEqual(controller._group_style(controller.groups[0])[1], 1.0)
+            controller.folder = 'nested'
+            self.manager.apply_settings({'widgets': {'desktop_groups': {'group_background_opacity': .4}}})
+            controller.tick(set())
+            controller._layout_panel.assert_called_once()
+            self.assertEqual(controller._group_style(controller.groups[0])[1], .4)
 
     def test_concurrent_reload_and_writes_preserve_all_keys(self):
         def write(index):
