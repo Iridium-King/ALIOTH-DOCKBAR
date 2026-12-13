@@ -307,6 +307,45 @@ class ApiTests(unittest.TestCase):
         response, _ = self.request('/assets/logo.png')
         self.assertEqual(response.status, 200)
 
+    def test_rename_prefers_stable_ids_after_items_are_reordered_and_keeps_child_targets(self):
+        self.manager.set_items([dict(id='app',type='app',name='Aplicación',target='example.lnk'),
+                                dict(id='group',type='group',name='Grupo',items=[dict(id='child',type='app',name='Hijo',target='child.lnk')])])
+        response, _ = self.request('/api/rename_item',method='POST',authenticated=True,
+                                   data={'item_id':'group','index':0,'name':'Grupo nuevo'})
+        self.assertEqual(response.status,200)
+        self.assertEqual(self.manager.get_items()[0]['name'],'Aplicación')
+        self.assertEqual(self.manager.get_items()[1]['name'],'Grupo nuevo')
+        response, _ = self.request('/api/rename_item',method='POST',authenticated=True,
+                                   data={'item_id':'group','child_id':'child','name':'Hijo nuevo'})
+        self.assertEqual(response.status,200)
+        child = config.ConfigManager(self.config_path).get_items()[1]['items'][0]
+        self.assertEqual((child['name'],child['target']),('Hijo nuevo','child.lnk'))
+        response, _ = self.request('/api/rename_item',method='POST',authenticated=True,
+                                   data={'index':0,'name':'App nueva'})
+        self.assertEqual(response.status,200)
+        self.assertEqual(self.manager.get_items()[0]['name'],'App nueva')
+
+    def test_panel_settings_shortcut_passes_its_side_to_the_main_window(self):
+        with patch.object(api, '_on_open_settings_ref') as open_settings:
+            response, _ = self.request('/api/open_settings?section=side-panel-right')
+            self.assertEqual(response.status,200)
+            open_settings.assert_called_once_with(section='side-panel-right')
+
+    def test_side_panel_tabs_use_one_shared_screen_edge_zone(self):
+        tabs = [dict(id='a', name='Trabajo', start_pct=10, end_pct=40, widgets=['todo_list']),
+                dict(id='b', name='Tiempo', start_pct=60, end_pct=90, widgets=['stopwatch'])]
+        response, _ = self.request('/api/set_side_panel', method='POST', authenticated=True,
+                                   data={'side':'right', 'settings':{'tabs':tabs,'act_start_pct':25,'act_end_pct':85,'guide_color':'#123456'}})
+        self.assertEqual(response.status, 200)
+        tabs[1]['start_pct'] = 30
+        response, body = self.request('/api/set_side_panel', method='POST', authenticated=True,
+                                      data={'side':'right', 'settings':{'tabs':tabs}})
+        self.assertEqual(response.status,200)
+        saved = config.ConfigManager(self.config_path).data['side_panels']['right']
+        self.assertEqual((saved['act_start_pct'],saved['act_end_pct']),(25,85))
+        self.assertEqual(saved['guide_color'],'#123456')
+        self.assertTrue(all('start_pct' not in tab and 'end_pct' not in tab for tab in saved['tabs']))
+
     def test_settings_round_trip_and_bad_payload(self):
         response, _ = self.request('/api/config', 'POST', {'general': {'position': 'top'}}, True)
         self.assertEqual(response.status, 200)

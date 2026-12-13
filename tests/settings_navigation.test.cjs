@@ -7,6 +7,96 @@ const test = require('node:test');
 const html = fs.readFileSync(path.join(__dirname, '..', 'settings.html'), 'utf8');
 const source = html.slice(html.indexOf("    let _groupFolderStyle ="), html.indexOf('    function updateLabel('));
 
+test('widget transparency saves desktop and panel settings separately', async () => {
+  const saved = [];
+  const panels = [];
+  const ctx = {currentConfig:{widgets:{notes:{opacity:.88, bg_image:'previous.png'}, clock:{opacity:.65}}},
+    updateWidget:async (id, settings) => saved.push({id, settings}),
+    updateSidePanel:async (side,settings) => panels.push({side,settings}), updateLabel:() => {}};
+  vm.createContext(ctx);
+  vm.runInContext(html.slice(html.indexOf('    function setTimeWidgetTransparency('),
+    html.indexOf('    const SIDE_PANEL_WIDGET_DEFS =')), ctx);
+  vm.runInContext("setTimeWidgetTransparency('stopwatch',75)", ctx);
+  assert.equal(ctx.currentConfig.widgets.notes.bg_image, 'previous.png');
+  assert.equal(ctx.currentConfig.widgets.notes.opacity, .88);
+  assert.equal(ctx.currentConfig.widgets.clock.opacity, .65);
+  assert.equal(saved[0].settings.opacity, .25);
+  vm.runInContext("setTimeWidgetTransparency('weather',40)", ctx);
+  assert.equal(saved[1].id,'weather');
+  assert.equal(saved[1].settings.opacity,.6);
+  await vm.runInContext("setPanelWidgetTransparency('right',70)",ctx);
+  assert.equal(panels[0].side,'right');
+  assert.equal(panels[0].settings.widget_opacity,.3);
+  assert.equal(panels[0].settings.panel_opacity,undefined);
+});
+
+test('renaming keeps the selected item id while the dialog is open', async () => {
+  let payload;
+  const ctx={currentConfig:{items:[{id:'one',name:'Uno'},{id:'two',name:'Dos'}]},
+    prompt(){ctx.currentConfig.items.reverse();return 'Nuevo';},
+    fetch:async(_,options)=>{payload=JSON.parse(options.body);return {json:async()=>({})};}};
+  vm.createContext(ctx);
+  vm.runInContext(html.slice(html.indexOf('    async function renameDockItem('),html.indexOf('    async function addSeparator(')),ctx);
+  await vm.runInContext('renameDockItem(0)',ctx);
+  assert.equal(payload.item_id,'one');
+  assert.equal(payload.name,'Nuevo');
+});
+
+test('panel settings navigation selects the requested side', () => {
+  const left={dataset:{spcard:'left'}},right={dataset:{spcard:'right'}},world={dataset:{wcard:'world_clock'}};
+  const ctx={document:{querySelectorAll:selector=>selector.includes('spcard')?[left,right]:[world]}};
+  vm.createContext(ctx);
+  vm.runInContext(html.slice(html.indexOf('    function requestedSettingsCard('),html.indexOf('    function updateBgColor(')),ctx);
+  assert.equal(vm.runInContext("requestedSettingsCard('side-panel-right')",ctx),right);
+  assert.equal(vm.runInContext("requestedSettingsCard('side-panel-left')",ctx),left);
+  assert.equal(vm.runInContext("requestedSettingsCard('world_clock')",ctx),world);
+});
+
+test('panel tabs preserve legacy widgets and move a widget without duplication', async () => {
+  const elements=new Map(), saved=[];
+  const ctx={crypto:require('node:crypto'), console,
+    currentConfig:{side_panels:{right:{enabled:true,widgets:['clock','notes'],act_start_pct:20,act_end_pct:80},left:{enabled:false,widgets:[]}}},
+    document:{getElementById(id){if(!elements.has(id))elements.set(id,{textContent:''});return elements.get(id);}},
+    renderSidePanelsUI:()=>{}, _syncSidePanelDiagram:()=>{}, _syncSidePanelSummaryBadge:()=>{},syncWidgetSidePanelBadges:()=>{},
+    fetch:async (_,options)=>{const payload=JSON.parse(options.body);saved.push(payload);return {ok:true,json:async()=>({})};}};
+  vm.createContext(ctx);
+  vm.runInContext(html.slice(html.indexOf('    const _spEditingTab ='),html.indexOf('    function ensureSidePanelsScaffold(')),ctx);
+  vm.runInContext(html.slice(html.indexOf('    async function updateSidePanel('),html.indexOf('    function _syncSidePanelSummaryBadge(')),ctx);
+  await vm.runInContext("addSidePanelTab('right')",ctx);
+  const initial=saved[0].settings.tabs;
+  assert.deepEqual(initial[0].widgets,['clock','notes']);
+  assert.equal(ctx.currentConfig.side_panels.right.act_start_pct,20);
+  assert.equal(ctx.currentConfig.side_panels.right.act_end_pct,80);
+  assert.ok(initial.every(tab => !('start_pct' in tab) && !('end_pct' in tab)));
+  await vm.runInContext("toggleSidePanelWidget('right','clock',true)",ctx);
+  const moved=saved[1].settings.tabs;
+  assert.deepEqual(moved[0].widgets,['notes']);
+  assert.deepEqual(moved[1].widgets,['clock']);
+  await vm.runInContext("updateSidePanel('right',{act_start_pct:0,act_end_pct:15})",ctx);
+  assert.equal(saved[2].settings.act_start_pct,0);
+  assert.equal(saved[2].settings.act_end_pct,15);
+  assert.equal(saved[2].settings.tabs,undefined);
+  const colors=ctx.currentConfig.side_panels.right.tabs.map(tab=>tab.color);
+  await vm.runInContext("updateSidePanel('right',{guide_color:'#123456'})",ctx);
+  assert.equal(saved[3].settings.guide_color,'#123456');
+  assert.deepEqual(ctx.currentConfig.side_panels.right.tabs.map(tab=>tab.color),colors);
+  assert.equal(vm.runInContext("_getSidePanelCfg('right').guide_color",ctx),'#123456');
+  await vm.runInContext("setSidePanelHeight('right',40)",ctx);
+  assert.equal(saved[4].settings.act_start_pct,0);
+  assert.equal(saved[4].settings.act_end_pct,40);
+  assert.deepEqual(ctx.currentConfig.side_panels.right.tabs.map(tab=>tab.color),colors);
+  let completeFirst, requests=0;
+  const first=new Promise(resolve=>{completeFirst=resolve;});
+  ctx.fetch=async()=>{requests++;if(requests===1)await first;return {ok:true,json:async()=>({})};};
+  const a=vm.runInContext("updateSidePanel('right',{panel_width:350})",ctx);
+  const b=vm.runInContext("updateSidePanel('right',{panel_width:400})",ctx);
+  await Promise.resolve();
+  assert.equal(requests,1);
+  completeFirst();
+  await Promise.all([a,b]);
+  assert.equal(requests,2);
+});
+
 function classList() {
   const values = new Set();
   return {

@@ -1,6 +1,7 @@
 import os
 import subprocess
 from collections import OrderedDict
+from functools import lru_cache
 import ctypes
 from ctypes import wintypes
 import tkinter as tk
@@ -178,6 +179,10 @@ gdi32.SelectObject.argtypes = [wintypes.HDC, wintypes.HGDIOBJ]
 gdi32.SelectObject.restype = wintypes.HGDIOBJ
 
 gdi32.DeleteObject.argtypes = [wintypes.HGDIOBJ]
+gdi32.CreateRectRgn.argtypes = [ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int]
+gdi32.CreateRectRgn.restype = wintypes.HRGN
+user32.SetWindowRgn.argtypes = [wintypes.HWND, wintypes.HRGN, wintypes.BOOL]
+user32.SetWindowRgn.restype = ctypes.c_int
 gdi32.DeleteObject.restype = wintypes.BOOL
 
 _shared_hidden_owner = None
@@ -289,9 +294,58 @@ def force_window_foreground(tk_win, top_hwnd=None, focus_widget=None):
             pass
 
 _surface_cache = {}  # top_hwnd -> (w, h, hdc_mem, hbm, old_bm, bits_ptr)
+_native_blur = {}
 
-def release_layered_surface(top_hwnd):
+
+class _AccentPolicy(ctypes.Structure):
+    _fields_ = [('state', ctypes.c_int), ('flags', ctypes.c_int),
+                ('color', ctypes.c_uint32), ('animation', ctypes.c_int)]
+
+
+class _CompositionData(ctypes.Structure):
+    _fields_ = [('attribute', ctypes.c_int), ('data', ctypes.c_void_p), ('size', ctypes.c_size_t)]
+
+
+def _set_blur_policy(hwnd, enabled):
+    try:
+        function = user32.SetWindowCompositionAttribute
+        function.argtypes = [wintypes.HWND, ctypes.POINTER(_CompositionData)]
+        function.restype = wintypes.BOOL
+        policy = _AccentPolicy(3 if enabled else 0, 0, 0, 0)
+        data = _CompositionData(19, ctypes.cast(ctypes.byref(policy), ctypes.c_void_p), ctypes.sizeof(policy))
+        return bool(function(hwnd, ctypes.byref(data)))
+    except (OSError, AttributeError):
+        return False
+
+
+def set_native_blur(hwnd, enabled, box=None, radius=0, clip=None, polygons=()):
+    previous = _native_blur.get(hwnd)
+    if not enabled:
+        if previous:
+            _native_blur.pop(hwnd, None)
+            _set_blur_policy(hwnd, False)
+            set_window_clip(hwnd, clip)
+        return True
+    if not hwnd or box is None:
+        return False
+    state = {'box': tuple(round(value) for value in box), 'radius': max(0, round(radius)),
+             'clip': tuple(clip) if clip is not None else None,
+             'polygons': tuple(tuple(tuple(round(value) for value in point) for point in polygon) for polygon in polygons)}
+    if state == previous:
+        return True
+    if previous is None and not _set_blur_policy(hwnd, True):
+        return False
+    _native_blur[hwnd] = state
+    if set_window_clip(hwnd, clip):
+        return True
+    _native_blur.pop(hwnd, None)
+    _set_blur_policy(hwnd, False)
+    return False
+
+def release_layered_surface(top_hwnd, *, keep_blur=False):
     """Frees cached GDI DIBSection / MemDC for a destroyed layered window."""
+    if not keep_blur:
+        set_native_blur(top_hwnd, False)
     entry = _surface_cache.pop(top_hwnd, None)
     if entry:
         _, _, hdc_mem, hbm, old_bm, _ = entry
@@ -349,7 +403,7 @@ def update_layered_pil(top_hwnd, x, y, pil_rgba, alpha=255):
         try:
             if entry is None or entry[0] != w or entry[1] != h:
                 if entry is not None:
-                    release_layered_surface(top_hwnd)
+                    release_layered_surface(top_hwnd, keep_blur=True)
                 style = user32.GetWindowLongW(top_hwnd, GWL_EXSTYLE)
                 if not (style & WS_EX_LAYERED):
                     user32.SetWindowLongW(top_hwnd, GWL_EXSTYLE, style | WS_EX_LAYERED)
@@ -397,6 +451,8 @@ def update_layered_pil(top_hwnd, x, y, pil_rgba, alpha=255):
                 cur_ex = user32.GetWindowLongW(top_hwnd, GWL_EXSTYLE)
                 user32.SetWindowLongW(top_hwnd, GWL_EXSTYLE, cur_ex & ~WS_EX_LAYERED)
                 user32.SetWindowLongW(top_hwnd, GWL_EXSTYLE, cur_ex | WS_EX_LAYERED)
+                if top_hwnd in _native_blur:
+                    _set_blur_policy(top_hwnd, True)
                 ok = user32.UpdateLayeredWindow(
                     top_hwnd, hdc_screen,
                     ctypes.byref(pt_dst), ctypes.byref(sz),
@@ -719,6 +775,43 @@ def enable_native_motion(window):
     animate_window(window)
 
 
+def set_window_clip(hwnd, rect=None):
+    blur = _native_blur.get(hwnd)
+    if blur:
+        gdi32.CreateRoundRectRgn.argtypes = [ctypes.c_int]*6
+        gdi32.CreateRoundRectRgn.restype = wintypes.HRGN
+        gdi32.CombineRgn.argtypes = [wintypes.HRGN, wintypes.HRGN, wintypes.HRGN, ctypes.c_int]
+        gdi32.CombineRgn.restype = ctypes.c_int
+        region = gdi32.CreateRoundRectRgn(*blur['box'], blur['radius']*2, blur['radius']*2)
+        if not region:
+            return False
+        gdi32.CreatePolygonRgn.argtypes = [ctypes.POINTER(wintypes.POINT), ctypes.c_int, ctypes.c_int]
+        gdi32.CreatePolygonRgn.restype = wintypes.HRGN
+        for polygon in blur['polygons']:
+            points = (wintypes.POINT*len(polygon))(*(wintypes.POINT(*point) for point in polygon))
+            extra = gdi32.CreatePolygonRgn(points, len(points), 1)
+            if extra:
+                gdi32.CombineRgn(region, region, extra, 2)
+                gdi32.DeleteObject(extra)
+        if rect is not None:
+            crop = gdi32.CreateRectRgn(*rect)
+            if not crop:
+                gdi32.DeleteObject(region)
+                return False
+            gdi32.CombineRgn(region, region, crop, 1)
+            gdi32.DeleteObject(crop)
+        blur['clip'] = tuple(rect) if rect is not None else None
+    else:
+        region = gdi32.CreateRectRgn(*rect) if rect is not None else None
+    if (rect is not None or blur) and not region:
+        return False
+    if user32.SetWindowRgn(hwnd, region, True):
+        return True
+    if region:
+        gdi32.DeleteObject(region)
+    return False
+
+
 def flatten_pil_for_colorkey(pil_rgba, key_rgb=(1, 2, 3), alpha_threshold=50):
     """Pure-Pillow colorkey flatten fallback when UpdateLayeredWindow is unavailable."""
     from PIL import Image
@@ -752,6 +845,26 @@ def alpha_rounded_rect(base_img, box, radius=8, fill=None, outline=None, width=1
         width=width
     )
     base_img.alpha_composite(patch, (bx1, by1))
+
+
+@lru_cache(maxsize=32)
+def settings_gear_icon(size, color):
+    import math
+    from PIL import Image, ImageDraw
+
+    scale = 4
+    unit = size * scale / 24
+    image = Image.new("RGBA", (size * scale, size * scale))
+    draw = ImageDraw.Draw(image)
+    stroke = max(2, round(1.6 * unit))
+    points = []
+    for tooth in range(8):
+        for phase, radius in ((-.5, 7.2), (-.33, 7.2), (-.22, 9.2), (.22, 9.2), (.33, 7.2), (.5, 7.2)):
+            angle = (tooth + phase) * math.tau / 8
+            points.append(((12 + math.cos(angle) * radius) * unit, (12 + math.sin(angle) * radius) * unit))
+    draw.line(points + [points[0]], fill=color, width=stroke, joint="curve")
+    draw.ellipse((8.8 * unit, 8.8 * unit, 15.2 * unit, 15.2 * unit), outline=color, width=stroke)
+    return image.resize((size, size), Image.Resampling.LANCZOS)
 
 
 def alpha_ellipse(base_img, box, fill=None, outline=None, width=1):
@@ -868,12 +981,9 @@ def draw_tooltip(draw, text, box, style):
     font, _, background, foreground, opacity = style
     left, top, right, bottom = box
     alpha = round(255*opacity)
-    border_alpha = round(55*opacity)
     if alpha > 2:
         draw.rounded_rectangle(
             box, radius=max(6, int((bottom-top)*0.3)), fill=(*background, alpha),
-            outline=(255, 255, 255, border_alpha) if border_alpha > 2 else None,
-            width=1 if border_alpha > 2 else 0,
         )
     x, y = (left+right)/2, (top+bottom)/2
     if opacity < 0.35:

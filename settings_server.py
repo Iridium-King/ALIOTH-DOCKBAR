@@ -375,7 +375,11 @@ class SettingsApiHandler(BaseHTTPRequestHandler):
 
         elif path == "/api/open_settings":
             if _on_open_settings_ref:
-                _on_open_settings_ref()
+                section = qs.get('section',[None])[0]
+                if section in ('side-panel-left','side-panel-right'):
+                    _on_open_settings_ref(section=section)
+                else:
+                    _on_open_settings_ref()
             self._send_json({"status": "ok"})
             return
 
@@ -579,7 +583,11 @@ class SettingsApiHandler(BaseHTTPRequestHandler):
                     _config_mgr_ref.load()
                 except Exception:
                     pass
-                _config_mgr_ref.update_side_panel(side, settings)
+                try:
+                    _config_mgr_ref.update_side_panel(side, settings)
+                except (ValueError, TypeError, OverflowError) as exc:
+                    self._send_json({"error": str(exc)}, 400)
+                    return
                 if _on_applied_ref:
                     _on_applied_ref()
                 self._send_json({"status": "ok", "side_panels": _config_mgr_ref.data.get("side_panels", {})})
@@ -1019,27 +1027,33 @@ class SettingsApiHandler(BaseHTTPRequestHandler):
             try:
                 idx = payload.get("index")
                 cidx = payload.get("child_index")
+                item_id = payload.get('item_id')
+                child_id = payload.get('child_id')
                 name = (payload.get("name") or "").strip()
-                if _config_mgr_ref and idx is not None and name:
+                if _config_mgr_ref and (idx is not None or item_id is not None) and name:
+                    _config_mgr_ref.load()
                     items = _config_mgr_ref.get_items()
-                    i = int(idx)
-                    if 0 <= i < len(items):
-                        if cidx is not None:
-                            children = items[i].get("items", items[i].get("children", []))
-                            ci = int(cidx)
-                            if 0 <= ci < len(children):
-                                children[ci]["name"] = name
-                            else:
-                                self._send_json({"error": "Invalid child index"}, 400)
-                                return
+                    item = next((item for item in items if item.get('id') == item_id), None) if item_id is not None else (
+                        items[int(idx)] if 0 <= int(idx) < len(items) else None)
+                    if item is not None:
+                        if cidx is not None or child_id is not None:
+                            children = item.get("items", item.get("children", []))
+                            if child_id is None:
+                                ci = int(cidx)
+                                if not 0 <= ci < len(children):
+                                    self._send_json({"error": "Invalid child index"}, 400)
+                                    return
+                                child_id = children[ci].get('id')
+                            _config_mgr_ref.rename_item(child_id, name, group_id=item.get('id'))
                         else:
-                            items[i]["name"] = name
-                        _config_mgr_ref.set_items(items)
+                            _config_mgr_ref.rename_item(item.get('id'),name)
                         if _on_applied_ref:
                             _on_applied_ref()
                         self._send_json({"status": "ok", "items": _config_mgr_ref.get_items()})
                         return
                 self._send_json({"error": "Invalid rename params"}, 400)
+            except (ValueError, TypeError) as e:
+                self._send_json({"error": str(e)}, 400)
             except Exception as e:
                 self._send_json({"error": str(e)}, 500)
             return

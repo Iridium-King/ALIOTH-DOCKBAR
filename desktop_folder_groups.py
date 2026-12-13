@@ -26,6 +26,7 @@ from win32com.server.util import wrap
 from win32com.shell import shell, shellcon
 
 from desktop_group_recovery import desktop_icon_window, restore_icons
+from desktop_drag_preview import DragPreview
 from desktop_shortcut_cache import CACHE_LIMIT, REFRESH_INTERVAL, RETRY_INTERVAL, read_cached_details, refresh_details
 from desktop_group_shell import (
     RECYCLE_BIN, can_open_with, choose_default_application, clear_clipboard, compress_files, delete_files,
@@ -36,7 +37,8 @@ from desktop_group_shell import (
 from window_utils import (attach_paths_to_outlook_async, draw_tooltip, find_lowest_app_above_desktop,
                           get_hidden_owner_hwnd, is_hwnd_behind, is_outlook_hwnd, release_layered_surface,
                           resolve_styled_font, set_tool_window, tooltip_size, tooltip_style,
-                          update_layered_pil, update_layered_pos_alpha)
+                          update_layered_pil, update_layered_pos_alpha, set_native_blur)
+from widget_appearance import paint_surface
 
 
 KEY = "desktop_groups"
@@ -241,6 +243,7 @@ class DesktopFolderGroups:
         self.scroll = 0
         self.hover_job = self.leave_job = self.animate_job = self.load_job = None
         self.drag = self.press = self.focus = None
+        self._drag_preview = None
         self.drop_target = None
         self.ole_drop_target = None
         self.drag_helper = None
@@ -681,6 +684,7 @@ class DesktopFolderGroups:
                    self.config.get_widget(KEY, "show_extensions", True),
                    self.config.get_widget(KEY, "group_background_color", "#263953"),
                    self.config.get_widget(KEY, "group_background_opacity", 1.0),
+                   self.config.get_widget(KEY, "group_background_style", "solid"),
                    self.config.get_widget(KEY, "overflow_view", {}),
                    self._folder_appearance())
         options_changed = self.desktop_options is not None and options != self.desktop_options
@@ -1080,7 +1084,12 @@ class DesktopFolderGroups:
         return color, opacity
 
     @staticmethod
-    def _group_background_image(width, height, color, opacity):
+    def _group_background_image(width, height, color, opacity, style='solid'):
+        if style == 'liquid_glass':
+            image = Image.new('RGBA', (width, height))
+            paint_surface(image, (0, 0, width-1, height-1), min(20, max(8, min(width, height)//3)),
+                          style, round(opacity*255), color=ImageColor.getrgb(color))
+            return image
         scale = 3
         image = Image.new("RGBA", (width*scale, height*scale))
         alpha = round(opacity*255)
@@ -1156,8 +1165,9 @@ class DesktopFolderGroups:
 
     def _update_group_background(self, key, group, x, y, width, height, layer):
         color, opacity = self._group_style(group)
+        surface_style = group.get('background_style') or self.config.get_widget(KEY, 'group_background_style', 'solid')
         folder_style = self._folder_appearance() if key != "__panel" else None
-        signature = (int(x), int(y), width, height, color, opacity, folder_style)
+        signature = (int(x), int(y), width, height, color, opacity, folder_style, surface_style)
         item = self.group_backgrounds.get(key)
         if item is None:
             hwnd = win32gui.CreateWindowEx(
@@ -1169,11 +1179,13 @@ class DesktopFolderGroups:
         item["layer"] = layer
         if item["signature"] != signature:
             if folder_style is None:
-                image = self._group_background_image(width, height, color, opacity)
+                image = self._group_background_image(width, height, color, opacity, surface_style)
             else:
                 image = self._folder_image(width, height, color, *folder_style)
             if not update_layered_pil(item["hwnd"], int(x), int(y), image):
                 raise OSError("No se pudo dibujar el fondo del grupo.")
+            set_native_blur(item['hwnd'], folder_style is None and surface_style == 'liquid_glass' and opacity > .02,
+                            box=(0, 0, width, height), radius=min(20, max(8, min(width, height)//3)))
             item["signature"] = signature
             if key != self.expanded_group and (key != "__panel" or (self.panel and self.panel.state() != "withdrawn")):
                 win32gui.ShowWindow(item["hwnd"], win32con.SW_SHOWNOACTIVATE)
@@ -2077,9 +2089,9 @@ class DesktopFolderGroups:
         title_size = max(12, size)
         if title_size != size and hasattr(title_font, "font_variant"):
             title_font = title_font.font_variant(size=title_size)
-        path_font = resolve_styled_font(family, max(10, round(title_size*0.76)))
-        date_font = resolve_styled_font(family, max(9, round(title_size*0.67)))
-        label_font = resolve_styled_font(family, max(8, round(title_size*0.57)), bold=True)
+        path_font = resolve_styled_font(family, 16)
+        date_font = resolve_styled_font(family, 15)
+        label_font = resolve_styled_font(family, 12, bold=True)
 
         luminance = 0.2126*background[0] + 0.7152*background[1] + 0.0722*background[2]
         light = opacity >= 0.65 and luminance > 155
@@ -2119,7 +2131,7 @@ class DesktopFolderGroups:
         if opacity > 0.01:
             draw.rounded_rectangle(
                 (0, 0, image.width-1, image.height-1), radius=12,
-                fill=(*background, round(255*opacity)), outline=(*border, round(65*opacity)),
+                fill=(*background, round(255*opacity)),
             )
             draw.line((pad_x, rule_y, image.width-pad_x-1, rule_y), fill=(*border, round(45*opacity)))
 
@@ -2210,6 +2222,7 @@ class DesktopFolderGroups:
         return index if index < len(self.items) else -1
 
     def _press(self, event, panel):
+        self._hide_drag_preview()
         self.collapse_on_release = False
         self.toggle_on_release = None
         self.label_press = None
@@ -2338,7 +2351,57 @@ class DesktopFolderGroups:
             if self.group:
                 self._layout_panel()
 
+    def _drag_icon(self, kind, key):
+        from icon_extractor import create_fallback_icon
+
+        if kind == "group":
+            group = self._get_group(key)
+            size = group.get("desktop_size") if group and group.get("desktop_size") in ICON_SIZES else self.desktop_size
+            image = self._folder_image(size, size, self._group_style(group)[0], *self._folder_appearance()).copy()
+            tile, bounds = self.tiles.get((kind, key)), self.group_bounds.get(key)
+            if tile and bounds:
+                canvas, area = tile[:2]
+                photos = {str(photo): photo for photo in self.icons.values() if photo}
+                for item in canvas.find_withtag("group-"+key):
+                    if canvas.type(item) == "image":
+                        photo = photos.get(canvas.itemcget(item, "image"))
+                        if photo:
+                            icon = ImageTk.getimage(photo)
+                            x, y = canvas.coords(item)
+                            image.alpha_composite(icon, (round(x-bounds[0]+area[0]-icon.width/2),
+                                                         round(y-bounds[1]+area[1]-icon.height/2)))
+            return image if image.getbbox() else create_fallback_icon(group.get("name", "Grupo"), size=size)
+        cached = [(abs(cache_key[1]-64), photo) for cache_key, photo in self.icons.items()
+                  if cache_key[0] == key and photo]
+        if cached:
+            return ImageTk.getimage(min(cached, key=lambda entry: entry[0])[1])
+        return create_fallback_icon(self._display_name(key), size=48)
+
+    def _show_drag_preview(self, items, point, count=None):
+        self._hide_drag_preview()
+        try:
+            images = [self._drag_icon(kind, key) for kind, key in items[:3]]
+            self._drag_preview = DragPreview(images, point, count=len(items) if count is None else count)
+        except Exception as exc:
+            print(f"[DesktopGroups] Vista previa del arrastre: {exc}")
+
+    def _move_drag_preview(self, x, y):
+        preview = getattr(self, "_drag_preview", None)
+        if preview:
+            try:
+                preview.move(x, y)
+            except Exception as exc:
+                self._hide_drag_preview()
+                print(f"[DesktopGroups] Vista previa del arrastre: {exc}")
+
+    def _hide_drag_preview(self):
+        preview = getattr(self, "_drag_preview", None)
+        self._drag_preview = None
+        if preview:
+            preview.close()
+
     def _drag_motion(self, event):
+        self._move_drag_preview(event.x_root, event.y_root)
         if self.lasso:
             self._update_lasso(event)
             return
@@ -2376,11 +2439,13 @@ class DesktopFolderGroups:
         if self.object_selection and len(self.object_selection)+len(self.desktop_selection) > 1:
             selected = {("file", path) for path in self.desktop_selection} | self.object_selection
             self.drag = ("desktop", tuple(cell[:2] for cell in self.cells if cell[:2] in selected))
+            self._show_drag_preview(self.drag[1], (event.x_root, event.y_root))
             self._hide_tooltip()
             event.widget.configure(cursor="fleur")
             return
         if item[0] in ("group", "system"):
             self.drag = item
+            self._show_drag_preview((item,), (event.x_root, event.y_root))
             self._hide_tooltip()
             event.widget.configure(cursor="fleur")
             return
@@ -2412,6 +2477,7 @@ class DesktopFolderGroups:
 
         def over_widget(px, py):
             nonlocal foreground, copy
+            self._move_drag_preview(px, py)
             copy = bool(win32api.GetKeyState(win32con.VK_CONTROL) & 0x8000)
             current = win32gui.GetForegroundWindow()
             if current != foreground:
@@ -2429,6 +2495,8 @@ class DesktopFolderGroups:
             return zone
 
         try:
+            self._show_drag_preview(tuple(("file", path) for path in paths[:3]),
+                                    (event.x_root, event.y_root), count=len(paths))
             external_info = {}
             point, moved = drag_files(paths, over_widget, external_info=external_info)
             recycle_drop = point and (self._hit(*point) or (None,))[0] == "system"
@@ -2455,6 +2523,7 @@ class DesktopFolderGroups:
         except (OSError, Win32Error, com_error) as exc:
             messagebox.showerror("Arrastrar archivos", f"Windows no pudo entregar la selección.\n{exc}", parent=self.root)
         finally:
+            self._hide_drag_preview()
             self.drag = None
             self._highlight_drop(None)
             self._schedule_close()
@@ -3066,6 +3135,7 @@ class DesktopFolderGroups:
             return
         if self.drag and self.drag[0] == "file":
             return
+        self._hide_drag_preview()
         drag, self.drag = self.drag, None
         toggle, self.toggle_on_release = self.toggle_on_release, None
         pressed, self.press = self.press, None
@@ -3620,6 +3690,7 @@ class DesktopFolderGroups:
                 self._open_item(key)
 
     def _escape(self, event):
+        self._hide_drag_preview()
         if self.lasso:
             self._end_lasso(cancel=True)
             return "break"
@@ -4121,6 +4192,7 @@ class DesktopFolderGroups:
             menu.show(event.x_root, event.y_root)
 
     def close(self):
+        self._hide_drag_preview()
         self._cancel("external_drag_job")
         self.external_drag = None
         self.external_drop_highlight = None

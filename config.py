@@ -16,8 +16,24 @@ STARTUP_LINK_NAME = "AliothDockbar.lnk"
 _DESKTOP_GROUP_GLOBAL_FIELDS = {
     "group_background_color": "background_color",
     "group_background_opacity": "background_opacity",
+    "group_background_style": "background_style",
     "desktop_icon_size": "desktop_size",
 }
+
+def side_panel_tabs(cfg):
+    tabs = cfg.get("tabs")
+    if not isinstance(tabs, list) or not tabs:
+        tabs = [{"id": "general", "name": "General", "color": "#38bdf8", "widgets": cfg.get("widgets", [])}]
+    result = []
+    for index, tab in enumerate(tabs[:8]):
+        if not isinstance(tab, dict):
+            continue
+        result.append({"id": str(tab.get("id") or f"tab-{index}"),
+                       "name": str(tab.get("name") or f"Pestaña {index+1}")[:40],
+                       "color": str(tab.get("color") or "#38bdf8"),
+                       "widgets": list(dict.fromkeys(str(w) for w in tab.get("widgets", []) if w))})
+    return result or side_panel_tabs({**cfg, "tabs": []})
+
 
 DEFAULT_LAUNCHPAD_CATEGORIES = [
     {
@@ -167,6 +183,7 @@ DEFAULT_CONFIG = {
         "folder_tooltip_radius": 9,
         "folder_icon_size": 56,
         "folder_bg_opacity": 0.92,
+        "folder_panel_style": "default",
         "folder_open_animation": "despliegue", # "elevacion", "despliegue", "rebote_suave", "zoom_suave", "cascada", "cortina", "energia", "pulso_borde", "ninguno"
         "folder_open_anim_speed": 1.0,         # Speed multiplier (0.3x slow to 2.5x fast)
         "folder_show_labels": True,
@@ -214,6 +231,26 @@ DEFAULT_CONFIG = {
             "alignment": "left",
             "opacity": 0.88,
             "pinned_to_desktop": True
+        },
+        "stopwatch": {
+            "enabled": False, "x": 380, "y": 48,
+            "opacity": 0.88, "pinned_to_desktop": True
+        },
+        "weather": {
+            "enabled": False, "x": 720, "y": 48,
+            "opacity": 0.88, "pinned_to_desktop": True,
+            "location": None, "locations": [], "active_location": "",
+            "units": "celsius", "compact": False, "city_layout": "list", "compact_forecast": "hours"
+        },
+        "world_clock": {
+            "enabled": False, "x": 380, "y": 280,
+            "opacity": 0.88, "pinned_to_desktop": True,
+            "format_24h": True, "show_seconds": False,
+            "cities": [
+                {"id": "mexico", "name": "Ciudad de México", "zone": "Central Standard Time (Mexico)"},
+                {"id": "london", "name": "Londres", "zone": "GMT Standard Time"},
+                {"id": "tokyo", "name": "Tokio", "zone": "Tokyo Standard Time"}
+            ]
         },
         "system_monitor": {
             "enabled": True,
@@ -281,6 +318,7 @@ DEFAULT_CONFIG = {
             "group_animation_ms": 160,
             "group_background_color": "#263953",
             "group_background_opacity": 1.0,
+            "group_background_style": "solid",
             "group_folder_style": "outline",
             "group_icon_scale": 100,
             "group_folder_opacity": 0.04,
@@ -348,6 +386,7 @@ DEFAULT_CONFIG = {
         "left": {
             "enabled": False,
             "widgets": [],
+            "tabs": [],
             "act_start_pct": 20,
             "act_end_pct": 80,
             "act_thickness_px": 6,
@@ -358,12 +397,16 @@ DEFAULT_CONFIG = {
             "guide_width_px": 4,
             "panel_width": 320,
             "panel_style": "cristal",
+            "panel_color": "",
+            "widget_gap": 8,
             "panel_opacity": 0.90,
+            "widget_opacity": None,
             "pinned_open": False
         },
         "right": {
             "enabled": False,
             "widgets": [],
+            "tabs": [],
             "act_start_pct": 20,
             "act_end_pct": 80,
             "act_thickness_px": 6,
@@ -374,7 +417,10 @@ DEFAULT_CONFIG = {
             "guide_width_px": 4,
             "panel_width": 320,
             "panel_style": "cristal",
+            "panel_color": "",
+            "widget_gap": 8,
             "panel_opacity": 0.90,
+            "widget_opacity": None,
             "pinned_open": False
         }
     },
@@ -643,6 +689,22 @@ class ConfigManager:
         other_key = "right" if side_key == "left" else "left"
         cur = sp.setdefault(side_key, {})
         clean = dict(settings or {})
+        if "tabs" in clean:
+            if not isinstance(clean["tabs"], list) or not 1 <= len(clean["tabs"]) <= 8:
+                raise ValueError("Configura entre 1 y 8 pestañas por panel")
+            tabs = side_panel_tabs({**cur, "tabs": clean["tabs"]})
+            if len(tabs) != len(clean["tabs"]) or len({t["id"] for t in tabs}) != len(tabs):
+                raise ValueError("Las pestañas deben tener identificadores únicos")
+            seen = set()
+            for tab in tabs:
+                unique = []
+                for widget in tab["widgets"]:
+                    if widget not in seen:
+                        unique.append(widget)
+                        seen.add(widget)
+                tab["widgets"] = unique
+            clean["tabs"] = tabs
+            clean["widgets"] = [w for tab in tabs for w in tab["widgets"]]
         if "widgets" in clean and isinstance(clean["widgets"], list):
             seen = set()
             deduped = []
@@ -656,6 +718,9 @@ class ConfigManager:
             other = sp.get(other_key)
             if isinstance(other, dict) and isinstance(other.get("widgets"), list):
                 other["widgets"] = [w for w in other["widgets"] if w not in seen]
+            if isinstance(other, dict) and other.get("tabs"):
+                other["tabs"] = [{**tab, "widgets": [w for w in tab.get("widgets", []) if w not in seen]}
+                                 for tab in other["tabs"]]
         if "act_start_pct" in clean or "act_end_pct" in clean:
             st = int(clean.get("act_start_pct", cur.get("act_start_pct", 20)))
             en = int(clean.get("act_end_pct", cur.get("act_end_pct", 80)))
@@ -708,6 +773,27 @@ class ConfigManager:
                 items[i].update(new_data)
                 break
         self.set_items(items)
+
+    @_config_write
+    def rename_item(self, item_id, name, group_id=None):
+        name = str(name or '').strip()
+        if not name:
+            raise ValueError('Escribe un nombre.')
+        self.load()
+        items = self.get_items()
+        candidates = items
+        if group_id is not None:
+            group = next((item for item in items if item.get('id') == group_id), None)
+            if group is None:
+                raise ValueError('La carpeta ya no está en la Dockbar.')
+            candidates = group.get('items', group.get('children', []))
+        item = next((item for item in candidates if item.get('id') == item_id), None)
+        if item_id is None or item is None:
+            raise ValueError('El elemento ya no está en la Dockbar.')
+        if item.get('name') != name:
+            item['name'] = name
+            self.set_items(items)
+        return item
 
     @_config_write
     def move_item(self, from_idx, to_idx):

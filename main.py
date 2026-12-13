@@ -104,11 +104,11 @@ def run_dock():
             _stop_widgets()
 
     def _stop_widgets():
-        if widgets_ref[0]:
-            widgets_ref[0].close()
-            widgets_ref[0] = None
+        runtime, widgets_ref[0] = widgets_ref[0], None
+        if runtime:
+            runtime.close()
 
-    def open_settings(pick_icon_id=None, child_id=None):
+    def open_settings(pick_icon_id=None, child_id=None, section=None):
         try:
             import settings_server
             settings_server.open_settings_ui(
@@ -116,7 +116,8 @@ def run_dock():
                 on_applied=lambda: ui_queue.put("update"),
                 tk_root=dock_ref[0].root if dock_ref[0] else None,
                 pick_icon_id=pick_icon_id,
-                child_id=child_id
+                child_id=child_id,
+                section=section
             )
         except Exception as e:
             print(f"[Settings Server] Falling back to Tkinter modal: {e}")
@@ -145,10 +146,17 @@ def run_dock():
         if (widgets_ref[0] and widgets_ref[0].active) else None
     )
     def _before_close():
-        _stop_widgets()
-        if ui_job[0]:
-            dock.root.after_cancel(ui_job[0])
-            ui_job[0] = None
+        try:
+            _stop_widgets()
+        except Exception as exc:
+            print(f'[Dockbar] Error al cerrar los widgets: {exc}')
+        finally:
+            job, ui_job[0] = ui_job[0], None
+            if job:
+                try:
+                    dock.root.after_cancel(job)
+                except Exception:
+                    pass
 
     dock.on_before_close = _before_close
     dock_config = [copy.deepcopy({key: config_mgr.data.get(key) for key in ("general", "appearance", "items")})]
@@ -204,7 +212,7 @@ def run_dock():
                 on_applied=lambda: ui_queue.put("update"),
                 tk_root=dock.root,
                 on_reveal=lambda: ui_queue.put("reveal"),
-                on_open_settings=lambda: ui_queue.put("open_settings"),
+                on_open_settings=lambda section=None: ui_queue.put(lambda: open_settings(section=section)),
                 on_preview_effect=lambda: ui_queue.put("preview_effect"),
                 on_preview_side_panel=_preview_side_panel,
                 ui_dispatch=lambda fn: ui_queue.put(fn),

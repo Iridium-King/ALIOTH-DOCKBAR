@@ -32,7 +32,7 @@ $hidden = @(
     "app_paths", "local_state", "config", "dock_window", "widget_runtime",
     "desktop_widgets", "side_panels", "wallpaper_layer", "settings_server", "settings_window", "app_launcher",
     "app_search", "group_flyout", "window_preview", "media_capsule",
-    "themes", "todo_store", "notes_widget", "inline_editor", "custom_menu", "icon_extractor", "window_utils",
+    "themes", "todo_store", "notes_widget", "time_widgets", "weather_widget", "widget_appearance", "inline_editor", "custom_menu", "icon_extractor", "window_utils",
     "PIL._tkinter_finder",
     "win32com.client", "win32gui", "win32con", "win32api", "win32process",
     "pythoncom", "pywintypes", "pywin32_bootstrap"

@@ -114,8 +114,10 @@ class WidgetRuntime:
             except Exception:
                 pass
             self.job = None
-        if self.manager:
-            self.manager.close()
-            self.manager = None
-        close_instance_mutex(self.mutex)
-        self.mutex = None
+        manager, self.manager = self.manager, None
+        mutex, self.mutex = self.mutex, None
+        try:
+            if manager:
+                manager.close()
+        finally:
+            close_instance_mutex(mutex)

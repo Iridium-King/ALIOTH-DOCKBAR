@@ -10,6 +10,7 @@ from tkinter import simpledialog, filedialog, messagebox
 from PIL import Image, ImageTk, ImageDraw, ImageFont, ImageFilter, ImageChops, ImageColor
 
 import icon_extractor
+from widget_appearance import paint_surface
 from custom_menu import CustomMenu
 from window_utils import (
     get_screen_metrics,
@@ -22,6 +23,7 @@ from window_utils import (
     update_layered_pil,
     update_layered_pos_alpha,
     release_layered_surface,
+    set_native_blur,
     flatten_pil_for_colorkey,
     alpha_rounded_rect,
     alpha_ellipse,
@@ -504,7 +506,8 @@ class GroupFlyout:
         w, h = self.win_w, self.win_h
         M, C, R = self.SHADOW_M, self.CARET, self.CARD_R
         bg_opacity = self._bg_opacity()
-        key = (w, h, self.caret_side, self.caret_pos, round(bg_opacity, 3))
+        style = self._folder_option('folder_panel_style', 'default')
+        key = (w, h, self.caret_side, self.caret_pos, round(bg_opacity, 3), style)
         if self._bg_cache is not None and self._bg_cache[0] == key:
             return self._bg_cache[1]
 
@@ -527,6 +530,13 @@ class GroupFlyout:
             md.polygon([(cx1 + 2, cp - c * 1.3), (cx1 + 2, cp + c * 1.3), (cx1 - c, cp)], fill=255)
         else:
             md.polygon([(cx2 - 2, cp - c * 1.3), (cx2 - 2, cp + c * 1.3), (cx2 + c, cp)], fill=255)
+
+        if style == 'liquid_glass':
+            background = Image.new('RGBA', (w, h))
+            paint_surface(background, (0, 0, w-1, h-1), 0, style, max(4, round(bg_opacity*255)))
+            background.putalpha(mask.resize((w, h), Image.Resampling.LANCZOS).point(lambda value: round(value*max(4, round(bg_opacity*255))/255)))
+            self._bg_cache = (key, background)
+            return background
 
         # Soft outer drop shadow computed at 1x (4x smaller/faster blur, never muddies transparent card interior)
         shadow = None
@@ -557,26 +567,7 @@ class GroupFlyout:
         grad = grad.resize((W, H), Image.Resampling.NEAREST)
         card = Image.new("RGBA", (W, H), (0, 0, 0, 0))
         card.paste(grad, (0, 0), mask)
-        del grad
-
-        # Crisp 1px hairline border + inner edge highlight merged in 1-channel L mask (low peak RAM)
-        dil = mask.filter(ImageFilter.MaxFilter(5))
-        border_a = 0.16 + 0.12 * bg_opacity
-        edge = ImageChops.subtract(dil, mask).point(lambda a: int(a * border_a))
-        del dil
-        inner_a = int(round(30 * (0.35 + 0.65 * bg_opacity)))
-        sd_mask = Image.new("L", (W, H), 0)
-        ImageDraw.Draw(sd_mask).rounded_rectangle([cx1 + 2, cy1 + 2, cx2 - 3, cy2 - 3], radius=R * ss, outline=inner_a, width=2)
-        sd_mask = ImageChops.multiply(sd_mask, mask)
-        edge = ImageChops.lighter(edge, sd_mask)
-        del sd_mask, mask
-
-        border = Image.new("RGBA", (W, H), (255, 255, 255, 0))
-        border.putalpha(edge)
-        del edge
-
-        card = Image.alpha_composite(card, border)
-        del border
+        del grad, mask, md
         card_1x = card.resize((w, h), Image.Resampling.LANCZOS)
         del card
 
@@ -875,6 +866,16 @@ class GroupFlyout:
         px = self.win_x if x is None else x
         py = self.win_y if y is None else y
         if update_layered_pil(hwnd, px, py, composite, alpha=alpha):
+            margin, caret, center = self.SHADOW_M, self.CARET, self.caret_pos
+            left, top, right, bottom = margin, margin, self.win_w-margin, self.win_h-margin
+            polygons = {
+                'bottom': ((center-caret*1.3,bottom-1),(center+caret*1.3,bottom-1),(center,bottom+caret)),
+                'top': ((center-caret*1.3,top+1),(center+caret*1.3,top+1),(center,top-caret)),
+                'left': ((left+1,center-caret*1.3),(left+1,center+caret*1.3),(left-caret,center)),
+                'right': ((right-1,center-caret*1.3),(right-1,center+caret*1.3),(right+caret,center)),
+            }
+            set_native_blur(hwnd, self._folder_option('folder_panel_style', 'default') == 'liquid_glass' and self._bg_opacity() > .02,
+                            box=(left, top, right, bottom), radius=self.CARD_R, polygons=(polygons[self.caret_side],))
             self._reveal_layered_window(hwnd)
             return True
         if not getattr(self, "_revealed_once", False):
@@ -1292,10 +1293,25 @@ class GroupFlyout:
             self.modal_open = False
             self.mouse_was_released = False
         if new_name and new_name.strip():
-            child["name"] = new_name.strip()
+            if not self._save_rename(child, new_name, child=True):
+                return
             if self.on_group_modified:
                 self.on_group_modified()
             self._render()
+
+    def _save_rename(self, item, name, child=False):
+        if self.config_mgr and self.on_group_modified:
+            try:
+                self.config_mgr.rename_item(item.get('id'), name,
+                                            group_id=self.group_item.get('id') if child else None)
+                self.group_item = next(group for group in self.config_mgr.get_items()
+                                       if group.get('id') == self.group_item.get('id'))
+            except (OSError, ValueError, TimeoutError, StopIteration) as exc:
+                messagebox.showerror('Cambiar nombre', str(exc), parent=self.window)
+                return False
+        else:
+            item['name'] = name.strip()
+        return True
 
     def _extract_from_group(self, child):
         child_id = child.get("id")
@@ -1377,7 +1393,8 @@ class GroupFlyout:
             self.modal_open = False
             self.mouse_was_released = False
         if new_name and new_name.strip():
-            self.group_item["name"] = new_name.strip()
+            if not self._save_rename(self.group_item, new_name):
+                return
             self._bg_cache = None
             if self.on_group_modified:
                 self.on_group_modified()

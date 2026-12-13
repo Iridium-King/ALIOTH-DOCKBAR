@@ -1820,6 +1820,7 @@
               </label>
               <input type="color" id="w_dg_group_bg" value="#263953" oninput="renderGroupFolderPreview()" onchange="updateWidget('desktop_groups', {group_background_color: this.value})">
             </div>
+            <div class="setting-row"><div class="setting-info"><span class="setting-label">Estilo de los grupos desplegados</span></div><select class="select-input" id="w_dg_surface_style" onchange="updateWidget('desktop_groups',{group_background_style:this.value})"><option value="solid">Sólido</option><option value="liquid_glass">Liquid Glass · desenfoque nativo</option></select></div>
           </div>
         </div>
         <div class="card collapsible" data-wcard="desktop_wallpaper">
@@ -3015,6 +3016,7 @@
               <span class="slider-val" id="lbl-folder-bg-op">92%</span>
             </div>
           </div>
+          <div class="setting-row"><div class="setting-info"><span class="setting-label">Estilo de los grupos desplegados</span></div><select class="select-input" id="folder_panel_style" onchange="updateSetting('appearance','folder_panel_style',this.value)"><option value="default">Cristal oscuro</option><option value="liquid_glass">Liquid Glass · desenfoque nativo</option></select></div>
           <div class="setting-row">
             <div class="setting-info">
               <span class="setting-label">Animación al Desplegar Carpetas</span>
@@ -3810,6 +3812,8 @@
                 <option value="cristal">Cristal oscuro</option><option value="neon">Neón</option>
                 <option value="minimal">Minimalista</option><option value="oled">Negro OLED</option>
                 <option value="acrilico">Acrílico azul</option><option value="editorial">Editorial dorado</option>
+                <option value="grafito">Grafito</option><option value="aurora">Aurora</option>
+                <option value="liquid_glass">Liquid Glass · desenfoque nativo</option>
               </select>
             </div>
             <div class="setting-row">
@@ -3837,6 +3841,47 @@
                 <option>9</option><option>10</option><option>11</option><option>12</option><option>14</option><option>16</option><option>18</option><option>24</option><option>30</option><option>36</option>
               </select>
             </div>
+          </div>
+        </div>
+
+        <div class="card collapsible" data-wcard="stopwatch">
+          <div class="card-title">
+            <span class="card-head-left"><svg class="ico ico-accent" viewBox="0 0 24 24"><circle cx="12" cy="14" r="8"/><path d="M9 2h6M12 6V2M18 8l2-2M12 10v4l3 2"/></svg>Cronómetro</span>
+            <span class="card-head-right"><label class="switch" onclick="event.stopPropagation()" title="Activar cronómetro"><input type="checkbox" id="w_stopwatch_enabled" onchange="updateWidget('stopwatch', {enabled:this.checked})"><span class="slider"></span></label><svg class="ico collapse-chevron" viewBox="0 0 24 24"><polyline points="6 9 12 15 18 9"/></svg></span>
+          </div>
+          <div class="card-body">
+            <div class="setting-desc">Inicia, pausa, reinicia y registra hasta 100 vueltas. El tiempo continúa al cerrar el panel; usa la rueda para consultar las vueltas.</div>
+            <div class="setting-row"><div class="setting-info"><span class="setting-label">Transparencia</span></div><div class="slider-container"><input type="range" id="w_stopwatch_transparency" min="0" max="92" step="1" oninput="updateLabel('lbl-stopwatch-transparency',this.value+'%')" onchange="setTimeWidgetTransparency('stopwatch',this.value)"><span class="slider-val" id="lbl-stopwatch-transparency">12%</span></div></div>
+            <div class="widget-typo-mount" data-wid="stopwatch"></div>
+          </div>
+        </div>
+        <div class="card collapsible" data-wcard="world_clock">
+          <div class="card-title">
+            <span class="card-head-left"><svg class="ico ico-accent" viewBox="0 0 24 24"><circle cx="12" cy="12" r="10"/><ellipse cx="12" cy="12" rx="4" ry="10"/><path d="M2 12h20M4 6h16M4 18h16"/></svg>Hora mundial</span>
+            <span class="card-head-right"><label class="switch" onclick="event.stopPropagation()" title="Activar hora mundial"><input type="checkbox" id="w_world_clock_enabled" onchange="updateWidget('world_clock', {enabled:this.checked})"><span class="slider"></span></label><svg class="ico collapse-chevron" viewBox="0 0 24 24"><polyline points="6 9 12 15 18 9"/></svg></span>
+          </div>
+          <div class="card-body">
+            <div class="setting-desc">Busca ciudades con + y selecciona el resultado: su zona horaria se detecta automáticamente. Pulsa una ciudad para editar su nombre o color; arrástrala para reordenarla. Usa la rueda para ver más ciudades.</div>
+            <div class="setting-row"><div class="setting-info"><span class="setting-label">Formato de 24 horas</span></div><label class="switch"><input type="checkbox" id="w_world_clock_24h" onchange="updateWidget('world_clock',{format_24h:this.checked})"><span class="slider"></span></label></div>
+            <div class="setting-row"><div class="setting-info"><span class="setting-label">Mostrar segundos</span></div><label class="switch"><input type="checkbox" id="w_world_clock_seconds" onchange="updateWidget('world_clock',{show_seconds:this.checked})"><span class="slider"></span></label></div>
+            <div class="setting-row"><div class="setting-info"><span class="setting-label">Transparencia</span></div><div class="slider-container"><input type="range" id="w_world_clock_transparency" min="0" max="92" step="1" oninput="updateLabel('lbl-world_clock-transparency',this.value+'%')" onchange="setTimeWidgetTransparency('world_clock',this.value)"><span class="slider-val" id="lbl-world_clock-transparency">12%</span></div></div>
+            <div class="widget-typo-mount" data-wid="world_clock"></div>
+          </div>
+        </div>
+
+        <div class="card collapsible" data-wcard="weather">
+          <div class="card-title">
+            <span class="card-head-left"><svg class="ico ico-accent" viewBox="0 0 24 24"><path d="M8 3v2M3 8h2M4.5 4.5l1.4 1.4M12 4.5l-1 1"/><circle cx="8" cy="8" r="3"/><path d="M6 18a4 4 0 0 1 0-8 5 5 0 0 1 9-1 4.5 4.5 0 1 1 3 9ZM8 20l-1 2M14 20l-1 2"/></svg>Clima</span>
+            <span class="card-head-right"><label class="switch" onclick="event.stopPropagation()" title="Activar clima"><input type="checkbox" id="w_weather_enabled" onchange="updateWidget('weather',{enabled:this.checked})"><span class="slider"></span></label><svg class="ico collapse-chevron" viewBox="0 0 24 24"><polyline points="6 9 12 15 18 9"/></svg></span>
+          </div>
+          <div class="card-body">
+            <div class="setting-desc">Añade ciudades con + en el widget. Puedes mostrar sus pronósticos en lista o separarlos en pestañas. Usa la rueda para desplazarte y el engrane para quitar ciudades.</div>
+            <div class="setting-row"><div class="setting-info"><span class="setting-label">Organización de ciudades</span></div><select class="select-input" id="w_weather_layout" onchange="updateWidget('weather',{city_layout:this.value})"><option value="list">Lista de pronósticos</option><option value="tabs">Pestañas por ciudad</option></select></div>
+            <div class="setting-row"><div class="setting-info"><span class="setting-label">Vista compacta</span><span class="setting-desc">Temperatura y estado del clima. Pulsa una ciudad para abrir su pronóstico completo.</span></div><label class="switch"><input type="checkbox" id="w_weather_compact" onchange="updateWidget('weather',{compact:this.checked})"><span class="slider"></span></label></div>
+            <div class="setting-row"><div class="setting-info"><span class="setting-label">Pronóstico en vista compacta</span></div><select class="select-input" id="w_weather_compact_forecast" onchange="updateWidget('weather',{compact_forecast:this.value})"><option value="hours">Próximas 6, 12 y 24 horas</option><option value="days">Próximos 3 días</option></select></div>
+            <div class="setting-row"><div class="setting-info"><span class="setting-label">Unidades de temperatura</span></div><select class="select-input" id="w_weather_units" onchange="updateWidget('weather',{units:this.value})"><option value="celsius">Celsius (°C)</option><option value="fahrenheit">Fahrenheit (°F)</option></select></div>
+            <div class="setting-row"><div class="setting-info"><span class="setting-label">Transparencia</span></div><div class="slider-container"><input type="range" id="w_weather_transparency" min="0" max="92" step="1" oninput="updateLabel('lbl-weather-transparency',this.value+'%')" onchange="setTimeWidgetTransparency('weather',this.value)"><span class="slider-val" id="lbl-weather-transparency">12%</span></div></div>
+            <div class="widget-typo-mount" data-wid="weather"></div>
           </div>
         </div>
 
@@ -4087,6 +4132,7 @@
   </footer>
 
   <script>
+    document.addEventListener('contextmenu', event => event.preventDefault(), true);
     const nativeFetch = window.fetch.bind(window);
     const sessionKey = new URLSearchParams(location.hash.slice(1)).get('session');
     const sessionReady = sessionKey ? nativeFetch('/api/session', {
@@ -4186,7 +4232,7 @@
         initSettingsNavigation();
         const requestedSection = new URLSearchParams(window.location.search).get('section');
         if (requestedSection) {
-          const card = [...document.querySelectorAll('.card[data-wcard]')].find(card => card.dataset.wcard === requestedSection);
+          const card = requestedSettingsCard(requestedSection);
           if (card) {
             switchTab(card.closest('.tab-content').id.slice(4));
             requestAnimationFrame(() => openSettingsSection(card));
@@ -4501,6 +4547,9 @@
     function mountWidgetTypographyControls() {
       const defaults = {
         clock: {w: 270, h: 112},
+        stopwatch: {w: 320, h: 210},
+        world_clock: {w: 320, h: 202},
+        weather: {w: 320, h: 365},
         battery: {w: 230, h: 96},
         todo_list: {w: 320, h: 260},
         system_monitor: {w: 270, h: 175},
@@ -4514,6 +4563,7 @@
         const def = defaults[wId] || {w: 270, h: 120};
         mount.className = 'widget-typo-section';
         mount.innerHTML = `
+          <div class="widget-surface-controls">
           <div class="widget-typo-heading">Estilo Visual, Imagen / Color de Fondo</div>
           <div class="setting-row">
             <div class="setting-info">
@@ -4527,6 +4577,9 @@
               <option value="oled">Negro OLED Alto Contraste</option>
               <option value="acrilico">Acrílico Azul Profundo</option>
               <option value="editorial">Editorial Dorado</option>
+              <option value="grafito">Grafito</option>
+              <option value="aurora">Aurora</option>
+              <option value="liquid_glass">Liquid Glass · desenfoque nativo</option>
             </select>
           </div>
           <div class="setting-row">
@@ -4552,6 +4605,7 @@
             </div>
           </div>
 
+          </div>
           <div class="widget-typo-heading" style="margin-top:8px;">Auto-Desplegable, Minimizar y Posición Fija</div>
           <div class="setting-row">
             <div class="setting-info">
@@ -5405,6 +5459,7 @@
       markDockFolderStyle(app.folder_group_style || 'classic');
 
       const fBgOp = app.folder_bg_opacity ?? 0.92;
+      document.getElementById('folder_panel_style').value = app.folder_panel_style || 'default';
       const fBgOpEl = document.getElementById('folder_bg_opacity');
       if (fBgOpEl) fBgOpEl.value = fBgOp;
       updateLabel('lbl-folder-bg-op', Math.round(parseFloat(fBgOp) * 100) + '%');
@@ -5537,6 +5592,21 @@
       document.getElementById('w_notes_font_size').value = wn.default_font_size || 12;
       renderSizeRadios('w_notes_size', 'notes', wn.size_scale);
 
+      ['stopwatch', 'world_clock', 'weather'].forEach(id => {
+        const widget = w[id] || {};
+        document.getElementById(`w_${id}_enabled`).checked = !!widget.enabled;
+        const transparency = Math.round((1-(widget.opacity ?? .88))*100);
+        document.getElementById(`w_${id}_transparency`).value = transparency;
+        updateLabel(`lbl-${id}-transparency`, transparency+'%');
+        syncWidgetTypographyUI(id, widget);
+      });
+      document.getElementById('w_world_clock_24h').checked = w.world_clock?.format_24h !== false;
+      document.getElementById('w_world_clock_seconds').checked = !!w.world_clock?.show_seconds;
+      document.getElementById('w_weather_units').value = w.weather?.units || 'celsius';
+      document.getElementById('w_weather_layout').value = w.weather?.city_layout === 'tabs' ? 'tabs' : 'list';
+      document.getElementById('w_weather_compact').checked = !!w.weather?.compact;
+      document.getElementById('w_weather_compact_forecast').value = w.weather?.compact_forecast === 'days' ? 'days' : 'hours';
+
       const ws = w.system_monitor || {};
       document.getElementById('w_sys_enabled').checked = !!ws.enabled;
       document.getElementById('w_sys_op').value = ws.opacity ?? 0.88;
@@ -5575,6 +5645,7 @@
       document.getElementById('w_dg_extensions').checked = dg.show_extensions !== false;
       document.getElementById('w_dg_animation').value = ['expand', 'fade', 'slide', 'none'].includes(dg.group_animation) ? dg.group_animation : 'expand';
       document.getElementById('w_dg_group_bg').value = dg.group_background_color || '#263953';
+      document.getElementById('w_dg_surface_style').value = dg.group_background_style || 'solid';
       const groupTransparency = Math.round((1-(dg.group_background_opacity ?? 1))*100);
       document.getElementById('w_dg_group_transparency').value = groupTransparency;
       updateLabel('lbl-dg-group-transparency', groupTransparency + '%');
@@ -5844,8 +5915,20 @@
       } catch (e) { console.error(e); }
     }
 
+    function setTimeWidgetTransparency(id, value) {
+      updateLabel(`lbl-${id}-transparency`, Math.round(value)+'%');
+      updateWidget(id, {opacity: 1-Number(value)/100});
+    }
+
+    function setPanelWidgetTransparency(side, value) {
+      return updateSidePanel(side,{widget_opacity:(100-Number(value))/100});
+    }
+
     const SIDE_PANEL_WIDGET_DEFS = [
       {id: 'clock', label: 'Reloj y Fecha', desc: 'Hora, formato 24h y fecha en vivo'},
+      {id: 'stopwatch', label: 'Cronómetro', desc: 'Iniciar, pausar, reiniciar y vueltas'},
+      {id: 'world_clock', label: 'Hora mundial', desc: 'Ciudades, fecha y diferencia horaria'},
+      {id: 'weather', label: 'Clima', desc: 'Temperatura, lluvia, viento y pronóstico de 72 horas'},
       {id: 'todo_list', label: 'Lista de Tareas (To-Do)', desc: 'Cuadernos con pestañas y Outlook'},
       {id: 'notes', label: 'Notas', desc: 'Categorías, etiquetas, grupos, texto y dibujo'},
       {id: 'battery', label: 'Batería', desc: 'Porcentaje y estado de energía'},
@@ -5856,16 +5939,62 @@
     ];
     let _spMountBuilt = false;
     let _spPreviewTimer = null;
+    const _spEditingTab = {};
+    let _spSaveQueue = Promise.resolve();
+
+    function sidePanelTabs(cfg) {
+      const tabs = cfg.tabs?.length ? cfg.tabs : [{id:'general', name:'General', color:'#38bdf8', widgets:cfg.widgets || []}];
+      return tabs.map((tab,index) => ({id:tab.id || 'tab-'+index, name:tab.name || 'Pestaña '+(index+1),
+        color:tab.color || '#38bdf8', widgets:[...(tab.widgets || [])]}));
+    }
+
+    function editedSidePanelTab(side, cfg) {
+      const tabs = sidePanelTabs(cfg);
+      return tabs.find(tab => tab.id === _spEditingTab[side]) || tabs[0];
+    }
+
+    function selectSidePanelTab(side, id) {
+      _spEditingTab[side] = id;
+      renderSidePanelsUI(currentConfig.side_panels);
+    }
+
+    function editSidePanelTab(side, values) {
+      const cfg = _getSidePanelCfg(side), tabs = sidePanelTabs(cfg);
+      const selected = editedSidePanelTab(side, cfg);
+      Object.assign(tabs.find(tab => tab.id === selected.id), values);
+      return updateSidePanel(side, {tabs});
+    }
+
+    function addSidePanelTab(side) {
+      const tabs = sidePanelTabs(_getSidePanelCfg(side));
+      if (tabs.length >= 8) return;
+      const id = 'tab-'+crypto.randomUUID();
+      const colors = ['#38bdf8','#a78bfa','#34d399','#fbbf24','#fb7185','#22d3ee','#f472b6','#a3e635'];
+      tabs.push({id,name:'Pestaña '+(tabs.length+1),color:colors[tabs.length],widgets:[]});
+      _spEditingTab[side] = id;
+      return updateSidePanel(side,{tabs});
+    }
+
+    function removeSidePanelTab(side) {
+      const cfg = _getSidePanelCfg(side), tabs = sidePanelTabs(cfg);
+      if (tabs.length < 2) return;
+      const id = editedSidePanelTab(side,cfg).id;
+      const remaining = tabs.filter(tab => tab.id !== id);
+      _spEditingTab[side] = remaining[0].id;
+      return updateSidePanel(side,{tabs:remaining});
+    }
 
     function _getSidePanelCfg(side) {
       const def = {
         enabled: false, widgets: [],
         act_start_pct: 20, act_end_pct: 80, act_thickness_px: 6, open_delay_ms: 120,
         guide_enabled: true, guide_opacity: 0.45, guide_color: '#38bdf8', guide_width_px: 4,
-        panel_width: 320, panel_style: 'cristal', panel_opacity: 0.90, pinned_open: false
+        panel_width: 320, panel_style: 'cristal', panel_opacity: 0.90, widget_opacity: null, pinned_open: false
       };
       const cur = (currentConfig && currentConfig.side_panels && currentConfig.side_panels[side]) || {};
-      return {...def, ...cur, widgets: Array.isArray(cur.widgets) ? [...cur.widgets] : []};
+      const cfg = {...def, ...cur};
+      const tab = editedSidePanelTab(side,cfg);
+      return {...cfg, widgets:tab.widgets};
     }
 
     function ensureSidePanelsScaffold() {
@@ -5913,14 +6042,39 @@
               </div>
             </div>
 
-            <div class="widget-typo-heading">Área de Activación en Pantalla y Antirroces</div>
+            <div class="setting-row">
+              <div class="setting-info"><span class="setting-label">Transparencia de los widgets</span><span class="setting-desc">Común a todas las pestañas. Ajusta sus tarjetas sin cambiar el fondo del panel. 0% = opacas.</span></div>
+              <div class="slider-container"><input type="range" id="sp_${side}_widget_transparency" min="0" max="92" step="1" aria-label="Transparencia de los widgets del panel" oninput="updateLabel('lbl-sp-${side}-widget-transparency',this.value+'%')" onchange="setPanelWidgetTransparency('${side}',this.value)"><span class="slider-val" id="lbl-sp-${side}-widget-transparency">10%</span></div>
+            </div>
+
+            <div class="widget-typo-heading">Pestañas del panel</div>
+            <div class="setting-desc">La zona lateral se divide automáticamente según el número de pestañas, en este mismo orden de arriba hacia abajo. Cada widget pertenece a una sola pestaña.</div>
+            <div class="setting-row">
+              <select class="select-input" id="sp_${side}_tab" aria-label="Pestaña del panel" onchange="selectSidePanelTab('${side}',this.value)"></select>
+              <div style="display:flex;gap:6px"><button type="button" class="btn" onclick="addSidePanelTab('${side}')">+ Pestaña</button><button type="button" class="btn" id="sp_${side}_delete_tab" onclick="removeSidePanelTab('${side}')">Eliminar pestaña</button></div>
+            </div>
+            <div class="setting-row">
+              <input type="text" class="search-input" style="flex:1;min-width:140px;border-radius:8px;padding:8px 10px" id="sp_${side}_tab_name" maxlength="40" aria-label="Nombre de la pestaña" onchange="editSidePanelTab('${side}',{name:this.value.trim() || 'Pestaña'})">
+              <input type="color" id="sp_${side}_tab_color" aria-label="Color de la pestaña dentro del panel" onchange="editSidePanelTab('${side}',{color:this.value})">
+            </div>
+            <div class="setting-desc" id="sp_${side}_error" role="status" style="color:var(--danger)"></div>
+            <div class="widget-typo-heading" style="margin-top:8px;">Widgets de esta pestaña</div>
+            <div class="setting-desc" style="margin-bottom:6px;">Marcar un widget lo mueve a esta pestaña conservando su contenido y configuración.</div>
+            <div class="sp-widget-list" id="sp_${side}_widgets_list"></div>
+
+            <div class="widget-typo-heading">Zona lateral única de despliegue</div>
+            <div class="setting-desc">Inicio y fin determinan la posición y altura de toda la zona. Sus divisiones se ajustan automáticamente al agregar o quitar pestañas.</div>
+            <div class="setting-row">
+              <div class="setting-info"><span class="setting-label">Altura de la guía y zona lateral</span></div>
+              <div class="slider-container"><input type="range" id="sp_${side}_height" min="5" max="100" step="1" oninput="updateLabel('lbl-sp-${side}-height',this.value+'%')" onchange="setSidePanelHeight('${side}',Number(this.value))"><span class="slider-val" id="lbl-sp-${side}-height">60%</span></div>
+            </div>
             <div class="setting-row">
               <div class="setting-info">
                 <span class="setting-label">Inicio Vertical de Activación</span>
                 <span class="setting-desc">Altura superior desde donde empieza la zona sensible (evita botones X o esquinas)</span>
               </div>
               <div class="slider-container">
-                <input type="range" id="sp_${side}_start" min="0" max="95" step="1" value="20" oninput="onSidePanelZoneInput('${side}', 'start', parseInt(this.value))">
+                <input type="range" id="sp_${side}_start" min="0" max="95" step="1" value="20" onchange="onSidePanelZoneInput('${side}', 'start', parseInt(this.value))">
                 <span class="slider-val" id="lbl-sp-${side}-start">20%</span>
               </div>
             </div>
@@ -5930,17 +6084,17 @@
                 <span class="setting-desc">Límite inferior de la zona sensible (evita barra de tareas y esquinas)</span>
               </div>
               <div class="slider-container">
-                <input type="range" id="sp_${side}_end" min="5" max="100" step="1" value="80" oninput="onSidePanelZoneInput('${side}', 'end', parseInt(this.value))">
+                <input type="range" id="sp_${side}_end" min="5" max="100" step="1" value="80" onchange="onSidePanelZoneInput('${side}', 'end', parseInt(this.value))">
                 <span class="slider-val" id="lbl-sp-${side}-end">80%</span>
               </div>
             </div>
             <div class="setting-row">
               <div class="setting-info">
-                <span class="setting-label">Grosor del Área de Activación</span>
+                <span class="setting-label">Ancho del área de activación</span>
                 <span class="setting-desc">Píxeles desde el borde físico donde se activa al acercar el cursor</span>
               </div>
               <div class="slider-container">
-                <input type="range" id="sp_${side}_thick" min="2" max="32" step="1" value="6" oninput="onSidePanelZoneInput('${side}', 'thick', parseInt(this.value))">
+                <input type="range" id="sp_${side}_thick" min="2" max="32" step="1" value="6" onchange="onSidePanelZoneInput('${side}', 'thick', parseInt(this.value))">
                 <span class="slider-val" id="lbl-sp-${side}-thick">6 px</span>
               </div>
             </div>
@@ -5978,12 +6132,11 @@
             </div>
             <div class="setting-row">
               <div class="setting-info">
-                <span class="setting-label">Color y Grosor de la Línea Guía</span>
-                <span class="setting-desc">Personaliza el acento visual y ancho en píxeles de la pestaña guía</span>
+                <span class="setting-label">Color y grosor de la guía lateral</span>
+                <span class="setting-desc">Un color común e independiente del color de las pestañas del panel.</span>
               </div>
               <div style="display:flex; gap:10px; align-items:center; flex-wrap:wrap; justify-content:flex-end;">
-                <input type="color" id="sp_${side}_guide_col" style="opacity:0; width:0; height:0;" onchange="document.getElementById('sp_${side}_guide_sw').style.backgroundColor=this.value; updateSidePanel('${side}', {guide_color: this.value})">
-                <div class="color-swatch" id="sp_${side}_guide_sw" title="Color de la guía" onclick="document.getElementById('sp_${side}_guide_col').click()"></div>
+                <input type="color" id="sp_${side}_guide_color" aria-label="Color de la guía lateral" onchange="updateSidePanel('${side}',{guide_color:this.value})">
                 <div class="slider-container" style="width:140px;">
                   <input type="range" id="sp_${side}_guide_w" min="2" max="10" step="1" value="4" oninput="updateSidePanel('${side}', {guide_width_px: parseInt(this.value)}); updateLabel('lbl-sp-${side}-gw', this.value + ' px')">
                   <span class="slider-val" id="lbl-sp-${side}-gw">4 px</span>
@@ -5991,7 +6144,8 @@
               </div>
             </div>
 
-            <div class="widget-typo-heading" style="margin-top:8px;">Apariencia y Fijación del Panel</div>
+            <div class="widget-typo-heading" style="margin-top:8px;">Apariencia común a todas las pestañas y tarjetas</div>
+            <div class="setting-desc">Estos ajustes se aplican a todo el panel. Cada pestaña conserva su nombre, color y widgets.</div>
             <div class="setting-row">
               <div class="setting-info">
                 <span class="setting-label">Mantener Panel Fijado Abierto</span>
@@ -6014,8 +6168,7 @@
             </div>
             <div class="setting-row">
               <div class="setting-info">
-                <span class="setting-label">Estilo Visual y Opacidad del Contenedor</span>
-                <span class="setting-desc">Acabado del panel lateral flotante</span>
+                <span class="setting-label">Estilo visual y opacidad del fondo del panel</span>
               </div>
               <div style="display:flex; gap:10px; align-items:center; flex-wrap:wrap; justify-content:flex-end;">
                 <select class="select-input" id="sp_${side}_style" onchange="updateSidePanel('${side}', {panel_style: this.value})">
@@ -6025,17 +6178,26 @@
                   <option value="oled">Negro OLED</option>
                   <option value="acrilico">Acrílico Azul</option>
                   <option value="editorial">Editorial Dorado</option>
+                  <option value="grafito">Grafito</option>
+                  <option value="aurora">Aurora</option>
+                  <option value="liquid_glass">Liquid Glass · desenfoque nativo</option>
                 </select>
                 <div class="slider-container" style="width:145px;">
-                  <input type="range" id="sp_${side}_opacity" min="0.25" max="1.0" step="0.05" value="0.90" oninput="updateSidePanel('${side}', {panel_opacity: parseFloat(this.value)}); updateLabel('lbl-sp-${side}-op', Math.round(this.value*100)+'%')">
+                  <input type="range" id="sp_${side}_opacity" min="0.2" max="1.0" step="0.02" value="0.90" aria-label="Opacidad del fondo del panel" oninput="updateLabel('lbl-sp-${side}-op', Math.round(this.value*100)+'%')" onchange="updateSidePanel('${side}', {panel_opacity: Number(this.value)})">
                   <span class="slider-val" id="lbl-sp-${side}-op">90%</span>
                 </div>
               </div>
             </div>
 
-            <div class="widget-typo-heading" style="margin-top:8px;">Widgets Agrupados en Este Panel</div>
-            <div class="setting-desc" style="margin-bottom:6px;">Los widgets marcados vivirán únicamente dentro de este panel (desaparecen del escritorio y se ordenan de arriba hacia abajo).</div>
-            <div class="sp-widget-list" id="sp_${side}_widgets_list"></div>
+            <div class="setting-row">
+              <div class="setting-info"><span class="setting-label">Color común</span><span class="setting-desc">El fondo del panel adapta el tono para distinguir sus tarjetas.</span></div>
+              <div style="display:flex;align-items:center;gap:8px"><input type="color" id="sp_${side}_color" aria-label="Color del panel y las tarjetas" onchange="updateSidePanel('${side}',{panel_color:this.value})"><button type="button" class="btn" onclick="updateSidePanel('${side}',{panel_color:''})">Del estilo</button></div>
+            </div>
+            <div class="setting-row">
+              <div class="setting-info"><span class="setting-label">Separación entre tarjetas</span></div>
+              <div class="slider-container"><input type="range" id="sp_${side}_gap" min="4" max="24" step="1" oninput="updateLabel('lbl-sp-${side}-gap',this.value+' px')" onchange="updateSidePanel('${side}',{widget_gap:Number(this.value)})"><span class="slider-val" id="lbl-sp-${side}-gap">8 px</span></div>
+            </div>
+
           </div>
         `;
         mount.appendChild(card);
@@ -6054,7 +6216,7 @@
       const zoneEl = document.getElementById(`sp_${side}_zone_mock`);
       if (zoneEl) {
         zoneEl.style.top = st + '%';
-        zoneEl.style.height = Math.max(6, en - st) + '%';
+        zoneEl.style.height = (en-st) + '%';
         zoneEl.style.width = Math.max(5, Math.min(22, Math.round(th * 0.75))) + 'px';
         zoneEl.style.left = isLeft ? '0px' : 'auto';
         zoneEl.style.right = isLeft ? 'auto' : '0px';
@@ -6063,16 +6225,18 @@
       if (guideEl) {
         guideEl.style.display = (gEn && gOp > 0.01) ? 'block' : 'none';
         guideEl.style.top = st + '%';
-        guideEl.style.height = Math.max(6, en - st) + '%';
+        guideEl.style.height = (en-st) + '%';
         guideEl.style.width = Math.max(2, Math.min(7, parseInt(cfg.guide_width_px ?? 4, 10))) + 'px';
         guideEl.style.backgroundColor = gCol;
+        const segment = 100/sidePanelTabs(cfg).length;
+        guideEl.style.backgroundImage = segment < 100 ? `repeating-linear-gradient(to bottom, transparent 0, transparent calc(${segment}% - 1px), rgba(0,0,0,.5) calc(${segment}% - 1px), rgba(0,0,0,.5) ${segment}%)` : 'none';
         guideEl.style.opacity = String(gOp);
         guideEl.style.left = isLeft ? '0px' : 'auto';
         guideEl.style.right = isLeft ? 'auto' : '0px';
       }
       const desc = document.getElementById(`sp_${side}_zone_desc`);
       if (desc) {
-        desc.textContent = `Área de activación: ${st}%–${en}% vertical (${th} px de grosor)`;
+        desc.textContent = `Zona única: ${st}%–${en}% · Altura ${en-st}% · Activación ${th} px · ${sidePanelTabs(cfg).length} segmentos`;
       }
     }
 
@@ -6135,24 +6299,47 @@
       if (!currentConfig) currentConfig = {};
       if (!currentConfig.side_panels) currentConfig.side_panels = {};
       const cur = _getSidePanelCfg(side);
+      const previous = currentConfig.side_panels[side];
+      if (cur.tabs?.length && 'widgets' in settings) {
+        const tabs = sidePanelTabs(cur), selected = editedSidePanelTab(side,cur);
+        const tab = tabs.find(item => item.id === selected.id);
+        if ('widgets' in settings) {
+          tab.widgets = [...settings.widgets];
+          tabs.filter(item => item.id !== tab.id).forEach(item => {item.widgets=item.widgets.filter(id => !tab.widgets.includes(id));});
+        }
+        settings={...settings,tabs};
+        delete settings.widgets;
+      }
       Object.assign(cur, settings || {});
       currentConfig.side_panels[side] = cur;
       _syncSidePanelDiagram(side, cur);
       _syncSidePanelSummaryBadge(side, cur);
       syncWidgetSidePanelBadges(currentConfig.side_panels);
+      const waiting = _spSaveQueue;
+      let release;
+      _spSaveQueue = new Promise(resolve => { release=resolve; });
       try {
+        await waiting;
         const res = await fetch('/api/set_side_panel', {
           method: 'POST',
           headers: {'Content-Type': 'application/json'},
           body: JSON.stringify({side: side, settings: settings})
         });
         const data = await res.json();
+        if (!res.ok || data.error) {
+          currentConfig.side_panels[side] = previous;
+          renderSidePanelsUI(currentConfig.side_panels);
+          document.getElementById(`sp_${side}_error`).textContent = data.error || 'No se pudo guardar';
+          return;
+        }
+        document.getElementById(`sp_${side}_error`).textContent = '';
         if (data && data.side_panels) {
           currentConfig.side_panels = data.side_panels;
           renderSidePanelsUI(data.side_panels);
           syncWidgetSidePanelBadges(data.side_panels);
         }
       } catch (e) { console.error(e); }
+      finally { release(); }
     }
 
     function toggleSidePanelWidget(side, wId, checked) {
@@ -6163,7 +6350,7 @@
       } else {
         list = list.filter(x => x !== wId);
       }
-      updateSidePanel(side, {widgets: list});
+      return updateSidePanel(side, {widgets: list});
     }
 
     function moveSidePanelWidget(side, idx, delta) {
@@ -6174,15 +6361,23 @@
       const tmp = list[idx];
       list[idx] = list[dst];
       list[dst] = tmp;
-      updateSidePanel(side, {widgets: list});
+      return updateSidePanel(side, {widgets: list});
+    }
+
+    function setSidePanelHeight(side, height) {
+      const cfg = _getSidePanelCfg(side);
+      height = Math.max(5,Math.min(100,Math.round(height)));
+      const center = ((cfg.act_start_pct ?? 20)+(cfg.act_end_pct ?? 80))/2;
+      const start = Math.max(0,Math.min(100-height,Math.round(center-height/2)));
+      return updateSidePanel(side,{act_start_pct:start,act_end_pct:start+height});
     }
 
     function _syncSidePanelSummaryBadge(side, cfg) {
       const b = document.getElementById(`sp_${side}_summary`);
       if (!b) return;
       if (cfg.enabled) {
-        const n = (cfg.widgets || []).length;
-        b.textContent = `${n} widget${n === 1 ? '' : 's'} • Activo`;
+        const tabs = sidePanelTabs(cfg), n = tabs.reduce((total,tab) => total+tab.widgets.length,0);
+        b.textContent = `${tabs.length} pestaña${tabs.length === 1 ? '' : 's'} · ${n} widget${n === 1 ? '' : 's'}`;
         b.style.display = 'inline-flex';
       } else {
         b.style.display = 'none';
@@ -6197,7 +6392,17 @@
         const other = side === 'left' ? 'right' : 'left';
         const cfg = _getSidePanelCfg(side);
         const otherCfg = _getSidePanelCfg(other);
-        const otherSet = new Set(otherCfg.widgets || []);
+        const tabs = sidePanelTabs(cfg), selected = editedSidePanelTab(side,cfg);
+        _spEditingTab[side] = selected.id;
+        const occupied = new Map();
+        sidePanelTabs(otherCfg).forEach(tab => tab.widgets.forEach(id => occupied.set(id, `${other === 'left' ? 'Izquierdo' : 'Derecho'} · ${tab.name}`)));
+        tabs.filter(tab => tab.id !== selected.id).forEach(tab => tab.widgets.forEach(id => occupied.set(id,tab.name)));
+        const otherSet = new Set(occupied.keys());
+        document.getElementById(`sp_${side}_tab`).innerHTML = tabs.map(tab => `<option value="${escapeHtml(tab.id)}">${escapeHtml(tab.name)}</option>`).join('');
+        document.getElementById(`sp_${side}_tab`).value = selected.id;
+        document.getElementById(`sp_${side}_tab_name`).value = selected.name;
+        document.getElementById(`sp_${side}_tab_color`).value = selected.color;
+        document.getElementById(`sp_${side}_delete_tab`).disabled = tabs.length < 2;
 
         const enEl = document.getElementById(`sp_${side}_enabled`);
         if (enEl) enEl.checked = !!cfg.enabled;
@@ -6207,6 +6412,8 @@
         const endEl = document.getElementById(`sp_${side}_end`);
         if (endEl) endEl.value = cfg.act_end_pct ?? 80;
         updateLabel(`lbl-sp-${side}-end`, (cfg.act_end_pct ?? 80) + '%');
+        document.getElementById(`sp_${side}_height`).value = (cfg.act_end_pct ?? 80)-(cfg.act_start_pct ?? 20);
+        updateLabel(`lbl-sp-${side}-height`, ((cfg.act_end_pct ?? 80)-(cfg.act_start_pct ?? 20))+'%');
         const thEl = document.getElementById(`sp_${side}_thick`);
         if (thEl) thEl.value = cfg.act_thickness_px ?? 6;
         updateLabel(`lbl-sp-${side}-thick`, (cfg.act_thickness_px ?? 6) + ' px');
@@ -6219,11 +6426,7 @@
         const gOp = document.getElementById(`sp_${side}_guide_op`);
         if (gOp) gOp.value = cfg.guide_opacity ?? 0.45;
         updateLabel(`lbl-sp-${side}-gop`, Math.round((cfg.guide_opacity ?? 0.45) * 100) + '%');
-        const gCol = cfg.guide_color || '#38bdf8';
-        const gSw = document.getElementById(`sp_${side}_guide_sw`);
-        if (gSw) gSw.style.backgroundColor = gCol;
-        const gIn = document.getElementById(`sp_${side}_guide_col`);
-        if (gIn) gIn.value = gCol;
+        document.getElementById(`sp_${side}_guide_color`).value = cfg.guide_color || '#38bdf8';
         const gW = document.getElementById(`sp_${side}_guide_w`);
         if (gW) gW.value = cfg.guide_width_px ?? 4;
         updateLabel(`lbl-sp-${side}-gw`, (cfg.guide_width_px ?? 4) + ' px');
@@ -6238,6 +6441,12 @@
         const opEl = document.getElementById(`sp_${side}_opacity`);
         if (opEl) opEl.value = cfg.panel_opacity ?? 0.90;
         updateLabel(`lbl-sp-${side}-op`, Math.round((cfg.panel_opacity ?? 0.90) * 100) + '%');
+        const widgetTransparency = Math.round((1-(cfg.widget_opacity ?? cfg.panel_opacity ?? .9))*100);
+        document.getElementById(`sp_${side}_widget_transparency`).value = widgetTransparency;
+        updateLabel(`lbl-sp-${side}-widget-transparency`,widgetTransparency+'%');
+        document.getElementById(`sp_${side}_color`).value = cfg.panel_color || '#1e2736';
+        document.getElementById(`sp_${side}_gap`).value = cfg.widget_gap ?? 8;
+        updateLabel(`lbl-sp-${side}-gap`, (cfg.widget_gap ?? 8)+' px');
 
         _syncSidePanelDiagram(side, cfg);
         _syncSidePanelSummaryBadge(side, cfg);
@@ -6272,7 +6481,7 @@
 
         unselectedDefs.forEach(def => {
           const inOther = otherSet.has(def.id);
-          const otherLbl = other === 'left' ? 'En Panel Izquierdo' : 'En Panel Derecho';
+          const otherLbl = 'En '+(occupied.get(def.id) || 'otra pestaña');
           const row = document.createElement('div');
           row.className = 'sp-widget-row';
           row.innerHTML = `
@@ -6283,7 +6492,7 @@
                 <div class="setting-desc">${escapeHtml(def.desc)}</div>
               </div>
             </label>
-            ${inOther ? `<span class="sp-badge other" title="Al marcarlo aquí se moverá desde el otro panel">${otherLbl}</span>` : ''}
+            ${inOther ? `<span class="sp-badge other" title="Al marcarlo aquí se moverá desde su pestaña actual">${escapeHtml(otherLbl)}</span>` : ''}
           `;
           listBox.appendChild(row);
         });
@@ -6294,16 +6503,25 @@
       const owners = {};
       ['left', 'right'].forEach(side => {
         const sp = (sidePanels && sidePanels[side]) || {};
-        if (sp.enabled && Array.isArray(sp.widgets)) {
-          sp.widgets.forEach(wid => {
-            if (!owners[wid]) owners[wid] = side;
-          });
+        if (sp.enabled) {
+          sidePanelTabs(sp).forEach(tab => tab.widgets.forEach(wid => {
+            if (!owners[wid]) owners[wid] = `${side === 'left' ? 'Izquierdo' : 'Derecho'} · ${tab.name}`;
+          }));
         }
       });
       document.querySelectorAll('#tab-widgets .card[data-wcard]').forEach(card => {
         const wid = card.getAttribute('data-wcard');
         const headLeft = card.querySelector(':scope > .card-title .card-head-left');
         if (!headLeft) return;
+        const owned = !!owners[wid];
+        const surface = card.querySelector('.widget-surface-controls');
+        if (surface) surface.hidden = owned;
+        const opacityIds = {clock:'w_clock_op',notes:'w_notes_op',todo_list:'w_todo_op',battery:'w_bat_op',
+          system_monitor:'w_sys_op',quick_access:'w_qa_op',pwa_apps:'w_pwa_op',stopwatch:'w_stopwatch_transparency',world_clock:'w_world_clock_transparency',weather:'w_weather_transparency'};
+        [opacityIds[wid],wid === 'notes' ? 'w_notes_style' : null].filter(Boolean).forEach(id => {
+          const row = document.getElementById(id)?.closest('.setting-row');
+          if (row) row.style.display = owned ? 'none' : '';
+        });
         let badge = headLeft.querySelector('.w-sidepanel-badge');
         if (owners[wid]) {
           if (!badge) {
@@ -6311,7 +6529,7 @@
             badge.className = 'sp-badge w-sidepanel-badge';
             headLeft.appendChild(badge);
           }
-          badge.textContent = owners[wid] === 'left' ? 'En Panel Izquierdo' : 'En Panel Derecho';
+          badge.textContent = owners[wid];
         } else if (badge) {
           badge.remove();
         }
@@ -6330,6 +6548,12 @@
         el.classList.toggle('selected', el.getAttribute('data-mode') === mode);
       });
       updateWidget('quick_access', {mode: mode});
+    }
+
+    function requestedSettingsCard(section) {
+      const side = /^side-panel-(left|right)$/.exec(section)?.[1];
+      return side ? [...document.querySelectorAll('.card[data-spcard]')].find(card => card.dataset.spcard === side)
+        : [...document.querySelectorAll('.card[data-wcard]')].find(card => card.dataset.wcard === section);
     }
 
     function updateBgColor(hex) {
@@ -6649,13 +6873,15 @@
 
     async function renameDockItem(idx) {
       const items = (currentConfig && currentConfig.items) ? currentConfig.items : [];
-      const cur = items[idx] ? (items[idx].name || '') : '';
+      const item = items[idx];
+      if (!item) return;
+      const cur = item.name || '';
       const next = prompt('Nuevo nombre de la carpeta:', cur);
       if (!next || !next.trim()) return;
       const res = await fetch('/api/rename_item', {
         method: 'POST',
         headers: {'Content-Type': 'application/json'},
-        body: JSON.stringify({index: idx, name: next.trim()})
+        body: JSON.stringify({item_id: item.id, index: idx, name: next.trim()})
       });
       const updated = await res.json();
       if (updated.items) {

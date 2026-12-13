@@ -10,7 +10,10 @@ import math
 import time
 import tkinter as tk
 from ctypes import wintypes
-from PIL import Image, ImageDraw
+from functools import lru_cache
+from PIL import Image, ImageDraw, ImageChops
+from config import side_panel_tabs
+from widget_appearance import paint_surface
 
 from window_utils import (
     set_tool_window,
@@ -19,9 +22,12 @@ from window_utils import (
     release_layered_surface,
     alpha_rounded_rect,
     alpha_line,
+    settings_gear_icon,
     resolve_styled_font,
     get_screen_metrics,
     is_hwnd_behind,
+    set_window_clip,
+    set_native_blur,
 )
 
 user32 = ctypes.windll.user32
@@ -41,6 +47,9 @@ SW_SHOWNOACTIVATE = 4
 
 PANEL_WIDGET_IDS = (
     "clock",
+    "stopwatch",
+    "world_clock",
+    "weather",
     "todo_list",
     "notes",
     "battery",
@@ -61,6 +70,29 @@ def _hex_to_rgb(hex_str, default=(56, 189, 248)):
     except Exception:
         pass
     return default
+
+
+@lru_cache(maxsize=32)
+def _header_icon(kind, size, color):
+    if kind == 'gear':
+        return settings_gear_icon(size, color)
+    scale = 3
+    image = Image.new('RGBA', (size*scale, size*scale))
+    draw = ImageDraw.Draw(image)
+    unit = size*scale/24
+    stroke = max(2, round(1.6*unit))
+
+    def line(points):
+        draw.line([(x*unit, y*unit) for x, y in points], fill=color, width=stroke, joint='curve')
+
+    if kind == 'pin':
+        line([(7, 4), (17, 4)])
+        line([(9, 4), (9, 11), (6, 15), (18, 15), (15, 11), (15, 4)])
+        line([(12, 15), (12, 21)])
+    else:
+        line([(7, 7), (17, 17)])
+        line([(7, 17), (17, 7)])
+    return image.resize((size, size), Image.Resampling.LANCZOS)
 
 
 def _make_click_through(hwnd):
@@ -227,8 +259,10 @@ class SidePanelController:
         self.config_mgr = config_mgr
         self.manager = manager
         self.on_open_settings = on_open_settings
+        self._closed = False
         self._poll_job = None
         self._relayout_jobs = {"left": None, "right": None}
+        self._wheel_bindings = {}
         self._panels = {
             side: {
                 "is_open": False,
@@ -244,6 +278,12 @@ class SidePanelController:
                 "close_rect": (0, 0, 0, 0),
                 "hover_btn": None,
                 "hover_resize": False,
+                "is_scrolling": False,
+                "scroll_rect": (0, 0, 0, 0),
+                "scroll_thumb_rect": (0, 0, 0, 0),
+                "scroll_anchor_y": 0,
+                "scroll_anchor_offset": 0,
+                "last_scroll_layout_ts": 0.0,
                 "is_resizing": False,
                 "resize_start_x": 0,
                 "resize_start_w": 0,
@@ -253,15 +293,21 @@ class SidePanelController:
                 "guide_win": None,
                 "guide_hwnd": None,
                 "guide_sig": None,
+                "guide_hovered": False,
                 "hover_enter_ts": 0.0,
+                "hover_tab": None,
+                "active_tab": None,
+                "tab_rects": [],
                 "leave_since": 0.0,
                 "scroll_y": 0,
                 "content_h": 0,
                 "body_h": 0,
-                "header_h": 42,
-                "pad_x": 12,
-                "pad_y": 10,
+                "header_h": 38,
+                "pad_x": 16,
+                "pad_y": 4,
                 "widgets_hosted": [],
+                "widget_layout": [],
+                "widget_gap": 16,
                 "act_rect": (0, 0, 0, 0),
             }
             for side in ("left", "right")
@@ -277,6 +323,46 @@ class SidePanelController:
 
     def get_assigned_side(self, widget_id):
         return self._assignments.get(widget_id)
+
+    def _tabs(self, side):
+        return side_panel_tabs(self._get_panel_cfg(side))
+
+    def _active_tab(self, side):
+        tabs = self._tabs(side)
+        current = self._panels[side]["active_tab"]
+        return next((tab for tab in tabs if tab["id"] == current), tabs[0])
+
+    def _tab_at_edge(self, side, metrics, x, y):
+        for tab, (x1,y1,x2,y2,_) in self._activation_zones(side,metrics):
+            if x1 <= x <= x2 and y1 <= y < y2:
+                return tab["id"]
+        return None
+
+    def _activation_zones(self, side, metrics):
+        cfg = self._get_panel_cfg(side)
+        tabs = self._tabs(side)
+        x1,y1,x2,y2,thickness = compute_zone_rect(metrics,side,cfg.get('act_start_pct',20),
+                                                cfg.get('act_end_pct',80),cfg.get('act_thickness_px',6))
+        height = y2-y1
+        return [(tab,(x1,y1+height*i//len(tabs),x2,y1+height*(i+1)//len(tabs),thickness))
+                for i,tab in enumerate(tabs)]
+
+    def switch_tab(self, side, tab_id):
+        st = self._panels[side]
+        tab = next((tab for tab in self._tabs(side) if tab["id"] == tab_id), None)
+        if tab is None or (st["is_open"] and self.is_panel_busy(side)):
+            return False
+        if st["active_tab"] != tab_id:
+            for wid in st["widgets_hosted"]:
+                if self.manager.widgets.is_instantiated(wid):
+                    self.manager.widgets[wid].set_panel_sleeping(True)
+            st["active_tab"] = tab_id
+            st["widgets_hosted"] = [wid for wid in tab["widgets"] if self._assignments.get(wid) == side]
+            st["scroll_y"] = 0
+            st["hover_btn"] = None
+        if st["is_open"]:
+            self._layout_open_panel(side)
+        return True
 
     def get_hosted_hwnds(self):
         out = set()
@@ -296,12 +382,14 @@ class SidePanelController:
         if CustomMenu.has_active_menu():
             return True
         st = self._panels[side]
-        if st.get("is_resizing"):
+        if st.get("is_resizing") or st.get("is_scrolling"):
             return True
         for wid in st["widgets_hosted"]:
             if not self.manager.widgets.is_instantiated(wid):
                 continue
             w = self.manager.widgets[wid]
+            if getattr(w, '_city_dragging', False):
+                return True
             if getattr(w, "_inline_editor", None) is not None or getattr(w, "_editing_note", None) is not None:
                 return True
             modal = getattr(w, "_active_modal", None)
@@ -347,17 +435,19 @@ class SidePanelController:
         else:
             cfg = self._get_panel_cfg(side)
             panel_w = max(min_w, min(max_w, int(round(float(cfg.get("panel_width", 320) or 320) * s))))
-        pad_x = max(8, int(round(12 * s)))
+        pad_x = max(10, int(round(16 * s)))
         inner_w = max(180, panel_w - pad_x * 2)
         return panel_w, inner_w, pad_x
 
     def sync_with_config(self):
         """Reconciles enabled side panels, exclusive widget ownership, guides, and open drawers."""
+        if self._closed:
+            return
         new_assign = {}
         for side in ("left", "right"):
             cfg = self._get_panel_cfg(side)
             if bool(cfg.get("enabled", False)):
-                for wid in (cfg.get("widgets") or []):
+                for wid in (wid for tab in self._tabs(side) for wid in tab["widgets"]):
                     ws = str(wid or "").strip()
                     if ws in PANEL_WIDGET_IDS and ws not in new_assign:
                         new_assign[ws] = side
@@ -371,6 +461,10 @@ class SidePanelController:
                 w = self.manager.widgets[wid]
                 if new_assign.get(wid) is None:
                     w._panel_side = None
+                    if w.top_hwnd and w._panel_clip is not None:
+                        set_window_clip(w.top_hwnd)
+                        w._panel_clip = None
+                    self._detach_wheel(w)
                     w._panel_target_w = None
                     w._panel_max_auto_h = None
                     w._panel_rect = None
@@ -398,9 +492,18 @@ class SidePanelController:
 
             panel_w, inner_w, pad_x = self._compute_inner_w(side, m)
             st["pad_x"] = pad_x
-            hosted = [wid for wid, s_owner in new_assign.items() if s_owner == side]
+            active = self._active_tab(side)
+            st["active_tab"] = active["id"]
+            hosted = [wid for wid in active["widgets"] if new_assign.get(wid) == side]
+            for wid, owner in new_assign.items():
+                if owner == side and wid not in hosted and self.manager.widgets.is_instantiated(wid):
+                    widget = self.manager.widgets[wid]
+                    widget._panel_side = side
+                    widget.set_panel_sleeping(True)
             st["widgets_hosted"] = hosted
             for wid in hosted:
+                if not self.manager.widgets.is_instantiated(wid):
+                    continue
                 w = self.manager.widgets[wid]
                 w._panel_side = side
                 w._panel_target_w = inner_w
@@ -414,8 +517,8 @@ class SidePanelController:
                 self._hide_guide(side)
             else:
                 for wid in hosted:
-                    w = self.manager.widgets[wid]
-                    w.set_panel_sleeping(True)
+                    if self.manager.widgets.is_instantiated(wid):
+                        self.manager.widgets[wid].set_panel_sleeping(True)
                 self._sync_guide(side, m)
 
         self._ensure_cursor_poll()
@@ -423,14 +526,18 @@ class SidePanelController:
     def remove_widget_from_panel(self, widget_id):
         for side in ("left", "right"):
             cfg = self._get_panel_cfg(side)
-            wlist = list(cfg.get("widgets") or [])
-            if widget_id in wlist:
-                wlist = [x for x in wlist if x != widget_id]
-                self.config_mgr.update_side_panel(side, {"widgets": wlist})
+            tabs = self._tabs(side)
+            if any(widget_id in tab["widgets"] for tab in tabs):
+                for tab in tabs:
+                    tab["widgets"] = [wid for wid in tab["widgets"] if wid != widget_id]
+                patch = {"tabs": tabs} if cfg.get("tabs") else {"widgets": tabs[0]["widgets"]}
+                self.config_mgr.update_side_panel(side, patch)
                 break
         self.manager.live_update()
 
     def _ensure_cursor_poll(self):
+        if self._closed:
+            return
         need = self.has_any_enabled() or any(self._panels[s]["is_open"] for s in ("left", "right"))
         if need and self._poll_job is None:
             self._poll_job = self.root.after(45, self._poll_cursor)
@@ -443,6 +550,8 @@ class SidePanelController:
 
     def _poll_cursor(self):
         self._poll_job = None
+        if self._closed:
+            return
         if not self.has_any_enabled() and not any(self._panels[s]["is_open"] for s in ("left", "right")):
             return
         try:
@@ -458,25 +567,37 @@ class SidePanelController:
                 cfg = self._get_panel_cfg(side)
                 if not bool(cfg.get("enabled", False)):
                     continue
-                if not st["is_open"]:
-                    if metrics is None:
-                        metrics = get_screen_metrics(point=(0, 0))
-                    ax1, ay1, ax2, ay2, _ = compute_zone_rect(
-                        metrics, side, cfg.get("act_start_pct", 20), cfg.get("act_end_pct", 80),
-                        cfg.get("act_thickness_px", 6),
-                    )
-                    st["act_rect"] = (ax1, ay1, ax2, ay2)
-                    in_act = ax1 <= px <= ax2 and ay1 <= py <= ay2
-                    if in_act and not lmb_down:
-                        if st["hover_enter_ts"] <= 0.0:
-                            st["hover_enter_ts"] = now
-                        delay_s = max(0.0, min(1.0, float(cfg.get("open_delay_ms", 120) or 0) / 1000.0))
-                        if now - st["hover_enter_ts"] >= delay_s:
-                            st["hover_enter_ts"] = 0.0
-                            self.open_panel(side, animate=True)
-                    else:
+                if metrics is None:
+                    metrics = get_screen_metrics(point=(0, 0))
+                candidate = self._tab_at_edge(side, metrics, px, py)
+                if candidate != st["hover_tab"]:
+                    st["hover_tab"] = candidate
+                    st["hover_enter_ts"] = now if candidate else 0.0
+                    self._sync_guide(side, metrics)
+                if candidate and not lmb_down and (not st["is_open"] or candidate != st["active_tab"]):
+                    if st["hover_enter_ts"] <= 0.0:
+                        st["hover_enter_ts"] = now
+                    delay_s = max(0.0, min(1.0, float(cfg.get("open_delay_ms", 120) or 0) / 1000.0))
+                    if now-st["hover_enter_ts"] >= delay_s:
+                        self.open_panel(side, animate=not st["is_open"], tab_id=candidate)
                         st["hover_enter_ts"] = 0.0
+                if not st["is_open"]:
+                    ax1, ay1, ax2, ay2, _ = compute_zone_rect(metrics,side,cfg.get('act_start_pct',20),
+                                                            cfg.get('act_end_pct',80),cfg.get('act_thickness_px',6))
+                    st['act_rect'] = (ax1,ay1,ax2,ay2)
+                    near = max(18, int(round(20*metrics.get("dpi_scale", 1.0))))
+                    guide_hovered = candidate is not None or ax1-near <= px <= ax2+near and ay1-near <= py <= ay2+near
+                    if guide_hovered != st["guide_hovered"]:
+                        st["guide_hovered"] = guide_hovered
+                        self._sync_guide(side, metrics)
                 else:
+                    if st["is_scrolling"]:
+                        if lmb_down:
+                            self._step_panel_scroll(side, py)
+                        else:
+                            self._step_panel_scroll(side, py, force=True)
+                            self._finish_panel_scroll(side)
+                        continue
                     if st["is_resizing"]:
                         st["leave_since"] = 0.0
                         if lmb_down:
@@ -507,13 +628,12 @@ class SidePanelController:
         except Exception as exc:
             print(f"[SidePanels] Cursor poll error: {exc}")
 
-        if self.has_any_enabled() or any(self._panels[s]["is_open"] for s in ("left", "right")):
-            self._poll_job = self.root.after(45, self._poll_cursor)
+        self._ensure_cursor_poll()
 
     def _sync_guide(self, side, metrics=None):
         st = self._panels[side]
         cfg = self._get_panel_cfg(side)
-        if st["is_open"] or not bool(cfg.get("enabled", False)) or not bool(cfg.get("guide_enabled", True)):
+        if self._closed or st["is_open"] or not bool(cfg.get("enabled", False)) or not bool(cfg.get("guide_enabled", True)):
             self._hide_guide(side)
             return
         op = max(0.0, min(1.0, float(cfg.get("guide_opacity", 0.45) if cfg.get("guide_opacity") is not None else 0.45)))
@@ -523,33 +643,34 @@ class SidePanelController:
 
         m = metrics or get_screen_metrics(point=(0, 0))
         s = max(1.0, float(m.get("dpi_scale", 1.0) or 1.0))
-        ax1, ay1, ax2, ay2, _ = compute_zone_rect(
-            m, side,
-            cfg.get("act_start_pct", 20),
-            cfg.get("act_end_pct", 80),
-            cfg.get("act_thickness_px", 6),
-        )
+        zones = self._activation_zones(side,m)
+        ay1, ay2 = min(rect[1] for _, rect in zones), max(rect[3] for _, rect in zones)
         gw = max(2, min(14, int(round(float(cfg.get("guide_width_px", 4) or 4) * s))))
-        gh = max(28, ay2 - ay1)
+        gh = ay2-ay1
         gx = m["mon_left"] if side == "left" else (m["mon_right"] - gw)
         gy = ay1
-        col_hex = cfg.get("guide_color", "#38bdf8") or "#38bdf8"
-        sig = (gx, gy, gw, gh, round(op, 2), col_hex, side)
+        color = cfg.get('guide_color','#38bdf8') or '#38bdf8'
+        sig = (gx, gy, gw, gh, round(op, 2), color, side, st["guide_hovered"], st["hover_tab"],
+               tuple((tab["id"],rect[1],rect[3]) for tab,rect in zones))
         if st["guide_win"] and st["guide_win"].winfo_exists() and st["guide_sig"] == sig:
             if st["guide_hwnd"]:
                 user32.SetWindowPos(st["guide_hwnd"], HWND_TOPMOST, gx, gy, gw, gh, SWP_NOACTIVATE | SWP_SHOWWINDOW)
             return
         st["guide_sig"] = sig
 
-        rgb = _hex_to_rgb(col_hex, (56, 189, 248))
-        alpha_main = max(6, int(round(240 * op)))
-        alpha_core = max(10, int(round(255 * min(1.0, op * 1.15))))
-        surf = Image.new("RGBA", (gw, gh), (0, 0, 0, 0))
+        rgb = _hex_to_rgb(color,(56,189,248))
+        normal_alpha = max(6,round((255 if st['guide_hovered'] and not st['hover_tab'] else 185)*op))
+        surf = Image.new('RGBA',(gw,gh),(*rgb,normal_alpha))
+        draw = ImageDraw.Draw(surf)
         r = max(1, gw // 2)
-        alpha_rounded_rect(surf, [0, 0, gw - 1, gh - 1], radius=r, fill=(*rgb, alpha_main))
-        if gw >= 4 and gh >= 20:
-            inset_x = 1 if side == "left" else 0
-            alpha_rounded_rect(surf, [inset_x, 4, max(inset_x + 1, gw - 2 + inset_x), gh - 5], radius=max(1, r - 1), fill=(255, 255, 255, int(alpha_core * 0.35)))
+        for tab, rect in zones:
+            if st['hover_tab'] == tab['id']:
+                draw.rectangle((0,rect[1]-gy,gw-1,rect[3]-gy-1),fill=(*rgb,round(255*op)))
+        for _,rect in zones[1:]:
+            draw.line((0,rect[1]-gy,gw-1,rect[1]-gy),fill=(*rgb,max(3,round(normal_alpha*.55))))
+        mask = Image.new('L',(gw,gh))
+        ImageDraw.Draw(mask).rounded_rectangle((0,0,gw-1,gh-1),radius=r,fill=255)
+        surf.putalpha(ImageChops.multiply(surf.getchannel('A'),mask))
 
         if not st["guide_win"] or not st["guide_win"].winfo_exists():
             win = tk.Toplevel(self.root)
@@ -578,11 +699,20 @@ class SidePanelController:
         st["guide_win"] = None
         st["guide_hwnd"] = None
 
-    def open_panel(self, side, animate=True):
+    def open_panel(self, side, animate=True, tab_id=None):
+        if self._closed:
+            return
         st = self._panels[side]
         cfg = self._get_panel_cfg(side)
         if not bool(cfg.get("enabled", False)):
             return
+        if tab_id is not None:
+            was_open = st["is_open"]
+            if not self.switch_tab(side, tab_id):
+                return
+            if was_open:
+                st["leave_since"] = 0.0
+                return
         st["is_open"] = True
         st["leave_since"] = 0.0
         self._hide_guide(side)
@@ -602,12 +732,18 @@ class SidePanelController:
     def _present_drawer(self, side, x, y, alpha=255):
         st = self._panels[side]
         hwnd = st["drawer_hwnd"]
+        cfg = self.config_mgr.data.get('side_panels', {}).get(side, {})
+        _, _, width, height = st['drawer_rect']
+        radius = st.get('drawer_radius', 20)
+        box = (-radius, 0, width-1, height) if side == 'left' else (1, 0, width+radius, height)
         if st["drawer_surf"] is None:
             if update_layered_pos_alpha(hwnd, x, y, alpha=alpha):
+                set_native_blur(hwnd, cfg.get('panel_style') == 'liquid_glass', box=box, radius=radius)
                 return
             self._render_drawer_backdrop(side, force=True, present=False)
         if update_layered_pil(hwnd, x, y, st["drawer_surf"], alpha=alpha):
             st["drawer_surf"] = None
+            set_native_blur(hwnd, cfg.get('panel_style') == 'liquid_glass', box=box, radius=radius)
 
     def _animate_sidebar(self, side, showing=True, on_done=None):
         st = self._panels[side]
@@ -673,6 +809,7 @@ class SidePanelController:
 
     def close_panel(self, side, animate=True):
         st = self._panels[side]
+        self._finish_panel_scroll(side, render=False)
         if not st["is_open"] and not st["drawer_win"]:
             return
         st["is_open"] = False
@@ -683,6 +820,15 @@ class SidePanelController:
         st["resize_dirty"] = False
         st["leave_since"] = 0.0
         self._cancel_sidebar_anim(side)
+
+        for wid, owner in self._assignments.items():
+            if owner == side and self.manager.widgets.is_instantiated(wid):
+                callback = getattr(self.manager.widgets[wid], 'on_panel_closed', None)
+                if callback:
+                    try:
+                        callback()
+                    except Exception:
+                        pass
 
         for wid in st["widgets_hosted"]:
             if self.manager.widgets.is_instantiated(wid):
@@ -722,6 +868,8 @@ class SidePanelController:
         st["drawer_sig"] = None
         st["drawer_surf"] = None
         st["drawer_rect"] = (0, 0, 0, 0)
+        st["widget_layout"] = []
+        st["scroll_rect"] = st["scroll_thumb_rect"] = (0, 0, 0, 0)
 
     def relayout_if_open(self, side):
         if not self._panels[side]["is_open"]:
@@ -742,6 +890,8 @@ class SidePanelController:
         win.overrideredirect(True)
         win.config(bg="#020304")
         hwnd = set_tool_window(win, owner_hwnd=None, layered=True, no_activate=True, owner_group=f"side_drawer:{side}")
+        border = ctypes.c_uint32(0xFFFFFFFE)
+        ctypes.windll.dwmapi.DwmSetWindowAttribute(wintypes.HWND(hwnd), 34, ctypes.byref(border), ctypes.sizeof(border))
         canvas = tk.Canvas(win, bg="#020304", highlightthickness=0, bd=0)
         canvas.pack(fill=tk.BOTH, expand=True)
 
@@ -756,8 +906,47 @@ class SidePanelController:
         st["drawer_canvas"] = canvas
         st["drawer_hwnd"] = hwnd
 
+    def _hit_scroll_track(self, side, x, y):
+        st = self._panels[side]
+        left, top, right, bottom = st["scroll_rect"]
+        return st["is_open"] and right > left and left <= x <= right and top <= y <= bottom
+
+    def _step_panel_scroll(self, side, y_root, force=False):
+        st = self._panels[side]
+        if not st["is_open"] or not st["is_scrolling"]:
+            return
+        track, thumb = st["scroll_rect"], st["scroll_thumb_rect"]
+        travel = max(1, track[3]-track[1]-(thumb[3]-thumb[1]))
+        maximum = max(0, st["content_h"]-st["body_h"])
+        offset = round(st["scroll_anchor_offset"]+(y_root-st["scroll_anchor_y"])*maximum/travel)
+        offset = max(0, min(maximum, offset))
+        now = time.monotonic()
+        if offset != st["scroll_y"] and (force or now-st["last_scroll_layout_ts"] >= .028):
+            st["scroll_y"] = offset
+            st["last_scroll_layout_ts"] = now
+            self._scroll_panel(side)
+
+    def _finish_panel_scroll(self, side, render=True):
+        st = self._panels[side]
+        if not st["is_scrolling"]:
+            return
+        st["is_scrolling"] = False
+        st["hover_btn"] = None
+        if st["drawer_canvas"]:
+            try:
+                st["drawer_canvas"].grab_release()
+                st["drawer_canvas"].config(cursor="")
+            except tk.TclError:
+                pass
+        if render and st["is_open"]:
+            self._render_drawer_backdrop(side, force=True)
+
     def _hit_resize_edge(self, side, x, y):
         st = self._panels[side]
+        if any(rect[0] <= x <= rect[2] and rect[1] <= y <= rect[3] for rect, _ in st["tab_rects"]):
+            return False
+        if self._hit_scroll_track(side, x, y):
+            return False
         for name in ("pin", "gear", "close"):
             r = st[f"{name}_rect"]
             if r[2] > r[0] and r[0] <= x <= r[2] and r[1] <= y <= r[3]:
@@ -772,15 +961,21 @@ class SidePanelController:
 
     def _on_drawer_motion(self, side, event):
         st = self._panels[side]
-        if st["is_resizing"]:
+        if st["is_resizing"] or st["is_scrolling"]:
             return
         x, y = event.x, event.y
         new_hov = None
+        for rect, tab_id in st["tab_rects"]:
+            if rect[0] <= x <= rect[2] and rect[1] <= y <= rect[3]:
+                new_hov = ("tab", tab_id)
+                break
         for name in ("pin", "gear", "close"):
             r = st[f"{name}_rect"]
             if r[2] > r[0] and r[0] <= x <= r[2] and r[1] <= y <= r[3]:
                 new_hov = name
                 break
+        if new_hov is None and self._hit_scroll_track(side, x, y):
+            new_hov = "scroll"
         new_rsz = False if new_hov else self._hit_resize_edge(side, x, y)
         if new_hov != st["hover_btn"] or new_rsz != st["hover_resize"]:
             st["hover_btn"] = new_hov
@@ -795,7 +990,7 @@ class SidePanelController:
 
     def _on_drawer_leave(self, side):
         st = self._panels[side]
-        if st["is_resizing"]:
+        if st["is_resizing"] or st["is_scrolling"]:
             return
         if st["hover_btn"] is not None or st["hover_resize"]:
             st["hover_btn"] = None
@@ -810,6 +1005,10 @@ class SidePanelController:
     def _on_drawer_click(self, side, event):
         st = self._panels[side]
         x, y = event.x, event.y
+        for rect, tab_id in st["tab_rects"]:
+            if rect[0] <= x <= rect[2] and rect[1] <= y <= rect[3]:
+                self.switch_tab(side, tab_id)
+                return
         pr = st["pin_rect"]
         if pr[2] > pr[0] and pr[0] <= x <= pr[2] and pr[1] <= y <= pr[3]:
             cur = bool(self._get_panel_cfg(side).get("pinned_open", False))
@@ -819,13 +1018,29 @@ class SidePanelController:
         gr = st["gear_rect"]
         if gr[2] > gr[0] and gr[0] <= x <= gr[2] and gr[1] <= y <= gr[3]:
             if self.on_open_settings:
-                self.on_open_settings()
+                self.on_open_settings(section=f'side-panel-{side}')
             return
         cr = st["close_rect"]
         if cr[2] > cr[0] and cr[0] <= x <= cr[2] and cr[1] <= y <= cr[3]:
             if bool(self._get_panel_cfg(side).get("pinned_open", False)):
                 self.config_mgr.update_side_panel(side, {"pinned_open": False})
             self.close_panel(side, animate=True)
+            return
+        if self._hit_scroll_track(side, x, y):
+            thumb = st["scroll_thumb_rect"]
+            track = st["scroll_rect"]
+            if not thumb[1] <= y <= thumb[3]:
+                travel = max(1, track[3]-track[1]-(thumb[3]-thumb[1]))
+                maximum = max(0, st["content_h"]-st["body_h"])
+                st["scroll_y"] = max(0, min(maximum, round((y-track[1]-(thumb[3]-thumb[1])/2)*maximum/travel)))
+                self._scroll_panel(side)
+            st["is_scrolling"] = True
+            st["hover_btn"] = "scroll"
+            st["scroll_anchor_y"] = int(event.y_root)
+            st["scroll_anchor_offset"] = st["scroll_y"]
+            st["last_scroll_layout_ts"] = 0.0
+            if st["drawer_canvas"]:
+                st["drawer_canvas"].grab_set()
             return
         if self._hit_resize_edge(side, x, y):
             self._cancel_sidebar_anim(side)
@@ -863,7 +1078,9 @@ class SidePanelController:
             self._layout_open_panel(side, animate_open=False)
 
     def _on_drawer_drag(self, side, event):
-        if self._panels[side]["is_resizing"]:
+        if self._panels[side]["is_scrolling"]:
+            self._step_panel_scroll(side, event.y_root)
+        elif self._panels[side]["is_resizing"]:
             self._step_panel_resize(side, event.x_root)
 
     def _finish_panel_resize(self, side, x_root=None):
@@ -899,6 +1116,10 @@ class SidePanelController:
             st["hover_resize"] = False
 
     def _on_drawer_release(self, side, event):
+        if self._panels[side]["is_scrolling"]:
+            self._step_panel_scroll(side, event.y_root, force=True)
+            self._finish_panel_scroll(side)
+            return
         if self._panels[side]["is_resizing"]:
             self._finish_panel_resize(side, event.x_root)
 
@@ -907,11 +1128,46 @@ class SidePanelController:
         max_scroll = max(0, st["content_h"] - st["body_h"])
         if max_scroll <= 0:
             return
-        step = -38 if event.delta > 0 else 38
+        scale = max(1, self._panels[side]["pad_x"]/16)
+        step = -round(event.delta/120*38*scale)
+        if not step:
+            return
         nxt = max(0, min(max_scroll, st["scroll_y"] + step))
         if nxt != st["scroll_y"]:
             st["scroll_y"] = nxt
-            self._layout_open_panel(side, animate_open=False)
+            self._scroll_panel(side)
+
+    def _attach_wheel(self, widget, side):
+        canvas = getattr(widget,'canvas',None)
+        if self._closed or canvas is None or not canvas.winfo_exists():
+            return
+        if side not in self._wheel_bindings:
+            tag = f"side_panel_wheel_{id(self)}_{side}"
+            command = self.root.bind_class(tag, '<MouseWheel>', lambda event: self._route_widget_wheel(side, event))
+            self._wheel_bindings[side] = (tag, command)
+        self._detach_wheel(widget)
+        canvas.bindtags((self._wheel_bindings[side][0], *canvas.bindtags()))
+
+    def _detach_wheel(self, widget):
+        canvas = getattr(widget,'canvas',None)
+        if canvas is None:
+            return
+        try:
+            if not canvas.winfo_exists():
+                return
+            tags = {tag for tag, _ in self._wheel_bindings.values()}
+            canvas.bindtags(tuple(tag for tag in canvas.bindtags() if tag not in tags))
+        except tk.TclError:
+            pass
+
+    def _route_widget_wheel(self, side, event):
+        st = self._panels[side]
+        if not st['is_open']:
+            return
+        previous = st['scroll_y']
+        self._on_drawer_wheel(side, event)
+        if st['scroll_y'] != previous:
+            return 'break'
 
     def _layout_open_panel(self, side, animate_open=False):
         st = self._panels[side]
@@ -920,12 +1176,13 @@ class SidePanelController:
         s = max(1.0, float(m.get("dpi_scale", 1.0) or 1.0))
 
         panel_w, inner_w, pad_x = self._compute_inner_w(side, m)
-        pad_y = max(10, int(round(12 * s)))
-        hdr_h = max(40, int(round(44 * s)))
-        gap = max(10, int(round(12 * s)))
+        pad_y = max(4, int(round(4 * s)))
+        hdr_h = int(round((68 if len(self._tabs(side)) > 1 else 38) * s))
+        gap = max(4, int(round(float(cfg.get('widget_gap', 8))*s)))
         st["pad_x"] = pad_x
         st["pad_y"] = pad_y
         st["header_h"] = hdr_h
+        st["widget_gap"] = gap
 
         work_l, work_t = int(m["work_left"]), int(m["work_top"])
         work_r, work_b = int(m["work_right"]), int(m["work_bottom"])
@@ -946,8 +1203,10 @@ class SidePanelController:
         measured_widgets = []
         for wid in hosted:
             w = self.manager.widgets[wid]
+            self.manager._wire_panel_callbacks(wid, w)
             w._panel_side = side
             w._panel_target_w = inner_w
+            w._panel_body_h = body_h
             w._panel_max_auto_h = todo_cap if wid == "todo_list" else None
             if wid == "notes":
                 w._panel_fill_h = body_h if len(hosted) == 1 else None
@@ -965,6 +1224,7 @@ class SidePanelController:
                         w._redraw_now()
             finally:
                 w._in_panel_layout = False
+            self._attach_wheel(w, side)
             measured_widgets.append((w, inner_w, max(int(48 * s), int(getattr(w, "win_h", 120) or 120))))
 
         for index, (widget, width, height) in enumerate(measured_widgets):
@@ -983,6 +1243,7 @@ class SidePanelController:
             measured_widgets[index] = (widget, width, widget.win_h)
 
         stack_h = sum(wh for _, _, wh in measured_widgets) + gap * max(0, len(measured_widgets) - 1)
+        st["widget_layout"] = measured_widgets
         st["content_h"] = stack_h
         max_scroll = max(0, stack_h - body_h)
         st["scroll_y"] = max(0, min(max_scroll, st["scroll_y"]))
@@ -995,21 +1256,41 @@ class SidePanelController:
         win.update_idletasks()
         self._render_drawer_backdrop(side, force=True, present=not animate_open)
 
-        # Pass 2: position every widget cleanly top-to-bottom within the vertical sidebar
+        visible_widgets = self._position_panel_widgets(side)
+
+        if animate_open:
+            self._animate_sidebar(side, showing=True, on_done=lambda: self._apply_panel_z_order(side, visible_widgets))
+            self._apply_panel_z_order(side, visible_widgets)
+        else:
+            self._apply_panel_z_order(side, visible_widgets)
+
+    def _position_panel_widgets(self, side):
+        st = self._panels[side]
+        drawer_x, drawer_y, _, drawer_h = st["drawer_rect"]
+        pad_x = st["pad_x"]
+        body_top = drawer_y+st["header_h"]+st["pad_y"]
+        body_bot = drawer_y+drawer_h-st["pad_y"]
+        gap = st["widget_gap"]
+        max_scroll = max(0, st["content_h"]-st["body_h"])
+        measured_widgets = st["widget_layout"]
         cur_y = body_top - st["scroll_y"]
         visible_widgets = []
         for w, ww, wh in measured_widgets:
             wy1 = cur_y
             wy2 = cur_y + wh
             cur_y += wh + gap
-            fits_v = (wy1 >= body_top - 4) and (wy2 <= body_bot + 4)
-            if not fits_v and max_scroll > 0:
+            clip_top, clip_bottom = max(0, body_top-wy1), min(wh, body_bot-wy1)
+            if clip_bottom <= clip_top:
                 w.set_panel_sleeping(True)
                 continue
             prev_rect = w._panel_rect
             new_rect = (drawer_x + pad_x, wy1, ww)
             w._panel_rect = new_rect
             w.set_panel_sleeping(False)
+            clip = (0, clip_top, w.win_w, clip_bottom) if clip_top > 0 or clip_bottom < wh else None
+            if w.top_hwnd and clip != w._panel_clip:
+                if set_window_clip(w.top_hwnd, clip):
+                    w._panel_clip = clip
             if w.window and w.window.winfo_exists():
                 w._in_panel_layout = True
                 try:
@@ -1027,11 +1308,14 @@ class SidePanelController:
                     w._in_panel_layout = False
             visible_widgets.append(w)
 
-        if animate_open:
-            self._animate_sidebar(side, showing=True, on_done=lambda: self._apply_panel_z_order(side, visible_widgets))
-            self._apply_panel_z_order(side, visible_widgets)
-        else:
-            self._apply_panel_z_order(side, visible_widgets)
+        return visible_widgets
+
+    def _scroll_panel(self, side):
+        if not self._panels[side]["widget_layout"]:
+            self._layout_open_panel(side)
+            return
+        self._render_drawer_backdrop(side, force=True)
+        self._apply_panel_z_order(side, self._position_panel_widgets(side))
 
     def _render_drawer_backdrop(self, side, force=False, present=True):
         st = self._panels[side]
@@ -1050,6 +1334,8 @@ class SidePanelController:
         op = max(0.20, min(1.0, float(cfg.get("panel_opacity", 0.90) or 0.90)))
         bg_alpha = max(24, int(round(255 * op)))
         pinned = bool(cfg.get("pinned_open", False))
+        tabs = self._tabs(side)
+        active_tab = self._active_tab(side)
         accent_rgb = _hex_to_rgb(cfg.get("guide_color", "#38bdf8"), (56, 189, 248))
         count = len(st["widgets_hosted"])
         max_scroll = max(0, st["content_h"] - st["body_h"])
@@ -1058,22 +1344,15 @@ class SidePanelController:
         sig = (
             dx, dy, dw, dh, p_style, bg_alpha, pinned, accent_rgb,
             st["hover_btn"], bool(st["hover_resize"]), bool(st["is_resizing"]),
-            count, st["scroll_y"], max_scroll, side,
+            count, st["scroll_y"], max_scroll, side, active_tab["id"], cfg.get('panel_color',''),
+            tuple((tab["id"], tab["name"], tab["color"]) for tab in tabs),
         )
         if not force and st["drawer_sig"] == sig:
             return
         st["drawer_sig"] = sig
 
-        presets = {
-            "cristal": ((14, 18, 28, bg_alpha), (255, 255, 255, 52), 1),
-            "neon": ((9, 13, 24, bg_alpha), (*accent_rgb, 215), 2),
-            "minimal": ((16, 18, 24, max(18, int(bg_alpha * 0.72))), (255, 255, 255, 28), 1),
-            "oled": ((4, 5, 8, bg_alpha), (*accent_rgb, 165), 1),
-            "acrilico": ((15, 23, 42, bg_alpha), (147, 197, 253, 105), 1),
-            "editorial": ((24, 22, 20, bg_alpha), (212, 175, 55, 155), 1),
-        }
-        fill_rgba, outline_rgba, bw = presets.get(p_style, presets["cristal"])
-        rad = max(10, int(round((12 if p_style == "editorial" else 16) * s)))
+        rad = max(12, int(round(20*s)))
+        st['drawer_radius'] = rad
 
         surf = Image.new("RGBA", (dw, dh), (0, 0, 0, 0))
         d = ImageDraw.Draw(surf, "RGBA")
@@ -1082,33 +1361,18 @@ class SidePanelController:
         d.rectangle(hit_strip, fill=(0, 0, 0, 3))
         # Full-height vertical sidebar: flush flat against outer monitor edge, rounded on inner edge
         box_rect = [-rad, 0, dw - 2, dh - 1] if side == "left" else [1, 0, dw - 1 + rad, dh - 1]
-        if p_style == "neon":
-            d.rounded_rectangle(box_rect, radius=rad, outline=(*accent_rgb, 68), width=4)
-        d.rounded_rectangle(box_rect, radius=rad, fill=fill_rgba, outline=outline_rgba, width=bw)
-        inner_edge_x = (dw - 2) if side == "left" else 1
-        edge_col = (*accent_rgb, 235) if active_rsz else (*accent_rgb, 70 if p_style != "neon" else 150)
-        d.line([(inner_edge_x, rad), (inner_edge_x, max(rad + 1, dh - rad))], fill=edge_col, width=2 if active_rsz else 1)
+        color = cfg.get('panel_color', '')
+        panel_rgb = tuple(round(c*.55) for c in _hex_to_rgb(color)) if color else None
+        paint_surface(surf, box_rect, rad, p_style, bg_alpha, color=panel_rgb, panel=True)
 
         # Header content
         hdr_h = st["header_h"]
         pad_x = st["pad_x"]
-        cy_h = hdr_h // 2 + 2
-        dot_r = max(3, int(round(3.5 * s)))
-        d.ellipse([pad_x, cy_h - dot_r, pad_x + dot_r * 2, cy_h + dot_r], fill=(*accent_rgb, 250))
-
-        base_title = "Panel Izquierdo" if side == "left" else "Panel Derecho"
-        if st["is_resizing"]:
-            title = f"{base_title} • {int(round(dw / s))} px"
-        elif count > 0:
-            title = f"{base_title} ({count})"
-        else:
-            title = base_title
-        f_hdr = resolve_styled_font("Segoe UI", max(10, int(round(11 * s))), bold=True)
-        d.text((pad_x + dot_r * 2 + int(round(8 * s)), cy_h), title, fill=(241, 245, 249, 250), font=f_hdr, anchor="lm")
+        cy_h = int(round(19*s)) if len(tabs) > 1 else hdr_h//2
 
         # Header action buttons: [Pin] [Gear] [Close]
-        btn_s = max(20, int(round(22 * s)))
-        bgap = max(4, int(round(5 * s)))
+        btn_s = max(28, int(round(30*s)))
+        bgap = max(5, int(round(6*s)))
         cx2 = dw - pad_x
         cx1 = cx2 - btn_s
         by1 = cy_h - btn_s // 2
@@ -1122,63 +1386,53 @@ class SidePanelController:
         st["gear_rect"] = (gx1, by1, gx2, by2)
         st["pin_rect"] = (px1, by1, px2, by2)
 
-        # Pin button (thumbtack glyph)
-        hov_pin = st["hover_btn"] == "pin"
-        pin_fill = (*accent_rgb, 95 if pinned else 45) if (pinned or hov_pin) else (255, 255, 255, 20)
-        pin_out = (*accent_rgb, 235) if pinned else (148, 163, 184, 150 if hov_pin else 75)
-        alpha_rounded_rect(surf, [px1, by1, px2, by2], radius=int(round(6 * s)), fill=pin_fill, outline=pin_out, width=1)
-        pcx, pcy = (px1 + px2) / 2.0, (by1 + by2) / 2.0
-        pcol = (255, 255, 255, 255) if (pinned or hov_pin) else (203, 213, 225, 225)
-        d = ImageDraw.Draw(surf, "RGBA")
-        # Crisp geometric pin icon (cap + body + needle)
-        r_p = max(2.5, btn_s * 0.16)
-        d.line([(pcx - r_p, pcy - r_p * 1.1), (pcx + r_p, pcy - r_p * 1.1)], fill=pcol, width=max(1, int(round(1.6 * s))))
-        d.rectangle([pcx - r_p * 0.65, pcy - r_p * 1.1, pcx + r_p * 0.65, pcy + r_p * 0.15], fill=pcol if pinned else None, outline=pcol, width=1)
-        d.line([(pcx - r_p * 1.2, pcy + r_p * 0.15), (pcx + r_p * 1.2, pcy + r_p * 0.15)], fill=pcol, width=max(1, int(round(1.5 * s))))
-        d.line([(pcx, pcy + r_p * 0.15), (pcx, pcy + r_p * 1.45)], fill=pcol, width=max(1, int(round(1.6 * s))))
+        subtitle = f"{count} widget" if count == 1 else f"{count} widgets"
+        if len(tabs) > 1:
+            subtitle = active_tab["name"]
+        if st["is_resizing"]:
+            subtitle += f" · {int(round(dw/s))} px"
+        f_sub = resolve_styled_font("Segoe UI", max(9, int(round(10*s))))
+        available = max(24, px1-pad_x-int(round(8*s)))
+        while len(subtitle) > 1 and d.textlength(subtitle, font=f_sub) > available:
+            subtitle = subtitle[:-2].rstrip()+"…"
+        d.text((pad_x, cy_h), subtitle, fill=(148, 163, 184, 235), font=f_sub, anchor="lm")
 
-        # Gear button
-        hov_gear = st["hover_btn"] == "gear"
-        alpha_rounded_rect(
-            surf, [gx1, by1, gx2, by2], radius=int(round(6 * s)),
-            fill=(59, 130, 246, 85) if hov_gear else (255, 255, 255, 20),
-            outline=(147, 197, 253, 190) if hov_gear else (148, 163, 184, 75),
-            width=1,
-        )
-        d = ImageDraw.Draw(surf, "RGBA")
-        gcx, gcy = (gx1 + gx2) / 2.0, (by1 + by2) / 2.0
-        gr_out = max(3.5, btn_s * 0.24)
-        gr_in = max(1.5, btn_s * 0.10)
-        gcol = (255, 255, 255, 250) if hov_gear else (203, 213, 225, 225)
-        for k_t in range(6):
-            ang = k_t * (math.pi / 3.0)
-            d.line(
-                [
-                    (gcx + math.cos(ang) * (gr_out - 1.0), gcy + math.sin(ang) * (gr_out - 1.0)),
-                    (gcx + math.cos(ang) * (gr_out + 2.0), gcy + math.sin(ang) * (gr_out + 2.0)),
-                ],
-                fill=gcol, width=max(1, int(round(1.6 * s))),
-            )
-        d.ellipse([gcx - gr_out, gcy - gr_out, gcx + gr_out, gcy + gr_out], outline=gcol, width=max(1, int(round(1.5 * s))))
-        d.ellipse([gcx - gr_in, gcy - gr_in, gcx + gr_in, gcy + gr_in], fill=(16, 20, 30, 255))
+        icon_size = max(16, int(round(18*s)))
+        for name in ("pin", "gear", "close"):
+            rect = st[f"{name}_rect"]
+            hovered = st["hover_btn"] == name
+            selected = name == "pin" and pinned
+            color = (226, 232, 240, 235)
+            if hovered or selected:
+                rgb = (248, 113, 113) if name == "close" else accent_rgb
+                alpha_rounded_rect(surf, rect, radius=max(6, int(round(8*s))),
+                                   fill=(*rgb, 46 if hovered else 32))
+                color = (*rgb, 255)
+            icon = _header_icon(name, icon_size, color)
+            surf.alpha_composite(icon, (round((rect[0]+rect[2]-icon_size)/2),
+                                       round((rect[1]+rect[3]-icon_size)/2)))
 
-        # Close button
-        hov_cls = st["hover_btn"] == "close"
-        alpha_rounded_rect(
-            surf, [cx1, by1, cx2, by2], radius=int(round(6 * s)),
-            fill=(239, 68, 68, 145) if hov_cls else (255, 255, 255, 20),
-            outline=(252, 165, 165, 220) if hov_cls else (148, 163, 184, 75),
-            width=1,
-        )
-        d = ImageDraw.Draw(surf, "RGBA")
-        ccx, ccy = (cx1 + cx2) / 2.0, (by1 + by2) / 2.0
-        cr = max(3.0, btn_s * 0.20)
-        ccol = (255, 255, 255, 255) if hov_cls else (203, 213, 225, 225)
-        d.line([(ccx - cr, ccy - cr), (ccx + cr, ccy + cr)], fill=ccol, width=max(1, int(round(1.6 * s))))
-        d.line([(ccx - cr, ccy + cr), (ccx + cr, ccy - cr)], fill=ccol, width=max(1, int(round(1.6 * s))))
+        st["tab_rects"] = []
+        if len(tabs) > 1:
+            gap = max(3, round(4*s))
+            tab_w = (dw-2*pad_x-gap*(len(tabs)-1))/len(tabs)
+            font = resolve_styled_font("Segoe UI", max(9, round(9*s)), bold=True)
+            for index, tab in enumerate(tabs):
+                left = round(pad_x+index*(tab_w+gap))
+                rect = (left, round(38*s), round(left+tab_w), round(63*s))
+                selected = tab["id"] == active_tab["id"]
+                hovered = st["hover_btn"] == ("tab", tab["id"])
+                rgb = _hex_to_rgb(tab["color"])
+                alpha_rounded_rect(surf, rect, radius=max(5, round(7*s)),
+                                   fill=(*rgb, 100 if selected else (55 if hovered else 22)))
+                text = tab["name"]
+                while len(text) > 1 and d.textlength(text, font=font) > tab_w-8*s:
+                    text = text[:-2]+"…"
+                d.text(((rect[0]+rect[2])/2, (rect[1]+rect[3])/2), text,
+                       font=font, fill=(241, 245, 249, 255), anchor="mm")
+                st["tab_rects"].append((rect, tab["id"]))
 
-        alpha_line(surf, [(pad_x, hdr_h + 2), (dw - pad_x, hdr_h + 2)], fill=(255, 255, 255, 28), width=1)
-
+        st["scroll_rect"] = st["scroll_thumb_rect"] = (0, 0, 0, 0)
         if count == 0:
             f_empty = resolve_styled_font("Segoe UI", max(9, int(round(10 * s))), bold=False)
             d = ImageDraw.Draw(surf, "RGBA")
@@ -1192,10 +1446,15 @@ class SidePanelController:
             track_y1 = hdr_h + st["pad_y"]
             track_y2 = dh - st["pad_y"]
             track_h = max(20, track_y2 - track_y1)
-            thumb_h = max(24, int(track_h * (st["body_h"] / max(1, st["content_h"]))))
+            thumb_h = min(track_h, max(int(round(32*s)), int(track_h * (st["body_h"] / max(1, st["content_h"])))))
             thumb_y = track_y1 + int((track_h - thumb_h) * (st["scroll_y"] / max(1, max_scroll)))
-            sb_x = dw - 5 if side == "left" else 3
-            alpha_rounded_rect(surf, [sb_x, thumb_y, sb_x + 3, thumb_y + thumb_h], radius=2, fill=(*accent_rgb, 175))
+            sb_x = dw-pad_x+int(round(4*s)) if side == "left" else pad_x-int(round(8*s))
+            thumb_w = max(3, int(round(4*s)))
+            hit_pad = max(3, int(round(3*s)))
+            st["scroll_rect"] = (sb_x-hit_pad, track_y1, sb_x+thumb_w+hit_pad, track_y2)
+            st["scroll_thumb_rect"] = (sb_x, thumb_y, sb_x+thumb_w, thumb_y+thumb_h)
+            thumb_color = (*accent_rgb, 215) if st["hover_btn"] == "scroll" else (148, 163, 184, 110)
+            alpha_rounded_rect(surf, st["scroll_thumb_rect"], radius=max(2, thumb_w//2), fill=thumb_color)
 
         # Subtle centered vertical drag-grip pill on the inner edge for direct width resizing
         grip_h = int(round((54 if active_rsz else 40) * s))
@@ -1205,7 +1464,7 @@ class SidePanelController:
         gx1 = max(2, min(dw - grip_w - 2, grip_cx - grip_w // 2))
         gy1 = max(hdr_h + 10, grip_cy - grip_h // 2)
         gy2 = min(dh - 10, gy1 + grip_h)
-        if gy2 - gy1 >= 16:
+        if active_rsz and gy2 - gy1 >= 16:
             grip_col = (*accent_rgb, 240) if active_rsz else (203, 213, 225, 78)
             alpha_rounded_rect(surf, [gx1, gy1, gx1 + grip_w, gy2], radius=max(1, grip_w // 2), fill=grip_col)
 
@@ -1256,12 +1515,19 @@ class SidePanelController:
                 st["drawer_sig"] = None
 
     def close(self):
-        if self._poll_job:
+        if self._closed:
+            return
+        self._closed = True
+        for widget in self.manager.widgets.instantiated_values():
+            self._detach_wheel(widget)
+        for tag, command in self._wheel_bindings.values():
             try:
-                self.root.after_cancel(self._poll_job)
-            except Exception:
+                self.root.unbind_class(tag, '<MouseWheel>')
+                if command:
+                    self.root.deletecommand(command)
+            except tk.TclError:
                 pass
-            self._poll_job = None
+        self._wheel_bindings.clear()
         for side in ("left", "right"):
             if self._relayout_jobs[side]:
                 try:
@@ -1271,4 +1537,10 @@ class SidePanelController:
                 self._relayout_jobs[side] = None
             self.close_panel(side, animate=False)
             self._hide_guide(side)
+        if self._poll_job:
+            try:
+                self.root.after_cancel(self._poll_job)
+            except Exception:
+                pass
+            self._poll_job = None
         hide_zone_preview_overlay()

@@ -46,16 +46,18 @@ def main():
     root = tk.Tk()
     root.withdraw()
 
-    def open_settings():
+    def open_settings(section=None):
         try:
             import urllib.request
-            with urllib.request.urlopen('http://127.0.0.1:49222/api/open_settings', timeout=2):
+            import urllib.parse
+            query = '?'+urllib.parse.urlencode({'section':section}) if section else ''
+            with urllib.request.urlopen('http://127.0.0.1:49222/api/open_settings'+query, timeout=2):
                 return
         except Exception:
             pass
         try:
             import settings_server
-            settings_server.open_settings_ui(config_mgr, tk_root=root)
+            settings_server.open_settings_ui(config_mgr, tk_root=root, section=section)
         except Exception as exc:
             print(f'[Widgets] Error al abrir configuración: {exc}')
 

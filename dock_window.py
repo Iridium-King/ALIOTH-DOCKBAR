@@ -5523,8 +5523,12 @@ class DockWindow:
     def _rename_item(self, item):
         new_name = ask_styled_text("Cambiar Nombre", "Introduce la nueva etiqueta para este icono:", initialvalue=item.get("name", ""), parent=self.root)
         if new_name is not None and new_name.strip():
-            item["name"] = new_name.strip()
-            self.config_mgr.update_item(item["id"], {"name": new_name.strip()})
+            try:
+                self.config_mgr.rename_item(item.get('id'), new_name)
+            except (OSError, ValueError, TimeoutError) as exc:
+                messagebox.showerror('Cambiar nombre', str(exc), parent=self.root)
+                return
+            self.reload_items()
             self._render_composite_dock()
 
     def _insert_separator(self, index):
@@ -5556,10 +5560,31 @@ class DockWindow:
             self.on_open_settings()
 
     def close(self):
+        if getattr(self,'_exit_cleanup_started',False):
+            return
+        self._exit_cleanup_started = True
         self.user_wants_exit = True
+        try:
+            self._close_resources()
+        except Exception as exc:
+            print(f'[Dock] Error durante el cierre: {exc}')
+        finally:
+            try:
+                self.root.quit()
+            except Exception:
+                pass
+            try:
+                self.root.destroy()
+            except Exception:
+                pass
+
+    def _close_resources(self):
         callback = getattr(self, "on_before_close", None)
         if callback:
-            callback()
+            try:
+                callback()
+            except Exception as exc:
+                print(f'[Dock] Error al cerrar los widgets: {exc}')
         if getattr(self, "_scan_job", None):
             self.root.after_cancel(self._scan_job)
             self._scan_job = None
@@ -5638,11 +5663,3 @@ class DockWindow:
         self._clock_icon_cache = None
         self._font_cache.clear()
         self._hwnd_meta_cache.clear()
-        try:
-            self.root.quit()
-        except Exception:
-            pass
-        try:
-            self.root.destroy()
-        except Exception:
-            pass
