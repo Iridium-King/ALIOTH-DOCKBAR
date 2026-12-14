@@ -1,0 +1,21 @@
+﻿{
+    "timestamp":  "2026-12-06T23:22:43.8552356-06:00",
+    "pid":  10980,
+    "process_name":  "pythonw",
+    "seconds":  20,
+    "sweep":  true,
+    "sweep_params":  {
+                         "y":  1768,
+                         "x2":  2052,
+                         "x1":  684
+                     },
+    "logical_cpus":  8,
+    "samples":  80,
+    "cpu_pct_avg":  0.77,
+    "cpu_pct_peak":  3.65,
+    "ws_mb_avg":  28.65,
+    "ws_mb_peak":  32.05,
+    "private_mb_avg":  59.08,
+    "private_mb_peak":  62.43,
+    "gpu_pct_avg":  null
+}

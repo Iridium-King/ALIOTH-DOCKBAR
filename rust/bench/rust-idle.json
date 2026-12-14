@@ -1,0 +1,17 @@
+﻿{
+    "timestamp":  "2026-12-14T15:06:05.1235468-06:00",
+    "pid":  12164,
+    "process_name":  "alioth-dock",
+    "seconds":  20,
+    "sweep":  false,
+    "sweep_params":  null,
+    "logical_cpus":  8,
+    "samples":  80,
+    "cpu_pct_avg":  0.26,
+    "cpu_pct_peak":  4.4,
+    "ws_mb_avg":  46.88,
+    "ws_mb_peak":  47.81,
+    "private_mb_avg":  19.25,
+    "private_mb_peak":  20.04,
+    "gpu_pct_avg":  0.44
+}

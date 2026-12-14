@@ -1,0 +1,17 @@
+﻿{
+    "timestamp":  "2026-12-14T14:37:20.1753672-06:00",
+    "pid":  11080,
+    "process_name":  "pythonw",
+    "seconds":  20,
+    "sweep":  false,
+    "sweep_params":  null,
+    "logical_cpus":  8,
+    "samples":  80,
+    "cpu_pct_avg":  0.81,
+    "cpu_pct_peak":  4.9,
+    "ws_mb_avg":  26.59,
+    "ws_mb_peak":  28.56,
+    "private_mb_avg":  48,
+    "private_mb_peak":  50.69,
+    "gpu_pct_avg":  null
+}
