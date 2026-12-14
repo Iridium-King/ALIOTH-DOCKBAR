@@ -31,7 +31,10 @@ Por defecto busca `config.json` en el directorio de datos (`%LOCALAPPDATA%\Aliot
 ```
 
 - **Clic izquierdo** sobre un ítem `app`: lanza la aplicación con `ShellExecuteW`.
-- **Clic derecho** sobre el dock: cierra el prototipo (temporal).
+- **Clic izquierdo** sobre **Ajustes Dock** (`dock_settings`) o **clic derecho → Configuración de Alioth Dockbar...**: abre el modal web [settings.html](../settings.html) servido localmente (puerto `49223+`, recarga en vivo automática al guardar cambios).
+- **Clic derecho** sobre el dock: muestra menú contextual (abrir app, cambiar icono, configuración y salir).
+
+Flags opcionales de depuración/prueba: `--start-settings-server`, `--open-settings`.
 
 ## Medición de recursos
 

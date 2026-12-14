@@ -4,6 +4,7 @@ mod gfx;
 mod icons;
 mod launch;
 mod layout;
+mod settings_server;
 mod window;
 
 use alioth_core::config::Config;
@@ -45,29 +46,46 @@ impl Logger {
     }
 }
 
-fn parse_args() -> (Option<PathBuf>, i32) {
-    let mut config_path: Option<PathBuf> = None;
-    let mut y_offset: i32 = 0;
+struct CliOptions {
+    config_path: Option<PathBuf>,
+    y_offset: i32,
+    start_settings_server: bool,
+    open_settings: bool,
+}
+
+fn parse_args() -> CliOptions {
+    let mut opts = CliOptions {
+        config_path: None,
+        y_offset: 0,
+        start_settings_server: false,
+        open_settings: false,
+    };
 
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "--config" => {
                 if let Some(val) = args.next() {
-                    config_path = Some(PathBuf::from(val));
+                    opts.config_path = Some(PathBuf::from(val));
                 }
             }
             "--y-offset" => {
                 if let Some(val) = args.next() {
                     if let Ok(parsed) = val.trim().parse::<i32>() {
-                        y_offset = parsed;
+                        opts.y_offset = parsed;
                     }
                 }
+            }
+            "--start-settings-server" => {
+                opts.start_settings_server = true;
+            }
+            "--open-settings" => {
+                opts.open_settings = true;
             }
             _ => {}
         }
     }
-    (config_path, y_offset)
+    opts
 }
 
 fn resolve_config_path(cli_path: Option<PathBuf>) -> PathBuf {
@@ -107,11 +125,12 @@ fn main() {
     }
     let _com = ComGuard;
 
-    let (cli_cfg, y_offset) = parse_args();
-    let cfg_path = resolve_config_path(cli_cfg);
+    let opts = parse_args();
+    let cfg_path = resolve_config_path(opts.config_path);
     logger.log(&format!(
-        "[Config] Cargando '{}' (y_offset={y_offset})",
-        cfg_path.display()
+        "[Config] Cargando '{}' (y_offset={})",
+        cfg_path.display(),
+        opts.y_offset
     ));
 
     let cfg = match Config::load(&cfg_path) {
@@ -122,7 +141,13 @@ fn main() {
         }
     };
 
-    if let Err(e) = window::run_dock(cfg, y_offset, &mut |m| logger.log(m)) {
+    if let Err(e) = window::run_dock(
+        cfg,
+        opts.y_offset,
+        opts.start_settings_server,
+        opts.open_settings,
+        &mut |m| logger.log(m),
+    ) {
         logger.log(&format!("[Dock] Error fatal: {e}"));
     } else {
         logger.log("=== alioth-dock finalizado correctamente ===");

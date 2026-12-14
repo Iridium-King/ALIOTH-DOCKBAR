@@ -15,6 +15,7 @@ name = "alioth-dock"
 version = "0.1.0"
 dependencies = [
  "alioth-core",
+ "serde_json",
  "windows",
  "windows-numerics",
 ]

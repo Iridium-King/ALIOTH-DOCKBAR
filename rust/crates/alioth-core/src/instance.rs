@@ -1,10 +1,14 @@
 use std::ffi::c_void;
 use windows::core::{HSTRING, PCWSTR};
-use windows::Win32::Foundation::{CloseHandle, GetLastError, ERROR_ALREADY_EXISTS, HANDLE};
+use windows::Win32::Foundation::{
+    CloseHandle, GetLastError, ERROR_ALREADY_EXISTS, HANDLE, WAIT_ABANDONED, WAIT_OBJECT_0,
+};
 use windows::Win32::System::StationsAndDesktops::{
     GetThreadDesktop, GetUserObjectInformationW, UOI_NAME,
 };
-use windows::Win32::System::Threading::{CreateMutexW, GetCurrentThreadId};
+use windows::Win32::System::Threading::{
+    CreateMutexW, GetCurrentThreadId, ReleaseMutex, WaitForSingleObject,
+};
 
 /// Devuelve el nombre sanitizado del escritorio actual de Windows (equivalente a `local_state.desktop_name`).
 pub fn desktop_name() -> String {
@@ -67,6 +71,38 @@ impl Drop for InstanceMutex {
     fn drop(&mut self) {
         if !self.handle.is_invalid() {
             unsafe {
+                let _ = CloseHandle(self.handle);
+            }
+        }
+    }
+}
+
+/// Bloqueo interproceso mediante Mutex nombrado de Windows (compatible con `local_state.InterProcessLock`).
+pub struct InterProcessLock {
+    handle: HANDLE,
+}
+
+impl InterProcessLock {
+    pub fn acquire(name: &str, timeout_ms: u32) -> Result<Self, String> {
+        let h_name = HSTRING::from(name);
+        unsafe {
+            let handle = CreateMutexW(None, false, PCWSTR(h_name.as_ptr()))
+                .map_err(|e| format!("CreateMutexW('{name}') falló: {e}"))?;
+            let wait = WaitForSingleObject(handle, timeout_ms);
+            if wait != WAIT_OBJECT_0 && wait != WAIT_ABANDONED {
+                let _ = CloseHandle(handle);
+                return Err(format!("Timeout esperando el bloqueo '{name}'"));
+            }
+            Ok(Self { handle })
+        }
+    }
+}
+
+impl Drop for InterProcessLock {
+    fn drop(&mut self) {
+        if !self.handle.is_invalid() {
+            unsafe {
+                let _ = ReleaseMutex(self.handle);
                 let _ = CloseHandle(self.handle);
             }
         }

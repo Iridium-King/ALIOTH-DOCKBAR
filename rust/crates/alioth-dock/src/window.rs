@@ -1,11 +1,14 @@
 use crate::gfx::{parse_hex_color, GfxContext};
-use crate::icons::{load_dock_items, reload_bitmaps, DockItemEntry};
+use crate::icons::{load_dock_items, reload_bitmaps, sync_dock_items, DockItemEntry};
 use crate::launch::execute_item;
 use crate::layout::{ItemKind, LayoutConfig, LayoutItem, RectF, WaveAnimator};
+use crate::settings_server::{self, WM_APP_RELOAD_CONFIG};
 use alioth_core::config::Config;
 use std::collections::HashMap;
 use std::ffi::c_void;
-use std::time::Instant;
+use std::fs;
+use std::path::Path;
+use std::time::{Instant, SystemTime};
 use windows::core::{w, HSTRING, PCWSTR};
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Direct2D::Common::{D2D1_COLOR_F, D2D_RECT_F};
@@ -19,25 +22,33 @@ use windows::Win32::Graphics::DirectWrite::{
     DWRITE_WORD_WRAPPING_NO_WRAP,
 };
 use windows::Win32::Graphics::Gdi::{
-    CreateRectRgn, CreateRoundRectRgn, DeleteObject, GetMonitorInfoW, MonitorFromPoint,
-    ScreenToClient, SetWindowRgn, ValidateRect, HRGN, MONITORINFO, MONITOR_DEFAULTTOPRIMARY,
+    ClientToScreen, CreateRectRgn, CreateRoundRectRgn, DeleteObject, GetMonitorInfoW,
+    MonitorFromPoint, ScreenToClient, SetWindowRgn, ValidateRect, HRGN, MONITORINFO,
+    MONITOR_DEFAULTTOPRIMARY,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::SystemInformation::GetLocalTime;
 use windows::Win32::UI::Input::KeyboardAndMouse::{TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT};
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetCursorPos, GetMessageW,
-    GetWindowLongPtrW, LoadCursorW, PeekMessageW, PostQuitMessage, RegisterClassExW, SetTimer,
-    SetWindowLongPtrW, ShowWindow, TranslateMessage, CREATESTRUCTW, CS_HREDRAW, CS_VREDRAW,
-    GWLP_USERDATA, HICON, IDC_ARROW, PM_REMOVE, SW_SHOWNOACTIVATE, WM_CREATE, WM_DESTROY,
-    WM_LBUTTONUP, WM_MOUSEMOVE, WM_NCCREATE, WM_PAINT, WM_QUIT, WM_RBUTTONUP, WM_TIMER,
-    WNDCLASSEXW, WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
-    WS_POPUP,
+    AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu, DestroyWindow,
+    DispatchMessageW, GetCursorPos, GetMessageW, GetWindowLongPtrW, LoadCursorW, PeekMessageW,
+    PostQuitMessage, RegisterClassExW, SetForegroundWindow, SetTimer, SetWindowLongPtrW,
+    SetWindowPos, ShowWindow, TrackPopupMenu, TranslateMessage, CREATESTRUCTW, CS_HREDRAW,
+    CS_VREDRAW, GWLP_USERDATA, HICON, IDC_ARROW, MF_SEPARATOR, MF_STRING, PM_REMOVE,
+    SWP_NOACTIVATE, SWP_NOZORDER, SW_SHOWNOACTIVATE, TPM_NONOTIFY, TPM_RETURNCMD, TPM_RIGHTBUTTON,
+    WM_CREATE, WM_DESTROY, WM_LBUTTONUP, WM_MOUSEMOVE, WM_NCCREATE, WM_PAINT, WM_QUIT,
+    WM_RBUTTONUP, WM_TIMER, WNDCLASSEXW, WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP,
+    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
 };
 use windows_numerics::Vector2;
 
 const WM_MOUSELEAVE: u32 = 0x02A3;
 const TIMER_CLOCK_ID: usize = 1;
+
+const CMD_OPEN_ITEM: usize = 1001;
+const CMD_PICK_ICON: usize = 1002;
+const CMD_OPEN_SETTINGS: usize = 1003;
+const CMD_EXIT: usize = 1004;
 
 struct AppearanceStyle {
     layout_cfg: LayoutConfig,
@@ -307,16 +318,18 @@ enum RegionMode {
 
 struct WindowInputState {
     mouse_inside: bool,
+    mouse_entered: bool,
     tracking_leave: bool,
     cursor_local_x: Option<f64>,
     cursor_local_y: Option<f64>,
     pending_click: Option<(f64, f64)>,
+    pending_context_menu: Option<(f64, f64)>,
     dirty: bool,
     clock_tick: bool,
+    reload_config: bool,
 }
 
-pub fn run_dock(cfg: Config, y_offset: i32, log: &mut dyn FnMut(&str)) -> Result<(), String> {
-    let style = AppearanceStyle::from_config(&cfg);
+fn compute_window_bounds(style: &AppearanceStyle, y_offset: i32) -> (i32, i32, i32, i32) {
     let work = primary_work_area();
     let win_w = (work.right - work.left).max(400);
     let label_reserve = if style.show_labels {
@@ -330,21 +343,60 @@ pub fn run_dock(cfg: Config, y_offset: i32, log: &mut dyn FnMut(&str)) -> Result
         .ceil() as i32;
     let win_x = work.left;
     let win_y = work.bottom - win_h - y_offset;
+    (win_x, win_y, win_w, win_h)
+}
+
+fn file_mtime(path: &Path) -> Option<SystemTime> {
+    fs::metadata(path).ok()?.modified().ok()
+}
+
+pub fn run_dock(
+    mut cfg: Config,
+    y_offset: i32,
+    start_settings_server: bool,
+    open_settings_on_start: bool,
+    log: &mut dyn FnMut(&str),
+) -> Result<(), String> {
+    let mut style = AppearanceStyle::from_config(&cfg);
+    let (mut win_x, mut win_y, mut win_w, mut win_h) = compute_window_bounds(&style, y_offset);
+    let mut last_cfg_mtime = file_mtime(cfg.path());
 
     let mut input = Box::new(WindowInputState {
         mouse_inside: false,
+        mouse_entered: false,
         tracking_leave: false,
         cursor_local_x: None,
         cursor_local_y: None,
         pending_click: None,
+        pending_context_menu: None,
         dirty: true,
         clock_tick: false,
+        reload_config: false,
     });
 
     let hwnd = create_dock_window(win_x, win_y, win_w, win_h, &mut input)?;
+    let notify_hwnd = hwnd.0 as usize;
     log(&format!(
         "[Window] Ventana creada ({win_w}x{win_h} en {win_x},{win_y})"
     ));
+
+    if start_settings_server {
+        match settings_server::ensure_started(cfg.path(), notify_hwnd) {
+            Ok(srv) => log(&format!(
+                "[Settings] Servidor HTTP iniciado en http://127.0.0.1:{}/",
+                srv.port()
+            )),
+            Err(e) => log(&format!("[Settings] Error iniciando servidor HTTP: {e}")),
+        }
+    }
+    if open_settings_on_start {
+        match settings_server::open_settings_ui(cfg.path(), notify_hwnd, None, None, None) {
+            Ok(port) => log(&format!(
+                "[Settings] Panel abierto al inicio en http://127.0.0.1:{port}/"
+            )),
+            Err(e) => log(&format!("[Settings] Error abriendo panel al inicio: {e}")),
+        }
+    }
 
     let mut gfx = GfxContext::new(hwnd, win_w as u32, win_h as u32)?;
     let mut res = RenderResources::new(&gfx, &style)?;
@@ -359,9 +411,9 @@ pub fn run_dock(cfg: Config, y_offset: i32, log: &mut dyn FnMut(&str)) -> Result
     );
     log(&format!("[Items] Cargados {} elementos", items.len()));
 
-    let layout_items: Vec<LayoutItem> = items.iter().map(|it| it.layout.clone()).collect();
+    let mut layout_items: Vec<LayoutItem> = items.iter().map(|it| it.layout.clone()).collect();
     let mut animator = WaveAnimator::new(layout_items.len(), style.layout_cfg.base_icon_size);
-    let expanded_bounds =
+    let mut expanded_bounds =
         compute_expanded_region_bounds(&layout_items, &style.layout_cfg, win_w, win_h);
     let mut last_region: Option<RegionMode> = None;
 
@@ -370,7 +422,6 @@ pub fn run_dock(cfg: Config, y_offset: i32, log: &mut dyn FnMut(&str)) -> Result
         let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
     }
 
-    // Primer render inicial
     render_frame(
         hwnd,
         &mut gfx,
@@ -434,6 +485,41 @@ pub fn run_dock(cfg: Config, y_offset: i32, log: &mut dyn FnMut(&str)) -> Result
             last_tick = Instant::now();
         }
 
+        if input.mouse_entered {
+            input.mouse_entered = false;
+            let cur_mtime = file_mtime(cfg.path());
+            if cur_mtime != last_cfg_mtime {
+                input.reload_config = true;
+            }
+        }
+
+        if input.reload_config {
+            input.reload_config = false;
+            last_cfg_mtime = file_mtime(cfg.path());
+            if let Err(e) = reload_config_in_place(
+                hwnd,
+                &mut cfg,
+                y_offset,
+                &mut style,
+                &mut win_x,
+                &mut win_y,
+                &mut win_w,
+                &mut win_h,
+                &mut gfx,
+                &mut res,
+                &mut items,
+                &mut layout_items,
+                &mut animator,
+                &mut expanded_bounds,
+                &mut last_region,
+                log,
+            ) {
+                log(&format!("[Config] Error en recarga en vivo: {e}"));
+            } else {
+                input.dirty = true;
+            }
+        }
+
         if let Some((cx, cy)) = input.pending_click.take() {
             if let Some(idx) = hit_test_item(&animator.last_rects, cx, cy) {
                 let it = &items[idx];
@@ -444,9 +530,24 @@ pub fn run_dock(cfg: Config, y_offset: i32, log: &mut dyn FnMut(&str)) -> Result
                     &it.args,
                     &it.action_type,
                     it.run_as_admin,
+                    cfg.path(),
+                    notify_hwnd,
                     log,
                 );
             }
+        }
+
+        if let Some((cx, cy)) = input.pending_context_menu.take() {
+            handle_context_menu(
+                hwnd,
+                cx,
+                cy,
+                &items,
+                &animator.last_rects,
+                cfg.path(),
+                notify_hwnd,
+                log,
+            );
         }
 
         if input.clock_tick {
@@ -501,6 +602,203 @@ pub fn run_dock(cfg: Config, y_offset: i32, log: &mut dyn FnMut(&str)) -> Result
     }
 }
 
+#[allow(clippy::too_many_arguments)]
+fn reload_config_in_place(
+    hwnd: HWND,
+    cfg: &mut Config,
+    y_offset: i32,
+    style: &mut AppearanceStyle,
+    win_x: &mut i32,
+    win_y: &mut i32,
+    win_w: &mut i32,
+    win_h: &mut i32,
+    gfx: &mut GfxContext,
+    res: &mut RenderResources,
+    items: &mut Vec<DockItemEntry>,
+    layout_items: &mut Vec<LayoutItem>,
+    animator: &mut WaveAnimator,
+    expanded_bounds: &mut (i32, i32, i32, i32),
+    last_region: &mut Option<RegionMode>,
+    log: &mut dyn FnMut(&str),
+) -> Result<(), String> {
+    cfg.reload()?;
+    *style = AppearanceStyle::from_config(cfg);
+    let (nx, ny, nw, nh) = compute_window_bounds(style, y_offset);
+    let size_changed = nw != *win_w || nh != *win_h;
+    let pos_changed = nx != *win_x || ny != *win_y || size_changed;
+
+    *win_x = nx;
+    *win_y = ny;
+    *win_w = nw;
+    *win_h = nh;
+
+    if pos_changed {
+        unsafe {
+            let _ = SetWindowPos(hwnd, None, nx, ny, nw, nh, SWP_NOZORDER | SWP_NOACTIVATE);
+        }
+    }
+
+    let prev = std::mem::take(items);
+    if size_changed {
+        *gfx = GfxContext::new(hwnd, nw as u32, nh as u32)?;
+        *items = load_dock_items(
+            cfg,
+            &gfx.d2d_ctx,
+            style.layout_cfg.base_icon_size,
+            style.layout_cfg.max_zoom,
+            log,
+        );
+    } else {
+        *items = sync_dock_items(
+            cfg,
+            &gfx.d2d_ctx,
+            style.layout_cfg.base_icon_size,
+            style.layout_cfg.max_zoom,
+            prev,
+            log,
+        );
+    }
+
+    *res = RenderResources::new(gfx, style)?;
+    *layout_items = items.iter().map(|it| it.layout.clone()).collect();
+    if animator.current_sizes.len() != layout_items.len() {
+        *animator = WaveAnimator::new(layout_items.len(), style.layout_cfg.base_icon_size);
+    }
+    *expanded_bounds = compute_expanded_region_bounds(layout_items, &style.layout_cfg, nw, nh);
+    *last_region = None;
+
+    log(&format!(
+        "[Config] Recarga en vivo aplicada ({} elementos)",
+        items.len()
+    ));
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn handle_context_menu(
+    hwnd: HWND,
+    cx: f64,
+    cy: f64,
+    items: &[DockItemEntry],
+    rects: &[RectF],
+    config_path: &Path,
+    notify_hwnd: usize,
+    log: &mut dyn FnMut(&str),
+) {
+    let hit_idx = hit_test_item(rects, cx, cy);
+    let Ok(hmenu) = (unsafe { CreatePopupMenu() }) else {
+        return;
+    };
+
+    if let Some(idx) = hit_idx {
+        if let Some(it) = items.get(idx) {
+            let label_name = if it.name.is_empty() {
+                "Elemento"
+            } else {
+                it.name.as_str()
+            };
+            if it.layout.kind == ItemKind::App {
+                let txt = HSTRING::from(format!("Abrir \"{label_name}\""));
+                unsafe {
+                    let _ = AppendMenuW(hmenu, MF_STRING, CMD_OPEN_ITEM, PCWSTR(txt.as_ptr()));
+                }
+            }
+            if !it.id.is_empty() {
+                let txt = HSTRING::from(format!("Cambiar icono de \"{label_name}\"..."));
+                unsafe {
+                    let _ = AppendMenuW(hmenu, MF_STRING, CMD_PICK_ICON, PCWSTR(txt.as_ptr()));
+                }
+            }
+            if it.layout.kind == ItemKind::App || !it.id.is_empty() {
+                unsafe {
+                    let _ = AppendMenuW(hmenu, MF_SEPARATOR, 0, PCWSTR::null());
+                }
+            }
+        }
+    }
+
+    let cfg_txt = HSTRING::from("Configuración de Alioth Dockbar...");
+    let exit_txt = HSTRING::from("Salir de Alioth Dockbar (Rust)");
+    unsafe {
+        let _ = AppendMenuW(
+            hmenu,
+            MF_STRING,
+            CMD_OPEN_SETTINGS,
+            PCWSTR(cfg_txt.as_ptr()),
+        );
+        let _ = AppendMenuW(hmenu, MF_SEPARATOR, 0, PCWSTR::null());
+        let _ = AppendMenuW(hmenu, MF_STRING, CMD_EXIT, PCWSTR(exit_txt.as_ptr()));
+    }
+
+    let mut pt = POINT {
+        x: cx.round() as i32,
+        y: cy.round() as i32,
+    };
+    unsafe {
+        let _ = ClientToScreen(hwnd, &mut pt);
+        let _ = SetForegroundWindow(hwnd);
+    }
+
+    let cmd = unsafe {
+        TrackPopupMenu(
+            hmenu,
+            TPM_RIGHTBUTTON | TPM_RETURNCMD | TPM_NONOTIFY,
+            pt.x,
+            pt.y,
+            None,
+            hwnd,
+            None,
+        )
+    }
+    .0 as usize;
+
+    unsafe {
+        let _ = DestroyMenu(hmenu);
+    }
+
+    match cmd {
+        CMD_OPEN_ITEM => {
+            if let Some(it) = hit_idx.and_then(|i| items.get(i)) {
+                execute_item(
+                    it.layout.kind,
+                    &it.name,
+                    &it.target,
+                    &it.args,
+                    &it.action_type,
+                    it.run_as_admin,
+                    config_path,
+                    notify_hwnd,
+                    log,
+                );
+            }
+        }
+        CMD_PICK_ICON => {
+            if let Some(it) = hit_idx.and_then(|i| items.get(i)) {
+                if let Err(e) = settings_server::open_settings_ui(
+                    config_path,
+                    notify_hwnd,
+                    Some(&it.id),
+                    None,
+                    None,
+                ) {
+                    log(&format!("[Settings] Error abriendo selector de icono: {e}"));
+                }
+            }
+        }
+        CMD_OPEN_SETTINGS => {
+            if let Err(e) =
+                settings_server::open_settings_ui(config_path, notify_hwnd, None, None, None)
+            {
+                log(&format!("[Settings] Error abriendo configuración: {e}"));
+            }
+        }
+        CMD_EXIT => unsafe {
+            PostQuitMessage(0);
+        },
+        _ => {}
+    }
+}
+
 fn compute_expanded_region_bounds(
     layout_items: &[LayoutItem],
     cfg: &LayoutConfig,
@@ -536,7 +834,6 @@ fn render_frame(
     gfx.begin_draw();
     let ctx = &gfx.d2d_ctx;
 
-    // 1. Píldora de fondo + borde (brushes cacheados)
     let pill_r = (style.layout_cfg.corner_radius as f32)
         .min(frame.pill.height() as f32 * 0.5)
         .min(frame.pill.width() as f32 * 0.5);
@@ -581,7 +878,6 @@ fn render_frame(
         }
     }
 
-    // 2. Ítems (iconos, reloj, separadores, placeholders)
     for (i, item) in items.iter().enumerate() {
         let r = frame.item_rects[i];
         match item.layout.kind {
@@ -633,7 +929,6 @@ fn render_frame(
         }
     }
 
-    // 3. Etiqueta del ítem hover (con cache de IDWriteTextLayout)
     if style.show_labels {
         if let Some(idx) = animator.hovered_index {
             if let Some(item) = items.get(idx) {
@@ -669,7 +964,6 @@ fn render_frame(
         );
     }
 
-    // 4. Hit-test transparente en 2 estados (cero trabajo GDI por frame durante la ola)
     update_window_region_mode(
         hwnd,
         &frame.pill,
@@ -1064,6 +1358,9 @@ unsafe extern "system" fn wnd_proc(
             WM_MOUSEMOVE => {
                 let x = (lparam.0 & 0xFFFF) as i16 as f64;
                 let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as f64;
+                if !state.mouse_inside {
+                    state.mouse_entered = true;
+                }
                 state.mouse_inside = true;
                 state.cursor_local_x = Some(x);
                 state.cursor_local_y = Some(y);
@@ -1094,13 +1391,19 @@ unsafe extern "system" fn wnd_proc(
                 return LRESULT(0);
             }
             WM_RBUTTONUP => {
-                PostQuitMessage(0);
+                let x = (lparam.0 & 0xFFFF) as i16 as f64;
+                let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as f64;
+                state.pending_context_menu = Some((x, y));
                 return LRESULT(0);
             }
             WM_TIMER => {
                 if wparam.0 == TIMER_CLOCK_ID {
                     state.clock_tick = true;
                 }
+                return LRESULT(0);
+            }
+            WM_APP_RELOAD_CONFIG => {
+                state.reload_config = true;
                 return LRESULT(0);
             }
             WM_DESTROY => {

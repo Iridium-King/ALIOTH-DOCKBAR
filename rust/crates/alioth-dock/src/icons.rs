@@ -1,5 +1,6 @@
 use crate::layout::{clock_aspect, ItemKind, LayoutItem};
 use alioth_core::config::Config;
+use std::collections::HashMap;
 use std::path::Path;
 use windows::core::{HSTRING, PCWSTR};
 use windows::Win32::Foundation::GENERIC_READ;
@@ -12,6 +13,7 @@ use windows::Win32::Graphics::Imaging::{
 use windows::Win32::System::Com::{CoCreateInstance, CLSCTX_INPROC_SERVER};
 
 pub struct DockItemEntry {
+    pub id: String,
     pub layout: LayoutItem,
     pub name: String,
     pub target: String,
@@ -20,6 +22,7 @@ pub struct DockItemEntry {
     pub run_as_admin: bool,
     pub icon_scale: f64,
     pub icon_path: String,
+    pub cached_px: u32,
     pub bitmap: Option<ID2D1Bitmap1>,
 }
 
@@ -30,16 +33,33 @@ pub fn load_dock_items(
     max_zoom: f64,
     log: &mut dyn FnMut(&str),
 ) -> Vec<DockItemEntry> {
+    sync_dock_items(cfg, d2d_ctx, base_size, max_zoom, Vec::new(), log)
+}
+
+/// Recarga los ítems desde `cfg` reutilizando los bitmaps D2D existentes cuando `(icon_path, target_px)` no cambiaron.
+pub fn sync_dock_items(
+    cfg: &Config,
+    d2d_ctx: &ID2D1DeviceContext,
+    base_size: f64,
+    max_zoom: f64,
+    prev_items: Vec<DockItemEntry>,
+    log: &mut dyn FnMut(&str),
+) -> Vec<DockItemEntry> {
+    let mut reused: HashMap<(String, u32), ID2D1Bitmap1> = HashMap::new();
+    for entry in prev_items {
+        if let Some(bmp) = entry.bitmap {
+            if !entry.icon_path.is_empty() && entry.cached_px > 0 {
+                reused.insert((entry.icon_path, entry.cached_px), bmp);
+            }
+        }
+    }
+
     let clock_aspect_key = cfg.get_str("appearance", "dock_clock_aspect", "");
     let clock_style = cfg.get_str("appearance", "dock_clock_style", "cristal");
     let clock_scale = cfg.get_f64("appearance", "dock_clock_scale", 1.0);
     let resolved_clock_aspect = clock_aspect(clock_aspect_key, clock_style, clock_scale);
 
-    let wic: Option<IWICImagingFactory> =
-        unsafe { CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER) }
-            .map_err(|e| log(&format!("[WIC] Error creando WICImagingFactory: {e}")))
-            .ok();
-
+    let mut wic: Option<IWICImagingFactory> = None;
     let mut out = Vec::new();
     for raw in cfg.items() {
         let obj = match raw.as_object() {
@@ -66,6 +86,11 @@ pub fn load_dock_items(
         } else {
             1.0
         };
+        let id = obj
+            .get("id")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string();
         let name = obj
             .get("name")
             .and_then(|v| v.as_str())
@@ -101,19 +126,32 @@ pub fn load_dock_items(
             .unwrap_or("")
             .to_string();
 
+        let target_px = (base_size * max_zoom * icon_scale)
+            .round()
+            .clamp(16.0, 512.0) as u32;
+
         let bitmap =
             if kind != ItemKind::Clock && kind != ItemKind::Separator && !icon_path.is_empty() {
-                wic.as_ref().and_then(|factory| {
-                    let target_px = (base_size * max_zoom * icon_scale)
-                        .round()
-                        .clamp(16.0, 512.0) as u32;
-                    load_png_bitmap(factory, d2d_ctx, &icon_path, target_px, log)
-                })
+                if let Some(existing) = reused.get(&(icon_path.clone(), target_px)).cloned() {
+                    Some(existing)
+                } else {
+                    if wic.is_none() {
+                        wic = unsafe {
+                            CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER)
+                        }
+                        .map_err(|e| log(&format!("[WIC] Error creando WICImagingFactory: {e}")))
+                        .ok();
+                    }
+                    wic.as_ref().and_then(|factory| {
+                        load_png_bitmap(factory, d2d_ctx, &icon_path, target_px, log)
+                    })
+                }
             } else {
                 None
             };
 
         out.push(DockItemEntry {
+            id,
             layout: LayoutItem { kind, aspect },
             name,
             target,
@@ -122,6 +160,7 @@ pub fn load_dock_items(
             run_as_admin,
             icon_scale,
             icon_path,
+            cached_px: target_px,
             bitmap,
         });
     }
@@ -149,6 +188,7 @@ pub fn reload_bitmaps(
                 let target_px = (base_size * max_zoom * item.icon_scale)
                     .round()
                     .clamp(16.0, 512.0) as u32;
+                item.cached_px = target_px;
                 item.bitmap = load_png_bitmap(factory, d2d_ctx, &item.icon_path, target_px, log);
             }
         }
