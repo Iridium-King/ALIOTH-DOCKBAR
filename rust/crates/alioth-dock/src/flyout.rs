@@ -3,6 +3,7 @@ use crate::gfx::{parse_hex_rgb, GfxContext, WindowSurface};
 use crate::icons::{draw_action_vector_icon, GroupChildEntry};
 use crate::launch::open_file_location;
 use crate::layout::ItemKind;
+use crate::menu::{show_context_menu, MenuEntry};
 use crate::settings_server;
 use alioth_core::config::Config;
 use serde_json::Value;
@@ -37,14 +38,12 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetAsyncKeyState, TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu, DestroyWindow,
-    GetCursorPos, GetWindowLongPtrW, LoadCursorW, RegisterClassExW, SetForegroundWindow,
-    SetWindowLongPtrW, SetWindowPos, ShowWindow, TrackPopupMenu, CREATESTRUCTW, CS_HREDRAW,
-    CS_VREDRAW, GWLP_USERDATA, HICON, HWND_TOPMOST, IDC_ARROW, MF_SEPARATOR, MF_STRING,
-    SWP_NOACTIVATE, SWP_NOSIZE, SWP_SHOWWINDOW, SW_SHOWNOACTIVATE, TPM_NONOTIFY, TPM_RETURNCMD,
-    TPM_RIGHTBUTTON, WM_CREATE, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL,
-    WM_NCCREATE, WM_PAINT, WM_RBUTTONUP, WNDCLASSEXW, WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP,
-    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+    CreateWindowExW, DefWindowProcW, DestroyWindow, GetCursorPos, GetWindowLongPtrW, LoadCursorW,
+    RegisterClassExW, SetWindowLongPtrW, SetWindowPos, ShowWindow, CREATESTRUCTW, CS_HREDRAW,
+    CS_VREDRAW, GWLP_USERDATA, HICON, HWND_TOPMOST, IDC_ARROW, SWP_NOACTIVATE, SWP_NOSIZE,
+    SWP_SHOWWINDOW, SW_SHOWNOACTIVATE, WM_CREATE, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE,
+    WM_MOUSEWHEEL, WM_NCCREATE, WM_PAINT, WM_RBUTTONUP, WNDCLASSEXW, WS_EX_NOACTIVATE,
+    WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
 };
 use windows_numerics::{Matrix3x2, Vector2};
 
@@ -75,7 +74,7 @@ pub enum FlyoutEvent {
     None,
     LaunchChild {
         group_id: String,
-        child: GroupChildEntry,
+        child: Box<GroupChildEntry>,
         as_admin: bool,
     },
     ReloadConfig,
@@ -190,6 +189,7 @@ struct FlyoutStyle {
     label_gap: i32,
     label_width: i32,
     bg_opacity: f32,
+    liquid_glass: bool,
     anim_style: String,
     anim_speed: f64,
     show_tooltips: bool,
@@ -238,6 +238,10 @@ impl FlyoutStyle {
         let bg_opacity = cfg
             .get_f64("appearance", "folder_bg_opacity", 0.92)
             .clamp(0.0, 1.0) as f32;
+        let liquid_glass = cfg
+            .get_str("appearance", "folder_panel_style", "default")
+            .trim()
+            .eq_ignore_ascii_case("liquid_glass");
         let anim_style = cfg
             .get_str("appearance", "folder_open_animation", "despliegue")
             .trim()
@@ -271,6 +275,7 @@ impl FlyoutStyle {
             label_gap,
             label_width,
             bg_opacity,
+            liquid_glass,
             anim_style,
             anim_speed,
             show_tooltips,
@@ -559,6 +564,7 @@ impl GroupFlyout {
 
     pub fn poll_and_render(
         &mut self,
+        gfx: &GfxContext,
         config_path: &Path,
         notify_hwnd: usize,
         log: &mut dyn FnMut(&str),
@@ -618,7 +624,7 @@ impl GroupFlyout {
                     if let Some(ch) = self.children.get(idx).cloned() {
                         return Ok(FlyoutEvent::LaunchChild {
                             group_id: self.group_id.clone(),
-                            child: ch,
+                            child: Box::new(ch),
                             as_admin: false,
                         });
                     }
@@ -627,7 +633,7 @@ impl GroupFlyout {
         }
 
         if let Some((rx, ry)) = self.input.pending_rclick.take() {
-            let ev = self.show_context_menu(rx, ry, config_path, notify_hwnd, log);
+            let ev = self.show_context_menu(gfx, rx, ry, config_path, notify_hwnd, log);
             if !matches!(ev, FlyoutEvent::None) {
                 return Ok(ev);
             }
@@ -727,6 +733,7 @@ impl GroupFlyout {
 
     fn show_context_menu(
         &mut self,
+        gfx: &GfxContext,
         cx: f32,
         cy: f32,
         config_path: &Path,
@@ -734,9 +741,7 @@ impl GroupFlyout {
         log: &mut dyn FnMut(&str),
     ) -> FlyoutEvent {
         let hit_idx = self.hit_test_child(cx, cy);
-        let Ok(hmenu) = (unsafe { CreatePopupMenu() }) else {
-            return FlyoutEvent::None;
-        };
+        let mut entries: Vec<MenuEntry> = Vec::new();
 
         if let Some(ch) = hit_idx.and_then(|i| self.children.get(i)) {
             let lbl_name = if ch.name.is_empty() {
@@ -745,69 +750,50 @@ impl GroupFlyout {
                 ch.name.as_str()
             };
             let open_lbl = if ch.kind == ItemKind::Action {
-                HSTRING::from(format!("Ejecutar \"{lbl_name}\""))
+                format!("Ejecutar \"{lbl_name}\"")
             } else {
-                HSTRING::from(format!("Abrir \"{lbl_name}\""))
+                format!("Abrir \"{lbl_name}\"")
             };
-            unsafe {
-                let _ = AppendMenuW(
-                    hmenu,
-                    MF_STRING,
-                    CMD_FLY_OPEN_CHILD,
-                    PCWSTR(open_lbl.as_ptr()),
-                );
-            }
+            entries.push(MenuEntry::accent(CMD_FLY_OPEN_CHILD, open_lbl));
             if ch.kind == ItemKind::App && !ch.target.trim().is_empty() {
-                let adm = HSTRING::from("Ejecutar como administrador");
-                unsafe {
-                    let _ =
-                        AppendMenuW(hmenu, MF_STRING, CMD_FLY_ADMIN_CHILD, PCWSTR(adm.as_ptr()));
-                }
+                entries.push(MenuEntry::action(
+                    CMD_FLY_ADMIN_CHILD,
+                    "Ejecutar como administrador",
+                ));
                 let clean_t = ch.target.trim().trim_matches('"');
                 if Path::new(clean_t).exists() {
-                    let loc = HSTRING::from("Abrir ubicación del archivo");
-                    unsafe {
-                        let _ =
-                            AppendMenuW(hmenu, MF_STRING, CMD_FLY_OPEN_LOC, PCWSTR(loc.as_ptr()));
-                    }
+                    entries.push(MenuEntry::action(
+                        CMD_FLY_OPEN_LOC,
+                        "Abrir ubicación del archivo",
+                    ));
                 }
             }
-            let pick = HSTRING::from("Cambiar icono...");
-            let extr = HSTRING::from("Sacar a la Dockbar");
-            let rem = HSTRING::from("Quitar de esta carpeta");
-            unsafe {
-                let _ = AppendMenuW(hmenu, MF_SEPARATOR, 0, PCWSTR::null());
-                let _ = AppendMenuW(
-                    hmenu,
-                    MF_STRING,
-                    CMD_FLY_PICK_CHILD_ICON,
-                    PCWSTR(pick.as_ptr()),
-                );
-                let _ = AppendMenuW(
-                    hmenu,
-                    MF_STRING,
-                    CMD_FLY_EXTRACT_CHILD,
-                    PCWSTR(extr.as_ptr()),
-                );
-                let _ = AppendMenuW(hmenu, MF_STRING, CMD_FLY_REMOVE_CHILD, PCWSTR(rem.as_ptr()));
-                let _ = AppendMenuW(hmenu, MF_SEPARATOR, 0, PCWSTR::null());
-            }
+            entries.push(MenuEntry::separator());
+            entries.push(MenuEntry::action(
+                CMD_FLY_PICK_CHILD_ICON,
+                "Cambiar icono...",
+            ));
+            entries.push(MenuEntry::action(
+                CMD_FLY_EXTRACT_CHILD,
+                "Sacar a la Dockbar",
+            ));
+            entries.push(MenuEntry::danger(
+                CMD_FLY_REMOVE_CHILD,
+                "Quitar de esta carpeta",
+            ));
+            entries.push(MenuEntry::separator());
         }
 
-        let pick_grp = HSTRING::from("Cambiar icono de la carpeta...");
-        let ungrp = HSTRING::from("Desagrupar todos los elementos");
-        let close_txt = HSTRING::from("Cerrar carpeta");
-        unsafe {
-            let _ = AppendMenuW(
-                hmenu,
-                MF_STRING,
-                CMD_FLY_PICK_GROUP_ICON,
-                PCWSTR(pick_grp.as_ptr()),
-            );
-            let _ = AppendMenuW(hmenu, MF_STRING, CMD_FLY_UNGROUP, PCWSTR(ungrp.as_ptr()));
-            let _ = AppendMenuW(hmenu, MF_SEPARATOR, 0, PCWSTR::null());
-            let _ = AppendMenuW(hmenu, MF_STRING, CMD_FLY_CLOSE, PCWSTR(close_txt.as_ptr()));
-        }
+        entries.push(MenuEntry::action(
+            CMD_FLY_PICK_GROUP_ICON,
+            "Cambiar icono de la carpeta...",
+        ));
+        entries.push(MenuEntry::action(
+            CMD_FLY_UNGROUP,
+            "Desagrupar todos los elementos",
+        ));
+        entries.push(MenuEntry::separator());
+        entries.push(MenuEntry::action(CMD_FLY_CLOSE, "Cerrar carpeta"));
 
         let mut pt = POINT {
             x: cx.round() as i32,
@@ -816,23 +802,9 @@ impl GroupFlyout {
         self.menu_open = true;
         unsafe {
             let _ = ClientToScreen(self.hwnd, &mut pt);
-            let _ = SetForegroundWindow(self.hwnd);
         }
-        let cmd = unsafe {
-            TrackPopupMenu(
-                hmenu,
-                TPM_RIGHTBUTTON | TPM_RETURNCMD | TPM_NONOTIFY,
-                pt.x,
-                pt.y,
-                None,
-                self.hwnd,
-                None,
-            )
-        }
-        .0 as usize;
-        unsafe {
-            let _ = DestroyMenu(hmenu);
-        }
+        let cmd =
+            show_context_menu(gfx, self.hwnd, pt, &entries, self.style.bg_opacity).unwrap_or(0);
         self.menu_open = false;
         self.mouse_was_released = false;
         self.esc_was_released = false;
@@ -843,7 +815,7 @@ impl GroupFlyout {
                 if let Some(ch) = hit_idx.and_then(|i| self.children.get(i)).cloned() {
                     return FlyoutEvent::LaunchChild {
                         group_id: self.group_id.clone(),
-                        child: ch,
+                        child: Box::new(ch),
                         as_admin: false,
                     };
                 }
@@ -852,7 +824,7 @@ impl GroupFlyout {
                 if let Some(ch) = hit_idx.and_then(|i| self.children.get(i)).cloned() {
                     return FlyoutEvent::LaunchChild {
                         group_id: self.group_id.clone(),
-                        child: ch,
+                        child: Box::new(ch),
                         as_admin: true,
                     };
                 }
@@ -1121,8 +1093,32 @@ impl GroupFlyout {
             ctx.FillRoundedRectangle(&card_rr, &self.res.card_grad_brush);
         }
 
-        // Borde cristalino sutil (y pulso luminoso en "pulso_borde")
-        let border_a = ((48.0 * (0.3 + 0.7 * self.style.bg_opacity) * alpha_mult) as u8).max(8);
+        // Borde cristalino sutil (y pulso luminoso en "pulso_borde", más reflejo especular en "liquid_glass")
+        if self.style.liquid_glass {
+            let rim_a =
+                ((110.0 * (0.25 + 0.75 * self.style.bg_opacity) * alpha_mult) as u8).max(16);
+            set_rgba(brush, 255, 255, 255, rim_a);
+            unsafe {
+                ctx.DrawLine(
+                    Vector2 {
+                        x: card_rect.left + CARD_R,
+                        y: card_rect.top + 1.5,
+                    },
+                    Vector2 {
+                        x: card_rect.right - CARD_R,
+                        y: card_rect.top + 1.5,
+                    },
+                    brush,
+                    1.6,
+                    None,
+                );
+            }
+        }
+        let border_a = if self.style.liquid_glass {
+            ((86.0 * (0.3 + 0.7 * self.style.bg_opacity) * alpha_mult) as u8).max(14)
+        } else {
+            ((48.0 * (0.3 + 0.7 * self.style.bg_opacity) * alpha_mult) as u8).max(8)
+        };
         set_rgba(brush, 255, 255, 255, border_a);
         unsafe {
             ctx.DrawRoundedRectangle(&card_rr, brush, 1.0, None);
@@ -1660,23 +1656,46 @@ fn build_flyout_resources(
     }
     .map_err(|e| format!("CreateSolidColorBrush(flyout): {e}"))?;
 
-    let card_alpha = style.bg_opacity.max(0.02);
+    let card_alpha = if style.liquid_glass {
+        (style.bg_opacity * 0.76).max(0.02)
+    } else {
+        style.bg_opacity.max(0.02)
+    };
+    let (r0, g0, b0, r1, g1, b1) = if style.liquid_glass {
+        (
+            68.0 / 255.0,
+            92.0 / 255.0,
+            128.0 / 255.0,
+            22.0 / 255.0,
+            30.0 / 255.0,
+            46.0 / 255.0,
+        )
+    } else {
+        (
+            34.0 / 255.0,
+            39.0 / 255.0,
+            53.0 / 255.0,
+            16.0 / 255.0,
+            19.0 / 255.0,
+            27.0 / 255.0,
+        )
+    };
     let stops = [
         D2D1_GRADIENT_STOP {
             position: 0.0,
             color: D2D1_COLOR_F {
-                r: 34.0 / 255.0,
-                g: 39.0 / 255.0,
-                b: 53.0 / 255.0,
+                r: r0,
+                g: g0,
+                b: b0,
                 a: card_alpha,
             },
         },
         D2D1_GRADIENT_STOP {
             position: 1.0,
             color: D2D1_COLOR_F {
-                r: 16.0 / 255.0,
-                g: 19.0 / 255.0,
-                b: 27.0 / 255.0,
+                r: r1,
+                g: g1,
+                b: b1,
                 a: card_alpha,
             },
         },

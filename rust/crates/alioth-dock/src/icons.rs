@@ -1,10 +1,12 @@
 use crate::effects::set_rgba;
-use crate::gfx::parse_hex_rgb;
+use crate::gfx::{compute_alpha_trim_ratio, load_bitmap_from_bgra_ctx, parse_hex_rgb};
+use crate::icon_extract;
 use crate::layout::{clock_aspect, ItemKind, LayoutItem};
 use alioth_core::config::Config;
+use alioth_core::paths::{app_dir, data_dir, resource_dir};
 use std::collections::HashMap;
 use std::f64::consts::PI;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 use windows::core::{HSTRING, PCWSTR};
 use windows::Win32::Foundation::GENERIC_READ;
@@ -34,6 +36,7 @@ pub struct GroupChildEntry {
     pub action_type: String,
     pub run_as_admin: bool,
     pub icon_scale: f64,
+    pub trim_scale: f32,
     pub icon_path: String,
     pub cached_px: u32,
     pub bitmap: Option<ID2D1Bitmap1>,
@@ -48,10 +51,16 @@ pub struct DockItemEntry {
     pub action_type: String,
     pub run_as_admin: bool,
     pub icon_scale: f64,
+    pub normalize_icon: bool,
+    pub trim_scale: f32,
     pub icon_path: String,
     pub cached_px: u32,
     pub bitmap: Option<ID2D1Bitmap1>,
     pub children: Vec<GroupChildEntry>,
+    pub is_dynamic: bool,
+    pub hwnd_raw: isize,
+    pub aumid: String,
+    pub dyn_key: String,
 }
 
 #[derive(Clone, Copy)]
@@ -126,21 +135,22 @@ pub fn sync_dock_items(
     prev_items: Vec<DockItemEntry>,
     log: &mut dyn FnMut(&str),
 ) -> Vec<DockItemEntry> {
-    let mut reused: HashMap<(String, u32), ID2D1Bitmap1> = HashMap::new();
+    let mut reused: HashMap<(String, u32), (ID2D1Bitmap1, f32)> = HashMap::new();
     for entry in prev_items {
         if let Some(bmp) = entry.bitmap {
             if !entry.icon_path.is_empty() && entry.cached_px > 0 {
-                reused.insert((entry.icon_path, entry.cached_px), bmp);
+                reused.insert((entry.icon_path, entry.cached_px), (bmp, entry.trim_scale));
             }
         }
         for ch in entry.children {
             if let Some(bmp) = ch.bitmap {
                 if !ch.icon_path.is_empty() && ch.cached_px > 0 {
-                    reused.insert((ch.icon_path, ch.cached_px), bmp);
+                    reused.insert((ch.icon_path, ch.cached_px), (bmp, ch.trim_scale));
                 }
             }
         }
     }
+    let cache_dir = app_dir().join("cache").join("icons");
 
     let folder_icon_px = (cfg
         .get_f64("appearance", "folder_icon_size", 56.0)
@@ -215,21 +225,34 @@ pub fn sync_dock_items(
             .and_then(|v| v.as_f64())
             .unwrap_or(1.0)
             .clamp(0.5, 2.0);
-        let icon_path = obj
+        let normalize_icon = obj
+            .get("normalize_icon")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+        let mut icon_path = obj
             .get("icon_path")
             .and_then(|v| v.as_str())
             .unwrap_or("")
             .to_string();
 
+        if kind == ItemKind::App
+            && !target.trim().is_empty()
+            && resolve_icon_file(&icon_path).is_none()
+        {
+            if let Some(ext) = icon_extract::extract_icon_to_png(&target, &args, &cache_dir, 128) {
+                icon_path = ext.to_string_lossy().into_owned();
+            }
+        }
+
         let target_px = (base_size * max_zoom * icon_scale)
             .round()
             .clamp(16.0, 512.0) as u32;
 
-        let bitmap =
+        let (bitmap, trim_scale) =
             if kind != ItemKind::Clock && kind != ItemKind::Separator && !icon_path.is_empty() {
                 resolve_or_load_bitmap(&reused, &mut wic, d2d_ctx, &icon_path, target_px, log)
             } else {
-                None
+                (None, 1.0)
             };
 
         let mut children = Vec::new();
@@ -252,11 +275,31 @@ pub fn sync_dock_items(
                         "action" => ItemKind::Action,
                         _ => ItemKind::App,
                     };
-                    let c_icon_path = cobj
+                    let c_target = cobj
+                        .get("target")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("")
+                        .to_string();
+                    let c_args = cobj
+                        .get("args")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("")
+                        .to_string();
+                    let mut c_icon_path = cobj
                         .get("icon_path")
                         .and_then(|v| v.as_str())
                         .unwrap_or("")
                         .to_string();
+                    if c_kind == ItemKind::App
+                        && !c_target.trim().is_empty()
+                        && resolve_icon_file(&c_icon_path).is_none()
+                    {
+                        if let Some(ext) =
+                            icon_extract::extract_icon_to_png(&c_target, &c_args, &cache_dir, 128)
+                        {
+                            c_icon_path = ext.to_string_lossy().into_owned();
+                        }
+                    }
                     let c_scale = cobj
                         .get("icon_scale")
                         .and_then(|v| v.as_f64())
@@ -265,10 +308,10 @@ pub fn sync_dock_items(
                     let c_px = ((f64::from(folder_icon_px)) * c_scale)
                         .round()
                         .clamp(24.0, 256.0) as u32;
-                    let c_bmp = if !c_icon_path.is_empty() {
+                    let (c_bmp, c_trim) = if !c_icon_path.is_empty() {
                         resolve_or_load_bitmap(&reused, &mut wic, d2d_ctx, &c_icon_path, c_px, log)
                     } else {
-                        None
+                        (None, 1.0)
                     };
                     children.push(GroupChildEntry {
                         id: cobj
@@ -282,16 +325,8 @@ pub fn sync_dock_items(
                             .and_then(|v| v.as_str())
                             .unwrap_or("")
                             .to_string(),
-                        target: cobj
-                            .get("target")
-                            .and_then(|v| v.as_str())
-                            .unwrap_or("")
-                            .to_string(),
-                        args: cobj
-                            .get("args")
-                            .and_then(|v| v.as_str())
-                            .unwrap_or("")
-                            .to_string(),
+                        target: c_target,
+                        args: c_args,
                         action_type: cobj
                             .get("action_type")
                             .and_then(|v| v.as_str())
@@ -302,6 +337,7 @@ pub fn sync_dock_items(
                             .and_then(|v| v.as_bool())
                             .unwrap_or(false),
                         icon_scale: c_scale,
+                        trim_scale: c_trim,
                         icon_path: c_icon_path,
                         cached_px: c_px,
                         bitmap: c_bmp,
@@ -319,33 +355,41 @@ pub fn sync_dock_items(
             action_type,
             run_as_admin,
             icon_scale,
+            normalize_icon,
+            trim_scale,
             icon_path,
             cached_px: target_px,
             bitmap,
             children,
+            is_dynamic: false,
+            hwnd_raw: 0,
+            aumid: String::new(),
+            dyn_key: String::new(),
         });
     }
     out
 }
 
 fn resolve_or_load_bitmap(
-    reused: &HashMap<(String, u32), ID2D1Bitmap1>,
+    reused: &HashMap<(String, u32), (ID2D1Bitmap1, f32)>,
     wic: &mut Option<IWICImagingFactory>,
     d2d_ctx: &ID2D1DeviceContext,
     icon_path: &str,
     target_px: u32,
     log: &mut dyn FnMut(&str),
-) -> Option<ID2D1Bitmap1> {
-    if let Some(existing) = reused.get(&(icon_path.to_string(), target_px)).cloned() {
-        return Some(existing);
+) -> (Option<ID2D1Bitmap1>, f32) {
+    if let Some((existing, trim)) = reused.get(&(icon_path.to_string(), target_px)).cloned() {
+        return (Some(existing), trim);
     }
     if wic.is_none() {
         *wic = unsafe { CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER) }
             .map_err(|e| log(&format!("[WIC] Error creando WICImagingFactory: {e}")))
             .ok();
     }
-    wic.as_ref()
-        .and_then(|factory| load_png_bitmap(factory, d2d_ctx, icon_path, target_px, log))
+    match wic.as_ref() {
+        Some(factory) => load_png_bitmap(factory, d2d_ctx, icon_path, target_px, log),
+        None => (None, 1.0),
+    }
 }
 
 pub fn reload_bitmaps(
@@ -370,19 +414,66 @@ pub fn reload_bitmaps(
                     .round()
                     .clamp(16.0, 512.0) as u32;
                 item.cached_px = target_px;
-                item.bitmap = load_png_bitmap(factory, d2d_ctx, &item.icon_path, target_px, log);
+                let (bmp, trim) =
+                    load_png_bitmap(factory, d2d_ctx, &item.icon_path, target_px, log);
+                item.bitmap = bmp;
+                item.trim_scale = trim;
             }
         }
         for ch in &mut item.children {
             ch.bitmap = None;
             if !ch.icon_path.is_empty() {
                 if let Some(factory) = wic.as_ref() {
-                    ch.bitmap =
+                    let (bmp, trim) =
                         load_png_bitmap(factory, d2d_ctx, &ch.icon_path, ch.cached_px.max(32), log);
+                    ch.bitmap = bmp;
+                    ch.trim_scale = trim;
                 }
             }
         }
     }
+}
+
+pub fn resolve_icon_file(raw: &str) -> Option<PathBuf> {
+    let clean = raw.trim().trim_matches('"');
+    if clean.is_empty() {
+        return None;
+    }
+    let direct = Path::new(clean);
+    if direct.is_file() {
+        return Some(direct.to_path_buf());
+    }
+    let rel = clean
+        .trim_start_matches(['/', '\\'])
+        .replace(['/', '\\'], std::path::MAIN_SEPARATOR_STR);
+    for base in [resource_dir(), app_dir(), data_dir()] {
+        let cand = base.join(&rel);
+        if cand.is_file() {
+            return Some(cand);
+        }
+    }
+    let norm_slash = clean.replace('\\', "/");
+    let lower = norm_slash.to_ascii_lowercase();
+    if let Some(idx) = lower.rfind("/assets/") {
+        let suffix =
+            norm_slash[idx + "/assets/".len()..].replace('/', std::path::MAIN_SEPARATOR_STR);
+        for base in [resource_dir(), app_dir(), data_dir()] {
+            let cand = base.join("assets").join(&suffix);
+            if cand.is_file() {
+                return Some(cand);
+            }
+        }
+    } else if let Some(rest) = lower.strip_prefix("assets/") {
+        let _ = rest;
+        let suffix = norm_slash["assets/".len()..].replace('/', std::path::MAIN_SEPARATOR_STR);
+        for base in [resource_dir(), app_dir(), data_dir()] {
+            let cand = base.join("assets").join(&suffix);
+            if cand.is_file() {
+                return Some(cand);
+            }
+        }
+    }
+    None
 }
 
 fn load_png_bitmap(
@@ -391,11 +482,23 @@ fn load_png_bitmap(
     path: &str,
     max_px: u32,
     log: &mut dyn FnMut(&str),
-) -> Option<ID2D1Bitmap1> {
-    if !Path::new(path).exists() {
-        return None;
-    }
-    let h_path = HSTRING::from(path);
+) -> (Option<ID2D1Bitmap1>, f32) {
+    let Some((bmp, trim)) = load_png_bitmap_inner(wic, d2d_ctx, path, max_px, log) else {
+        return (None, 1.0);
+    };
+    (Some(bmp), trim)
+}
+
+fn load_png_bitmap_inner(
+    wic: &IWICImagingFactory,
+    d2d_ctx: &ID2D1DeviceContext,
+    path: &str,
+    max_px: u32,
+    log: &mut dyn FnMut(&str),
+) -> Option<(ID2D1Bitmap1, f32)> {
+    let resolved = resolve_icon_file(path)?;
+    let resolved_str = resolved.to_string_lossy();
+    let h_path = HSTRING::from(resolved_str.as_ref());
     let decoder = unsafe {
         wic.CreateDecoderFromFilename(
             PCWSTR(h_path.as_ptr()),
@@ -404,15 +507,41 @@ fn load_png_bitmap(
             WICDecodeMetadataCacheOnDemand,
         )
     }
-    .map_err(|e| log(&format!("[WIC] No se pudo decodificar '{path}': {e}")))
+    .map_err(|e| {
+        log(&format!(
+            "[WIC] No se pudo decodificar '{resolved_str}': {e}"
+        ))
+    })
     .ok()?;
 
-    let frame = unsafe { decoder.GetFrame(0) }
-        .map_err(|e| log(&format!("[WIC] GetFrame(0) '{path}': {e}")))
-        .ok()?;
-
-    let (mut src_w, mut src_h) = (0u32, 0u32);
-    unsafe { frame.GetSize(&mut src_w, &mut src_h) }.ok()?;
+    let frame_count = unsafe { decoder.GetFrameCount() }.unwrap_or(1).max(1);
+    let mut best_frame = None;
+    let mut best_area = 0u64;
+    let mut src_w = 0u32;
+    let mut src_h = 0u32;
+    for idx in 0..frame_count {
+        if let Ok(fr) = unsafe { decoder.GetFrame(idx) } {
+            let (mut fw, mut fh) = (0u32, 0u32);
+            if unsafe { fr.GetSize(&mut fw, &mut fh) }.is_ok() && fw > 0 && fh > 0 {
+                let area = u64::from(fw) * u64::from(fh);
+                if area >= best_area {
+                    best_area = area;
+                    src_w = fw;
+                    src_h = fh;
+                    best_frame = Some(fr);
+                }
+            }
+        }
+    }
+    let frame = best_frame
+        .or_else(|| unsafe { decoder.GetFrame(0) }.ok())
+        .or_else(|| {
+            log(&format!("[WIC] GetFrame '{resolved_str}' vacío"));
+            None
+        })?;
+    if src_w == 0 || src_h == 0 {
+        unsafe { frame.GetSize(&mut src_w, &mut src_h) }.ok()?;
+    }
     if src_w == 0 || src_h == 0 {
         return None;
     }
@@ -444,11 +573,20 @@ fn load_png_bitmap(
     .map_err(|e| log(&format!("[WIC] FormatConverter '{path}': {e}")))
     .ok()?;
 
+    let stride = dst_w.saturating_mul(4);
+    let mut buf = vec![0u8; (stride as usize).saturating_mul(dst_h as usize)];
+    if unsafe { converter.CopyPixels(std::ptr::null(), stride, &mut buf) }.is_ok() {
+        let trim = compute_alpha_trim_ratio(&buf, dst_w, dst_h);
+        if let Ok(bmp) = load_bitmap_from_bgra_ctx(d2d_ctx, dst_w, dst_h, &buf) {
+            return Some((bmp, trim));
+        }
+    }
+
     let bmp = unsafe { d2d_ctx.CreateBitmapFromWicBitmap(&converter, None) }
         .map_err(|e| log(&format!("[D2D] CreateBitmapFromWicBitmap '{path}': {e}")))
         .ok()?;
 
-    Some(bmp)
+    Some((bmp, 1.0))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1086,4 +1224,26 @@ pub fn draw_group_fallback_icon(
         }
     }
     let _ = PI;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn resolve_icon_file_finds_assets_and_moved_roots() {
+        let logo_rel = "assets/logo.png";
+        let resolved = resolve_icon_file(logo_rel);
+        assert!(
+            resolved.as_ref().is_some_and(|p| p.is_file()),
+            "Debe resolver assets/logo.png desde resource_dir()"
+        );
+
+        let moved_abs = r"C:\Portable\OldDock\assets\logo.png";
+        let resolved_moved = resolve_icon_file(moved_abs);
+        assert!(
+            resolved_moved.as_ref().is_some_and(|p| p.is_file()),
+            "Debe reubicar rutas movidas que contengan /assets/"
+        );
+    }
 }

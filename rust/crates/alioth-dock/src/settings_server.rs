@@ -1,3 +1,4 @@
+use crate::icon_extract;
 use alioth_core::config::Config;
 use alioth_core::paths::{app_dir, data_dir};
 use serde_json::{json, Map, Value};
@@ -17,6 +18,10 @@ use windows::Win32::Graphics::Gdi::{
 };
 use windows::Win32::Security::Cryptography::{BCryptGenRandom, BCRYPT_USE_SYSTEM_PREFERRED_RNG};
 use windows::Win32::System::Power::{GetSystemPowerStatus, SYSTEM_POWER_STATUS};
+use windows::Win32::System::Registry::{
+    RegCloseKey, RegCreateKeyExW, RegDeleteValueW, RegSetValueExW, HKEY, HKEY_CURRENT_USER,
+    KEY_SET_VALUE, REG_OPTION_NON_VOLATILE, REG_SZ,
+};
 use windows::Win32::UI::Controls::Dialogs::{
     ChooseColorW, GetOpenFileNameW, CC_FULLOPEN, CC_RGBINIT, CHOOSECOLORW, OFN_EXPLORER,
     OFN_FILEMUSTEXIST, OFN_NOCHANGEDIR, OPENFILENAMEW,
@@ -373,7 +378,7 @@ fn handle_connection(srv: Arc<SettingsServer>, stream: TcpStream) -> std::io::Re
         Some((p, q)) => (p, q),
         None => (raw_target.as_str(), ""),
     };
-    let path = url_decode(raw_path);
+    let path = url_decode_path(raw_path);
     let qs = parse_query(raw_query);
 
     let expected_host = format!("127.0.0.1:{}", srv.port);
@@ -544,18 +549,20 @@ fn handle_get(
             send_json(stream, 200, &json!({"packs": packs}))
         }
         "/api/icon_preview" => {
-            let raw_path = resolve_preview_icon_path(&srv.config_path, qs);
+            let raw_path = resolve_preview_icon_path(srv, qs);
             if let Some(p) = raw_path.filter(|p| p.is_file()) {
                 if let Ok(bytes) = fs::read(&p) {
-                    let mime = if p
+                    let ext = p
                         .extension()
                         .and_then(|s| s.to_str())
-                        .map(|e| e.eq_ignore_ascii_case("ico"))
-                        .unwrap_or(false)
-                    {
-                        "image/x-icon"
-                    } else {
-                        "image/png"
+                        .unwrap_or("")
+                        .to_ascii_lowercase();
+                    let mime = match ext.as_str() {
+                        "ico" => "image/x-icon",
+                        "jpg" | "jpeg" => "image/jpeg",
+                        "webp" => "image/webp",
+                        "bmp" => "image/bmp",
+                        _ => "image/png",
                     };
                     return send_bytes(stream, 200, &bytes, mime, 0);
                 }
@@ -685,6 +692,8 @@ fn handle_get(
             let mime = match ext.as_str() {
                 "png" => "image/png",
                 "jpg" | "jpeg" => "image/jpeg",
+                "webp" => "image/webp",
+                "bmp" => "image/bmp",
                 "svg" => "image/svg+xml",
                 "ico" => "image/x-icon",
                 "css" => "text/css",
@@ -708,6 +717,10 @@ fn handle_post(
 ) -> std::io::Result<()> {
     match path {
         "/api/config" => {
+            let start_win_toggle = payload
+                .get("general")
+                .and_then(|g| g.get("start_with_windows"))
+                .and_then(|v| v.as_bool());
             let res = srv.mutate_config(|root| {
                 let obj = root
                     .as_object_mut()
@@ -732,6 +745,9 @@ fn handle_post(
                 }
                 Ok(())
             });
+            if let Some(en) = start_win_toggle {
+                sync_startup_registry(en);
+            }
             match res {
                 Ok(cfg) => send_json(stream, 200, &json!({"status": "ok", "config": cfg})),
                 Err(e) => send_json(stream, 500, &json!({"error": e})),
@@ -869,10 +885,14 @@ fn handle_post(
                     .and_then(|s| s.to_str())
                     .unwrap_or("Aplicación")
                     .to_string();
+                let cache_dir = app_dir().join("cache").join("icons");
+                let icon_path = icon_extract::extract_icon_to_png(&p, "", &cache_dir, 128)
+                    .map(|ip| ip.to_string_lossy().into_owned())
+                    .unwrap_or_default();
                 send_json(
                     stream,
                     200,
-                    &json!({"path": p, "name": name, "target": p, "args": "", "icon_path": ""}),
+                    &json!({"path": p, "name": name, "target": p, "args": "", "icon_path": icon_path}),
                 )
             } else {
                 send_json(stream, 200, &json!({"path": null}))
@@ -969,13 +989,17 @@ fn handle_post(
                 .and_then(|v| v.as_str())
                 .unwrap_or("Aplicación");
             let args = payload.get("args").and_then(|v| v.as_str()).unwrap_or("");
+            let cache_dir = app_dir().join("cache").join("icons");
+            let icon_path = icon_extract::extract_icon_to_png(target, args, &cache_dir, 128)
+                .map(|ip| ip.to_string_lossy().into_owned())
+                .unwrap_or_default();
             let item = json!({
                 "id": new_uuid_v4(),
                 "type": "app",
                 "name": name,
                 "target": target,
                 "args": args,
-                "icon_path": "",
+                "icon_path": icon_path,
                 "run_as_admin": false
             });
             let res = srv.mutate_config(|root| {
@@ -1083,13 +1107,15 @@ fn handle_post(
                 return send_json(stream, 400, &json!({"error": "Invalid params"}));
             };
             let cidx = payload.get("child_index").and_then(|v| v.as_u64());
-            let icon_path = payload
+            let raw_icon_path = payload
                 .get("icon_path")
                 .and_then(|v| v.as_str())
-                .unwrap_or("");
-            if icon_path.is_empty() {
+                .unwrap_or("")
+                .trim();
+            if raw_icon_path.is_empty() {
                 return send_json(stream, 400, &json!({"error": "Invalid icon_path"}));
             }
+            let icon_path = normalize_server_icon_path(srv, raw_icon_path);
             let res = srv.mutate_config(|root| {
                 let items = ensure_items_vec(root);
                 let Some(it) = items.get_mut(idx as usize).and_then(|v| v.as_object_mut()) else {
@@ -1678,10 +1704,65 @@ fn ensure_item_id(item: &mut Value) {
     }
 }
 
-fn resolve_preview_icon_path(config_path: &Path, qs: &HashMap<String, String>) -> Option<PathBuf> {
+fn is_supported_icon_ext(name: &str) -> bool {
+    Path::new(name)
+        .extension()
+        .and_then(|s| s.to_str())
+        .map(|e| e.to_ascii_lowercase())
+        .is_some_and(|e| matches!(e.as_str(), "png" | "ico" | "jpg" | "jpeg" | "webp" | "bmp"))
+}
+
+fn resolve_server_asset_path(srv: &SettingsServer, raw: &str) -> Option<PathBuf> {
+    let clean = raw.trim().trim_matches('"');
+    if clean.is_empty() {
+        return None;
+    }
+    let clean_no_qs = clean.split('?').next().unwrap_or(clean);
+    if clean_no_qs.starts_with("/assets/") {
+        let rel = url_decode_path(clean_no_qs.trim_start_matches("/assets/"))
+            .replace('/', std::path::MAIN_SEPARATOR_STR);
+        let cand = srv.resource_root.join("assets").join(rel);
+        if cand.is_file() {
+            return Some(cand);
+        }
+    }
+    let direct = Path::new(clean_no_qs);
+    if direct.is_file() {
+        return Some(direct.to_path_buf());
+    }
+    let rel = clean_no_qs
+        .trim_start_matches(['/', '\\'])
+        .replace(['/', '\\'], std::path::MAIN_SEPARATOR_STR);
+    let cand = srv.resource_root.join(&rel);
+    if cand.is_file() {
+        return Some(cand);
+    }
+    let norm = clean_no_qs.replace('\\', "/");
+    let lower = norm.to_ascii_lowercase();
+    if let Some(idx) = lower.rfind("/assets/") {
+        let suffix = norm[idx + "/assets/".len()..].replace('/', std::path::MAIN_SEPARATOR_STR);
+        let moved = srv.resource_root.join("assets").join(suffix);
+        if moved.is_file() {
+            return Some(moved);
+        }
+    }
+    crate::icons::resolve_icon_file(clean_no_qs)
+}
+
+fn normalize_server_icon_path(srv: &SettingsServer, raw: &str) -> String {
+    if let Some(resolved) = resolve_server_asset_path(srv, raw) {
+        return resolved.to_string_lossy().into_owned();
+    }
+    raw.to_string()
+}
+
+fn resolve_preview_icon_path(
+    srv: &SettingsServer,
+    qs: &HashMap<String, String>,
+) -> Option<PathBuf> {
     if let Some(idx_str) = qs.get("idx") {
         let idx: usize = idx_str.parse().ok()?;
-        let cfg = Config::load(config_path).ok()?;
+        let cfg = Config::load(&srv.config_path).ok()?;
         let items = cfg.items();
         let mut target = items.get(idx)?;
         if let Some(cidx_str) = qs.get("child_idx") {
@@ -1692,33 +1773,31 @@ fn resolve_preview_icon_path(config_path: &Path, qs: &HashMap<String, String>) -
                 .and_then(|v| v.as_array())?;
             target = children.get(cidx)?;
         }
-        let icon_path = target.get("icon_path").and_then(|v| v.as_str())?;
-        if !icon_path.is_empty() {
-            return Some(PathBuf::from(icon_path));
+        if let Some(icon_path) = target.get("icon_path").and_then(|v| v.as_str()) {
+            if let Some(p) = resolve_server_asset_path(srv, icon_path) {
+                return Some(p);
+            }
+        }
+        let tgt = target.get("target").and_then(|v| v.as_str()).unwrap_or("");
+        let args = target.get("args").and_then(|v| v.as_str()).unwrap_or("");
+        if !tgt.trim().is_empty() {
+            let cache_dir = app_dir().join("cache").join("icons");
+            return icon_extract::extract_icon_to_png(tgt, args, &cache_dir, 128);
         }
         return None;
     }
     let raw = qs.get("path")?.trim();
-    if raw.is_empty() {
+    if raw.is_empty() || !is_supported_icon_ext(raw) {
         return None;
     }
-    let p = PathBuf::from(raw);
-    let ext = p
-        .extension()
-        .and_then(|s| s.to_str())
-        .unwrap_or("")
-        .to_ascii_lowercase();
-    if matches!(ext.as_str(), "png" | "ico") {
-        Some(p)
-    } else {
-        None
-    }
+    resolve_server_asset_path(srv, raw)
 }
 
-type PackTree = Vec<(String, Vec<(String, PathBuf, u64)>)>;
+type PackTree = Vec<(String, Vec<(String, PathBuf, u64, String)>)>;
 
 fn get_icon_packs_cached(srv: &SettingsServer) -> Vec<Value> {
-    let packs_root = srv.resource_root.join("assets").join("icon_packs");
+    let assets_root = srv.resource_root.join("assets");
+    let packs_root = assets_root.join("icon_packs");
     let mut raw_tree: PackTree = Vec::new();
     let mut sig: Vec<(String, String, u64, u64)> = Vec::new();
 
@@ -1739,20 +1818,20 @@ fn get_icon_packs_cached(srv: &SettingsServer) -> Vec<Value> {
         for (pname, pdir) in pack_dirs {
             let mut entries = Vec::new();
             if let Ok(files) = fs::read_dir(&pdir) {
-                let mut pngs: Vec<(String, PathBuf)> = files
+                let mut imgs: Vec<(String, PathBuf)> = files
                     .flatten()
                     .filter_map(|f| {
                         let fp = f.path();
                         let fname = f.file_name().to_string_lossy().to_string();
-                        if fp.is_file() && fname.to_ascii_lowercase().ends_with(".png") {
+                        if fp.is_file() && is_supported_icon_ext(&fname) {
                             Some((fname, fp))
                         } else {
                             None
                         }
                     })
                     .collect();
-                pngs.sort_by(|a, b| a.0.cmp(&b.0));
-                for (fname, fp) in pngs {
+                imgs.sort_by(|a, b| a.0.cmp(&b.0));
+                for (fname, fp) in imgs {
                     let (mt, sz) = fs::metadata(&fp)
                         .map(|m| {
                             let secs = m
@@ -1765,12 +1844,55 @@ fn get_icon_packs_cached(srv: &SettingsServer) -> Vec<Value> {
                         })
                         .unwrap_or((0, 0));
                     sig.push((pname.clone(), fname.clone(), mt, sz));
-                    entries.push((fname, fp, mt));
+                    let url = format!(
+                        "/assets/icon_packs/{}/{}?v={mt}",
+                        url_encode(&pname),
+                        url_encode(&fname)
+                    );
+                    entries.push((fname, fp, mt, url));
                 }
             }
             if !entries.is_empty() {
                 raw_tree.push((pname, entries));
             }
+        }
+    }
+
+    // Incluye también PNGs e ICOs sueltos directamente en assets/ (p. ej. logo.png, app_icon.ico)
+    if let Ok(rd) = fs::read_dir(&assets_root) {
+        let mut loose: Vec<(String, PathBuf)> = rd
+            .flatten()
+            .filter_map(|f| {
+                let fp = f.path();
+                let fname = f.file_name().to_string_lossy().to_string();
+                if fp.is_file() && is_supported_icon_ext(&fname) {
+                    Some((fname, fp))
+                } else {
+                    None
+                }
+            })
+            .collect();
+        loose.sort_by(|a, b| a.0.cmp(&b.0));
+        if !loose.is_empty() {
+            let pname = "Alioth Assets".to_string();
+            let mut entries = Vec::with_capacity(loose.len());
+            for (fname, fp) in loose {
+                let (mt, sz) = fs::metadata(&fp)
+                    .map(|m| {
+                        let secs = m
+                            .modified()
+                            .ok()
+                            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                            .map(|d| d.as_secs())
+                            .unwrap_or(0);
+                        (secs, m.len())
+                    })
+                    .unwrap_or((0, 0));
+                sig.push((pname.clone(), fname.clone(), mt, sz));
+                let url = format!("/assets/{}?v={mt}", url_encode(&fname));
+                entries.push((fname, fp, mt, url));
+            }
+            raw_tree.push((pname, entries));
         }
     }
 
@@ -1785,12 +1907,7 @@ fn get_icon_packs_cached(srv: &SettingsServer) -> Vec<Value> {
     let mut packs = Vec::new();
     for (pname, entries) in raw_tree {
         let mut icons = Vec::new();
-        for (fname, fp, mtime) in entries {
-            let url = format!(
-                "/assets/icon_packs/{}/{}?v={mtime}",
-                url_encode(&pname),
-                url_encode(&fname)
-            );
+        for (fname, fp, _mtime, url) in entries {
             let hash = fs::read(&fp)
                 .map(|b| fnv1a_hex12(&b))
                 .unwrap_or_else(|_| "000000000000".to_string());
@@ -2334,18 +2451,26 @@ fn parse_query(q: &str) -> HashMap<String, String> {
             continue;
         }
         let (k, v) = pair.split_once('=').unwrap_or((pair, ""));
-        map.insert(url_decode(k), url_decode(v));
+        map.insert(url_decode_query(k), url_decode_query(v));
     }
     map
 }
 
-fn url_decode(s: &str) -> String {
+fn url_decode_path(s: &str) -> String {
+    url_decode_inner(s, false)
+}
+
+fn url_decode_query(s: &str) -> String {
+    url_decode_inner(s, true)
+}
+
+fn url_decode_inner(s: &str, plus_as_space: bool) -> String {
     let bytes = s.as_bytes();
     let mut out = Vec::with_capacity(bytes.len());
     let mut i = 0;
     while i < bytes.len() {
         match bytes[i] {
-            b'+' => {
+            b'+' if plus_as_space => {
                 out.push(b' ');
                 i += 1;
             }
@@ -2444,6 +2569,49 @@ fn send_empty(
     hdr.push_str("\r\n");
     stream.write_all(hdr.as_bytes())?;
     stream.flush()
+}
+
+pub fn sync_startup_registry(enable: bool) {
+    let subkey = HSTRING::from(r"Software\Microsoft\Windows\CurrentVersion\Run");
+    let val_name = HSTRING::from("AliothDockbarRust");
+    let mut hkey = HKEY::default();
+    let status = unsafe {
+        RegCreateKeyExW(
+            HKEY_CURRENT_USER,
+            PCWSTR(subkey.as_ptr()),
+            Some(0),
+            PCWSTR::null(),
+            REG_OPTION_NON_VOLATILE,
+            KEY_SET_VALUE,
+            None,
+            &mut hkey,
+            None,
+        )
+    };
+    if status.is_err() || hkey.is_invalid() {
+        return;
+    }
+    if enable {
+        if let Ok(exe) = std::env::current_exe() {
+            let cmd = format!("\"{}\" --autostart", exe.to_string_lossy());
+            let mut wide: Vec<u16> = cmd.encode_utf16().collect();
+            wide.push(0);
+            let bytes =
+                unsafe { std::slice::from_raw_parts(wide.as_ptr().cast::<u8>(), wide.len() * 2) };
+            let _ = unsafe {
+                RegSetValueExW(
+                    hkey,
+                    PCWSTR(val_name.as_ptr()),
+                    Some(0),
+                    REG_SZ,
+                    Some(bytes),
+                )
+            };
+        }
+    } else {
+        let _ = unsafe { RegDeleteValueW(hkey, PCWSTR(val_name.as_ptr())) };
+    }
+    let _ = unsafe { RegCloseKey(hkey) };
 }
 
 #[cfg(test)]

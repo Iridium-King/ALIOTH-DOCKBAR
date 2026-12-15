@@ -252,7 +252,6 @@ impl AutohideController {
         self.shell_hook_msg
     }
 
-    #[allow(clippy::too_many_arguments)]
     pub fn update_policy(
         &mut self,
         autohide: bool,
@@ -260,8 +259,7 @@ impl AutohideController {
         mon_rect: RECT,
         position: &str,
         trigger_thickness: i32,
-        pill_screen_x1: i32,
-        pill_screen_x2: i32,
+        pill_screen_rect: RECT,
     ) {
         self.enabled = autohide && y_offset == 0;
         if !self.enabled {
@@ -271,13 +269,7 @@ impl AutohideController {
             self.hide_edge_sensor();
             return;
         }
-        self.update_edge_geometry(
-            mon_rect,
-            position,
-            trigger_thickness,
-            pill_screen_x1,
-            pill_screen_x2,
-        );
+        self.update_edge_geometry(mon_rect, position, trigger_thickness, pill_screen_rect);
         if !self.is_revealed {
             self.sync_tucked_zorder();
         } else {
@@ -429,8 +421,7 @@ impl AutohideController {
         mon_rect: RECT,
         position: &str,
         trigger_thickness: i32,
-        pill_screen_x1: i32,
-        pill_screen_x2: i32,
+        pill_screen_rect: RECT,
     ) {
         let Some(eh) = self.edge_hwnd else {
             return;
@@ -441,28 +432,31 @@ impl AutohideController {
 
         let (x, y, w, h) = match position {
             "top" => {
-                let sx1 = (pill_screen_x1 - 24).clamp(mon_rect.left, mon_rect.right - 64);
-                let sx2 = (pill_screen_x2 + 24).clamp(sx1 + 64, mon_rect.right);
+                let sx1 = (pill_screen_rect.left - 24).clamp(mon_rect.left, mon_rect.right - 64);
+                let sx2 = (pill_screen_rect.right + 24).clamp(sx1 + 64, mon_rect.right);
                 (sx1, mon_rect.top, (sx2 - sx1).max(64), thick)
             }
-            "left" => (
-                mon_rect.left,
-                mon_rect.top + mon_h / 6,
-                thick,
-                (mon_h * 2 / 3).max(120),
-            ),
-            "right" => (
-                mon_rect.right - thick,
-                mon_rect.top + mon_h / 6,
-                thick,
-                (mon_h * 2 / 3).max(120),
-            ),
+            "left" => {
+                let sy1 = (pill_screen_rect.top - 24).clamp(mon_rect.top, mon_rect.bottom - 64);
+                let sy2 = (pill_screen_rect.bottom + 24).clamp(sy1 + 64, mon_rect.bottom);
+                (mon_rect.left, sy1, thick, (sy2 - sy1).min(mon_h).max(64))
+            }
+            "right" => {
+                let sy1 = (pill_screen_rect.top - 24).clamp(mon_rect.top, mon_rect.bottom - 64);
+                let sy2 = (pill_screen_rect.bottom + 24).clamp(sy1 + 64, mon_rect.bottom);
+                (
+                    mon_rect.right - thick,
+                    sy1,
+                    thick,
+                    (sy2 - sy1).min(mon_h).max(64),
+                )
+            }
             _ => {
                 // Evita la esquina inferior derecha de Mostrar escritorio en Windows 11.
                 let safe_right = (mon_rect.right - 20).max(mon_rect.left + 80);
-                let sx1 = (pill_screen_x1 - 24)
+                let sx1 = (pill_screen_rect.left - 24)
                     .clamp(mon_rect.left, (safe_right - 64).max(mon_rect.left));
-                let sx2 = (pill_screen_x2 + 24).clamp(sx1 + 64, safe_right);
+                let sx2 = (pill_screen_rect.right + 24).clamp(sx1 + 64, safe_right);
                 let bw = (sx2 - sx1).min(mon_w).max(64);
                 (sx1, mon_rect.bottom - thick, bw, thick)
             }

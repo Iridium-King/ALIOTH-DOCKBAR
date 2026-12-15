@@ -1,34 +1,48 @@
 use crate::autohide::{
     set_dock_topmost, AutohideController, TIMER_AUTOHIDE_WATCH_ID, WM_APP_EDGE_TRIGGER,
 };
+use crate::clock::{draw_dock_clock, is_analog_style, normalize_clock_style, ClockStyleSpec};
 use crate::effects::{
-    draw_over_icon, draw_under_icon, launch_effect_duration, EffectManager, ItemEffectPose,
-    LaunchEffectKind,
+    draw_over_icon, draw_under_icon, launch_effect_duration, set_rgba, EffectManager,
+    ItemEffectPose, LaunchEffectKind,
 };
 use crate::flyout::{
     ungroup_in_config, FlyoutEvent, GroupFlyout, TIMER_FLYOUT_WATCH_ID, TIMER_GROUP_HOVER_ID,
 };
 use crate::gfx::{parse_hex_color, parse_hex_rgb, GfxContext};
+use crate::icon_extract;
 use crate::icons::{
-    draw_action_vector_icon, draw_battery_icon, draw_group_fallback_icon, load_dock_items,
-    reload_bitmaps, sync_dock_items, BatteryCache, DockItemEntry,
+    draw_action_vector_icon, draw_battery_icon, load_dock_items, reload_bitmaps, BatteryCache,
+    DockItemEntry,
 };
 use crate::launch::{execute_item, open_file_location, shell_exec};
-use crate::layout::{ItemKind, LayoutConfig, LayoutItem, RectF, WaveAnimator};
+use crate::layout::{
+    compute_fit_scale, DockPosition, ItemKind, LayoutConfig, LayoutItem, RectF, WaveAnimator,
+};
+use crate::menu::{show_context_menu, MenuEntry};
+use crate::preview::{
+    PreviewEvent, WindowPreviewFlyout, TIMER_PREVIEW_HOVER_ID, TIMER_PREVIEW_WATCH_ID,
+};
+use crate::running_windows::{
+    activate_window, combine_pinned_and_dynamic, draw_running_indicator, match_item_windows,
+    RunningWindowsScanner,
+};
 use crate::settings_server::{
     self, WM_APP_OPEN_SETTINGS, WM_APP_PREVIEW_EFFECT, WM_APP_RELOAD_CONFIG, WM_APP_REVEAL_DOCK,
 };
 use alioth_core::config::Config;
+use alioth_core::paths::app_dir;
+use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::ffi::c_void;
 use std::fs;
 use std::path::Path;
-use std::time::{Duration, Instant, SystemTime};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use windows::core::{w, HSTRING, PCWSTR};
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Direct2D::Common::{D2D1_COLOR_F, D2D_RECT_F};
 use windows::Win32::Graphics::Direct2D::{
-    ID2D1SolidColorBrush, ID2D1StrokeStyle, D2D1_DRAW_TEXT_OPTIONS_NONE,
+    ID2D1Bitmap1, ID2D1SolidColorBrush, ID2D1StrokeStyle, D2D1_DRAW_TEXT_OPTIONS_NONE,
     D2D1_INTERPOLATION_MODE_MULTI_SAMPLE_LINEAR, D2D1_ROUNDED_RECT,
 };
 use windows::Win32::Graphics::DirectWrite::{
@@ -43,16 +57,18 @@ use windows::Win32::Graphics::Gdi::{
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::SystemInformation::GetLocalTime;
-use windows::Win32::UI::Input::KeyboardAndMouse::{TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT};
+use windows::Win32::UI::Input::KeyboardAndMouse::{
+    GetAsyncKeyState, ReleaseCapture, SetCapture, TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT,
+};
+use windows::Win32::UI::Shell::{DragAcceptFiles, DragFinish, DragQueryFileW, HDROP};
 use windows::Win32::UI::WindowsAndMessaging::{
-    AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu, DestroyWindow,
-    DispatchMessageW, GetCursorPos, GetMessageW, GetWindowLongPtrW, KillTimer, LoadCursorW,
-    PeekMessageW, PostQuitMessage, RegisterClassExW, SetForegroundWindow, SetTimer,
-    SetWindowLongPtrW, SetWindowPos, ShowWindow, TrackPopupMenu, TranslateMessage, CREATESTRUCTW,
-    CS_HREDRAW, CS_VREDRAW, GWLP_USERDATA, HICON, IDC_ARROW, MF_SEPARATOR, MF_STRING, PM_REMOVE,
-    SWP_NOACTIVATE, SWP_NOZORDER, SW_SHOWNOACTIVATE, TPM_NONOTIFY, TPM_RETURNCMD, TPM_RIGHTBUTTON,
-    WM_CREATE, WM_DESTROY, WM_LBUTTONUP, WM_MOUSEMOVE, WM_NCCREATE, WM_PAINT, WM_QUIT,
-    WM_RBUTTONUP, WM_TIMER, WNDCLASSEXW, WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP,
+    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetCursorPos, GetMessageW,
+    GetWindowLongPtrW, KillTimer, LoadCursorW, PeekMessageW, PostMessageW, PostQuitMessage,
+    RegisterClassExW, SetTimer, SetWindowLongPtrW, SetWindowPos, ShowWindow, TranslateMessage,
+    CREATESTRUCTW, CS_HREDRAW, CS_VREDRAW, GWLP_USERDATA, HICON, IDC_ARROW, PM_REMOVE,
+    SWP_NOACTIVATE, SWP_NOZORDER, SW_SHOWNOACTIVATE, WM_CAPTURECHANGED, WM_CLOSE, WM_CREATE,
+    WM_DESTROY, WM_DROPFILES, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_NCCREATE, WM_PAINT,
+    WM_QUIT, WM_RBUTTONUP, WM_TIMER, WNDCLASSEXW, WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP,
     WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
 };
 use windows_numerics::Vector2;
@@ -60,31 +76,76 @@ use windows_numerics::Vector2;
 const WM_MOUSELEAVE: u32 = 0x02A3;
 const TIMER_CLOCK_ID: usize = 1;
 const TIMER_SHOW_DESKTOP_Z_ID: usize = 5;
+const TIMER_SHELL_RESCAN_ID: usize = 8;
 
 const CMD_OPEN_ITEM: usize = 1001;
-const CMD_PICK_ICON: usize = 1002;
-const CMD_OPEN_SETTINGS: usize = 1003;
-const CMD_EXIT: usize = 1004;
-const CMD_RUN_ADMIN: usize = 1005;
-const CMD_OPEN_LOCATION: usize = 1006;
-const CMD_UNGROUP_FOLDER: usize = 1007;
+const CMD_RUN_ADMIN: usize = 1002;
+const CMD_OPEN_LOCATION: usize = 1003;
+const CMD_PICK_ICON: usize = 1004;
+const CMD_UNGROUP_FOLDER: usize = 1005;
+const CMD_REMOVE_ITEM: usize = 1006;
+const CMD_ACTIVATE_WIN: usize = 1010;
+const CMD_CLOSE_ALL_WINS: usize = 1011;
+const CMD_PIN_DYNAMIC: usize = 1012;
+const CMD_OPEN_SETTINGS: usize = 1020;
+const CMD_EXIT: usize = 1021;
+const CMD_TOGGLE_LOCKED: usize = 1022;
+const CMD_TOGGLE_OPEN_WINDOWS: usize = 1023;
+const CMD_ADD_SEPARATOR: usize = 1030;
+const CMD_ADD_CLOCK: usize = 1031;
+const CMD_ADD_BATTERY: usize = 1032;
+const CMD_POS_BOTTOM: usize = 1040;
+const CMD_POS_TOP: usize = 1041;
+const CMD_POS_LEFT: usize = 1042;
+const CMD_POS_RIGHT: usize = 1043;
+const CMD_CLK_24H: usize = 1050;
+const CMD_CLK_SECONDS: usize = 1051;
+const CMD_CLK_DATE: usize = 1052;
+const CMD_CLK_STYLE_BASE: usize = 1100;
+const CMD_BAT_STYLE_BASE: usize = 1200;
+
+const CLOCK_STYLES: &[(&str, &str)] = &[
+    ("cristal", "Cristal"),
+    ("glass_split", "Doble Columna"),
+    ("flip", "Flip Retro"),
+    ("neon", "Neón"),
+    ("minimal", "Minimal"),
+    ("pill", "Píldora"),
+    ("led", "LED Estudio"),
+    ("analog", "Analógico Oscuro"),
+    ("analog_light", "Analógico Suizo"),
+    ("analog_gold", "Analógico Dorado"),
+    ("analog_minimal", "Analógico Minimal"),
+    ("neon_ring", "Anillo Neón"),
+];
+
+const BATTERY_STYLES: &[(&str, &str)] = &[
+    ("ring", "Anillo"),
+    ("bar", "Barra"),
+    ("pill", "Píldora"),
+    ("minimal", "Minimal"),
+];
 
 struct GeneralPolicy {
-    position: String,
+    position: DockPosition,
     autohide: bool,
     autohide_delay: f64,
     edge_trigger_thickness: i32,
+    locked: bool,
+    show_open_windows: bool,
+    open_windows_position: String,
 }
 
 impl GeneralPolicy {
     fn from_config(cfg: &Config) -> Self {
-        let pos_raw = cfg
-            .get_str("general", "position", "bottom")
+        let position = DockPosition::parse(cfg.get_str("general", "position", "bottom"));
+        let ow_raw = cfg
+            .get_str("general", "open_windows_position", "right")
             .trim()
             .to_ascii_lowercase();
-        let position = match pos_raw.as_str() {
-            "top" | "bottom" | "left" | "right" => pos_raw,
-            _ => "bottom".to_string(),
+        let open_windows_position = match ow_raw.as_str() {
+            "left" | "center" | "right" => ow_raw,
+            _ => "right".to_string(),
         };
         Self {
             position,
@@ -95,6 +156,9 @@ impl GeneralPolicy {
             edge_trigger_thickness: cfg
                 .get_i64("general", "edge_trigger_thickness", 4)
                 .clamp(1, 16) as i32,
+            locked: cfg.get_bool("general", "locked", false),
+            show_open_windows: cfg.get_bool("general", "show_open_windows", false),
+            open_windows_position,
         }
     }
 }
@@ -103,10 +167,18 @@ struct AppearanceStyle {
     layout_cfg: LayoutConfig,
     edge_offset: i32,
     bg_color: D2D1_COLOR_F,
+    bg_opacity: f32,
     border_enabled: bool,
     border_color: D2D1_COLOR_F,
+    border_rgb: (u8, u8, u8),
     border_width: f32,
+    border_style: String,
     round_all_corners: bool,
+    standardize_icon_sizes: bool,
+    show_running_indicators: bool,
+    indicator_style: String,
+    indicator_color: String,
+    indicator_size: f32,
     show_labels: bool,
     label_bg: D2D1_COLOR_F,
     label_border: D2D1_COLOR_F,
@@ -116,9 +188,14 @@ struct AppearanceStyle {
     label_bold: bool,
     label_italic: bool,
     separator_color: D2D1_COLOR_F,
+    separator_rgb: (u8, u8, u8),
     separator_width: f32,
+    separator_style: String,
+    clock_style: String,
     clock_24h: bool,
-    clock_color: D2D1_COLOR_F,
+    clock_seconds: bool,
+    clock_show_date: bool,
+    clock_color_rgb: (u8, u8, u8),
     clock_font_family: String,
     clock_font_scale: f32,
     clock_font_bold: bool,
@@ -130,7 +207,7 @@ struct AppearanceStyle {
 }
 
 impl AppearanceStyle {
-    fn from_config(cfg: &Config, position: &str) -> Self {
+    fn from_config(cfg: &Config, position: DockPosition) -> Self {
         let base_icon_size = cfg.get_f64("appearance", "base_icon_size", 96.0).max(24.0);
         let max_zoom = cfg.get_f64("appearance", "max_zoom", 1.85).max(1.0);
         let wave_radius = cfg.get_f64("appearance", "wave_radius", 140.0).max(24.0);
@@ -147,14 +224,35 @@ impl AppearanceStyle {
         let edge_offset = cfg.get_i64("appearance", "edge_offset", 0).clamp(0, 120) as i32;
 
         let bg_hex = cfg.get_str("appearance", "bg_color", "#1e222d");
-        let bg_opacity = cfg.get_f64("appearance", "bg_opacity", 0.78) as f32;
+        let bg_opacity = cfg
+            .get_f64("appearance", "bg_opacity", 0.78)
+            .clamp(0.05, 1.0) as f32;
         let border_enabled = cfg.get_bool("appearance", "border_enabled", true);
         let border_hex = cfg.get_str("appearance", "border_color", "#ffffff");
-        let border_opacity = cfg.get_f64("appearance", "border_opacity", 0.24) as f32;
+        let border_opacity = cfg
+            .get_f64("appearance", "border_opacity", 0.24)
+            .clamp(0.0, 1.0) as f32;
         let border_width = cfg
             .get_f64("appearance", "border_width", 1.0)
             .clamp(1.0, 6.0) as f32;
+        let border_style = cfg
+            .get_str("appearance", "border_style", "solid")
+            .trim()
+            .to_ascii_lowercase();
         let round_all_corners = cfg.get_bool("appearance", "round_all_corners", true);
+        let standardize_icon_sizes = cfg.get_bool("appearance", "standardize_icon_sizes", false);
+
+        let show_running_indicators = cfg.get_bool("appearance", "show_running_indicators", true);
+        let indicator_style = cfg
+            .get_str("appearance", "indicator_style", "dot")
+            .trim()
+            .to_ascii_lowercase();
+        let indicator_color = cfg
+            .get_str("appearance", "indicator_color", "#60a5fa")
+            .to_string();
+        let indicator_size = cfg
+            .get_f64("appearance", "indicator_size", 4.0)
+            .clamp(3.0, 12.0) as f32;
 
         let show_labels = cfg.get_bool("appearance", "show_labels", true);
         let lbl_bg_hex = cfg.get_str("appearance", "label_bg", "#121318");
@@ -178,9 +276,19 @@ impl AppearanceStyle {
         let separator_width = cfg
             .get_f64("appearance", "separator_width", 2.0)
             .clamp(1.0, 6.0) as f32;
+        let separator_style = cfg
+            .get_str("appearance", "separator_style", "solid")
+            .trim()
+            .to_ascii_lowercase();
 
+        let clock_style =
+            normalize_clock_style(cfg.get_str("appearance", "dock_clock_style", "cristal"))
+                .to_string();
         let clock_24h = cfg.get_bool("appearance", "dock_clock_24h", true);
-        let clock_hex = cfg.get_str("appearance", "dock_clock_color", "#f8fafc");
+        let clock_seconds = cfg.get_bool("appearance", "dock_clock_seconds", false);
+        let clock_show_date = cfg.get_bool("appearance", "dock_clock_show_date", false);
+        let clock_color_rgb =
+            parse_hex_rgb(cfg.get_str("appearance", "dock_clock_color", "#f8fafc"));
         let clock_font_family = cfg
             .get_str("appearance", "dock_clock_font_family", "Segoe UI")
             .to_string();
@@ -213,14 +321,22 @@ impl AppearanceStyle {
                 bg_scale,
                 bg_tilt,
                 corner_radius,
-                top_dock: position == "top",
+                position,
             },
             edge_offset,
             bg_color: parse_hex_color(bg_hex, bg_opacity.max(0.02)),
+            bg_opacity,
             border_enabled,
             border_color: parse_hex_color(border_hex, border_opacity),
+            border_rgb: parse_hex_rgb(border_hex),
             border_width,
+            border_style,
             round_all_corners,
+            standardize_icon_sizes,
+            show_running_indicators,
+            indicator_style,
+            indicator_color,
+            indicator_size,
             show_labels,
             label_bg: parse_hex_color(lbl_bg_hex, lbl_bg_op),
             label_border: D2D1_COLOR_F {
@@ -235,9 +351,14 @@ impl AppearanceStyle {
             label_bold,
             label_italic,
             separator_color: parse_hex_color(sep_hex, sep_op),
+            separator_rgb: parse_hex_rgb(sep_hex),
             separator_width,
+            separator_style,
+            clock_style,
             clock_24h,
-            clock_color: parse_hex_color(clock_hex, 1.0),
+            clock_seconds,
+            clock_show_date,
+            clock_color_rgb,
             clock_font_family,
             clock_font_scale,
             clock_font_bold,
@@ -248,6 +369,10 @@ impl AppearanceStyle {
             effect_hi_rgb,
         }
     }
+
+    fn needs_1s_clock_timer(&self) -> bool {
+        self.clock_seconds || is_analog_style(&self.clock_style)
+    }
 }
 
 struct RenderResources {
@@ -257,17 +382,16 @@ struct RenderResources {
     label_bg: ID2D1SolidColorBrush,
     label_border: ID2D1SolidColorBrush,
     label_fg: ID2D1SolidColorBrush,
-    clock_bg: ID2D1SolidColorBrush,
-    clock_border: ID2D1SolidColorBrush,
-    clock_fg: ID2D1SolidColorBrush,
     placeholder_bg: ID2D1SolidColorBrush,
     placeholder_border: ID2D1SolidColorBrush,
     placeholder_fg: ID2D1SolidColorBrush,
     fx_brush: ID2D1SolidColorBrush,
     round_stroke: ID2D1StrokeStyle,
+    border_dash_stroke: Option<ID2D1StrokeStyle>,
+    sep_dash_stroke: Option<ID2D1StrokeStyle>,
     label_text_format: IDWriteTextFormat,
     last_label_layout: Option<(String, IDWriteTextLayout, f64, f64)>,
-    clock_formats: HashMap<u32, IDWriteTextFormat>,
+    clock_formats: HashMap<(u32, bool), IDWriteTextFormat>,
     placeholder_formats: HashMap<u32, IDWriteTextFormat>,
 }
 
@@ -279,18 +403,6 @@ impl RenderResources {
                 .map_err(|e| format!("CreateSolidColorBrush: {e}"))
         };
 
-        let clock_bg_c = D2D1_COLOR_F {
-            r: 0.08,
-            g: 0.10,
-            b: 0.15,
-            a: 0.72,
-        };
-        let clock_border_c = D2D1_COLOR_F {
-            r: 1.0,
-            g: 1.0,
-            b: 1.0,
-            a: 0.22,
-        };
         let ph_bg_c = D2D1_COLOR_F {
             r: 0.16,
             g: 0.20,
@@ -317,6 +429,16 @@ impl RenderResources {
             style.label_italic,
         )?;
         let round_stroke = gfx.create_round_stroke_style()?;
+        let border_dash_stroke = if matches!(style.border_style.as_str(), "dashed" | "dotted") {
+            gfx.create_dashed_stroke_style(&style.border_style).ok()
+        } else {
+            None
+        };
+        let sep_dash_stroke = if matches!(style.separator_style.as_str(), "dashed" | "dotted") {
+            gfx.create_dashed_stroke_style(&style.separator_style).ok()
+        } else {
+            None
+        };
 
         Ok(Self {
             pill_bg: brush(&style.bg_color)?,
@@ -325,46 +447,18 @@ impl RenderResources {
             label_bg: brush(&style.label_bg)?,
             label_border: brush(&style.label_border)?,
             label_fg: brush(&style.label_fg)?,
-            clock_bg: brush(&clock_bg_c)?,
-            clock_border: brush(&clock_border_c)?,
-            clock_fg: brush(&style.clock_color)?,
             placeholder_bg: brush(&ph_bg_c)?,
             placeholder_border: brush(&ph_border_c)?,
             placeholder_fg: brush(&ph_fg_c)?,
             fx_brush: brush(&ph_fg_c)?,
             round_stroke,
+            border_dash_stroke,
+            sep_dash_stroke,
             label_text_format,
             last_label_layout: None,
             clock_formats: HashMap::new(),
             placeholder_formats: HashMap::new(),
         })
-    }
-
-    fn get_clock_format(
-        &mut self,
-        gfx: &GfxContext,
-        style: &AppearanceStyle,
-        size_px: u32,
-    ) -> Option<IDWriteTextFormat> {
-        if !self.clock_formats.contains_key(&size_px) {
-            if self.clock_formats.len() >= 64 {
-                self.clock_formats.clear();
-            }
-            if let Ok(fmt) = gfx.create_text_format(
-                &style.clock_font_family,
-                size_px as f32,
-                style.clock_font_bold,
-                style.clock_font_italic,
-            ) {
-                unsafe {
-                    let _ = fmt.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
-                    let _ = fmt.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
-                    let _ = fmt.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
-                }
-                self.clock_formats.insert(size_px, fmt);
-            }
-        }
-        self.clock_formats.get(&size_px).cloned()
     }
 
     fn get_placeholder_format(
@@ -395,6 +489,21 @@ enum RegionMode {
     Expanded(i32, i32, i32, i32),
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum DropTarget {
+    Reorder(usize),
+    MergeInto(usize),
+}
+
+struct DragState {
+    src_disp_idx: usize,
+    src_pinned_idx: usize,
+    is_app: bool,
+    cursor_x: f64,
+    cursor_y: f64,
+    target: Option<DropTarget>,
+}
+
 struct WindowInputState {
     shell_hook_msg: u32,
     mouse_inside: bool,
@@ -403,13 +512,20 @@ struct WindowInputState {
     tracking_leave: bool,
     cursor_local_x: Option<f64>,
     cursor_local_y: Option<f64>,
+    lbtn_down_at: Option<(f64, f64)>,
+    lbtn_is_down: bool,
+    capture_lost: bool,
     pending_click: Option<(f64, f64)>,
     pending_context_menu: Option<(f64, f64)>,
+    pending_dropped_files: Vec<(String, POINT)>,
     dirty: bool,
     clock_tick: bool,
     autohide_watch_tick: bool,
     group_hover_tick: bool,
     flyout_watch_tick: bool,
+    preview_hover_tick: bool,
+    preview_watch_tick: bool,
+    shell_rescan_tick: bool,
     show_desktop_z_tick: bool,
     reload_config: bool,
     preview_effect: bool,
@@ -421,30 +537,68 @@ struct WindowInputState {
 
 fn compute_window_bounds(
     style: &AppearanceStyle,
-    position: &str,
+    position: DockPosition,
     y_offset: i32,
 ) -> (i32, i32, i32, i32) {
     let (mon, work) = primary_monitor_and_work_area();
     let base_rect = if y_offset != 0 { work } else { mon };
-    let win_w = (base_rect.right - base_rect.left).max(400);
+    let mon_w = (base_rect.right - base_rect.left).max(400);
+    let mon_h = (base_rect.bottom - base_rect.top).max(300);
     let label_reserve = if style.show_labels {
         f64::from(style.label_font_size) * 1.6 + 34.0
     } else {
         28.0
     };
-    let win_h = (style.layout_cfg.base_icon_size * style.layout_cfg.max_zoom
-        + label_reserve
-        + style.layout_cfg.pad_y * 2.0)
-        .ceil() as i32;
-    let win_x = base_rect.left;
-    let win_y = if y_offset != 0 {
-        work.bottom - win_h - y_offset
-    } else if position == "top" {
-        mon.top + 32 + style.edge_offset
+
+    if y_offset >= 1500 {
+        // Modo off-screen E2E: siempre mantiene la ventana debajo del monitor visible para no estorbar
+        let win_h = (style.layout_cfg.base_icon_size * style.layout_cfg.max_zoom
+            + label_reserve
+            + style.layout_cfg.pad_y * 2.0)
+            .ceil() as i32;
+        if position.is_vertical() {
+            let side_w = (style.layout_cfg.base_icon_size * style.layout_cfg.max_zoom
+                + style.layout_cfg.pad_y * 2.0
+                + 180.0)
+                .ceil()
+                .min(480.0) as i32;
+            let win_x = if position == DockPosition::Left {
+                mon.left + style.edge_offset
+            } else {
+                mon.right - side_w - style.edge_offset
+            };
+            return (win_x, work.bottom - win_h - y_offset, side_w, mon_h);
+        }
+        return (base_rect.left, work.bottom - win_h - y_offset, mon_w, win_h);
+    }
+
+    if position.is_vertical() {
+        let side_w = (style.layout_cfg.base_icon_size * style.layout_cfg.max_zoom
+            + style.layout_cfg.pad_y * 2.0
+            + 190.0)
+            .ceil()
+            .min((mon_w as f64 * 0.45).max(220.0)) as i32;
+        let win_x = if position == DockPosition::Left {
+            mon.left + style.edge_offset
+        } else {
+            mon.right - side_w - style.edge_offset
+        };
+        (win_x, mon.top, side_w, mon_h)
     } else {
-        mon.bottom - win_h - style.edge_offset
-    };
-    (win_x, win_y, win_w, win_h)
+        let win_h = (style.layout_cfg.base_icon_size * style.layout_cfg.max_zoom
+            + label_reserve
+            + style.layout_cfg.pad_y * 2.0)
+            .ceil() as i32;
+        let win_x = base_rect.left;
+        let win_y = if y_offset != 0 {
+            work.bottom - win_h - y_offset
+        } else if position == DockPosition::Top {
+            mon.top + 32 + style.edge_offset
+        } else {
+            mon.bottom - win_h - style.edge_offset
+        };
+        (win_x, win_y, mon_w, win_h)
+    }
 }
 
 fn file_mtime(path: &Path) -> Option<SystemTime> {
@@ -459,9 +613,9 @@ pub fn run_dock(
     log: &mut dyn FnMut(&str),
 ) -> Result<(), String> {
     let mut policy = GeneralPolicy::from_config(&cfg);
-    let mut style = AppearanceStyle::from_config(&cfg, &policy.position);
+    let mut style = AppearanceStyle::from_config(&cfg, policy.position);
     let (mut win_x, mut win_y, mut win_w, mut win_h) =
-        compute_window_bounds(&style, &policy.position, y_offset);
+        compute_window_bounds(&style, policy.position, y_offset);
     let mut last_cfg_mtime = file_mtime(cfg.path());
 
     let mut input = Box::new(WindowInputState {
@@ -472,13 +626,20 @@ pub fn run_dock(
         tracking_leave: false,
         cursor_local_x: None,
         cursor_local_y: None,
+        lbtn_down_at: None,
+        lbtn_is_down: false,
+        capture_lost: false,
         pending_click: None,
         pending_context_menu: None,
+        pending_dropped_files: Vec::new(),
         dirty: true,
         clock_tick: false,
         autohide_watch_tick: false,
         group_hover_tick: false,
         flyout_watch_tick: false,
+        preview_hover_tick: false,
+        preview_watch_tick: false,
+        shell_rescan_tick: false,
         show_desktop_z_tick: false,
         reload_config: false,
         preview_effect: false,
@@ -489,10 +650,14 @@ pub fn run_dock(
     });
 
     let hwnd = create_dock_window(win_x, win_y, win_w, win_h, &mut input)?;
+    unsafe {
+        DragAcceptFiles(hwnd, true);
+    }
     let notify_hwnd = hwnd.0 as usize;
+    let own_pid = std::process::id();
     log(&format!(
         "[Window] Ventana creada ({win_w}x{win_h} en {win_x},{win_y}, pos={})",
-        policy.position
+        policy.position.as_str()
     ));
 
     let mut autohide = AutohideController::new(hwnd, policy.autohide, y_offset);
@@ -520,12 +685,32 @@ pub fn run_dock(
     let mut res = RenderResources::new(&gfx, &style)?;
     log("[Gfx] Direct3D11 + Direct2D + DirectComposition inicializados");
 
-    let mut items = load_dock_items(
+    let mut scanner = RunningWindowsScanner::new();
+    scanner.scan(own_pid);
+
+    let pinned_items = load_dock_items(
         &cfg,
         &gfx.d2d_ctx,
         style.layout_cfg.base_icon_size,
         style.layout_cfg.max_zoom,
         log,
+    );
+    let dyn_items = if policy.show_open_windows {
+        scanner.build_dynamic_items(
+            &pinned_items,
+            &gfx.d2d_ctx,
+            style.layout_cfg.base_icon_size,
+            style.layout_cfg.max_zoom,
+            log,
+        )
+    } else {
+        Vec::new()
+    };
+    let (mut items, mut disp_to_pinned) = combine_pinned_and_dynamic(
+        pinned_items,
+        dyn_items,
+        policy.show_open_windows,
+        &policy.open_windows_position,
     );
     log(&format!("[Items] Cargados {} elementos", items.len()));
 
@@ -538,8 +723,13 @@ pub fn run_dock(
     let mut effect_mgr = EffectManager::new();
     let mut battery_cache = BatteryCache::new();
     let mut active_flyout: Option<GroupFlyout> = None;
+    let mut active_preview: Option<WindowPreviewFlyout> = None;
     let mut hover_group_candidate: Option<usize> = None;
+    let mut hover_preview_candidate: Option<usize> = None;
     let mut flyout_watch_armed = false;
+    let mut preview_watch_armed = false;
+    let mut shell_rescan_armed = false;
+    let mut drag_state: Option<DragState> = None;
     let context_menu_open = false;
 
     let (mon_rect, _) = primary_monitor_and_work_area();
@@ -547,13 +737,12 @@ pub fn run_dock(
         policy.autohide,
         y_offset,
         mon_rect,
-        &policy.position,
+        policy.position.as_str(),
         policy.edge_trigger_thickness,
-        win_x + rest_pill.x1.floor() as i32,
-        win_x + rest_pill.x2.ceil() as i32,
+        pill_screen_rect(win_x, win_y, rest_pill),
     );
 
-    schedule_next_minute_timer(hwnd);
+    schedule_clock_timer(hwnd, style.needs_1s_clock_timer());
     unsafe {
         let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
     }
@@ -566,10 +755,12 @@ pub fn run_dock(
         &style,
         &mut items,
         &layout_items,
+        &scanner,
+        drag_state.as_ref(),
         &mut animator,
         &mut effect_mgr,
         &mut battery_cache,
-        active_flyout.is_some(),
+        active_flyout.is_some() || active_preview.is_some(),
         win_w as f64,
         win_h as f64,
         false,
@@ -579,7 +770,6 @@ pub fn run_dock(
     )?;
     input.dirty = false;
 
-    // Si inicia con autohide=true y hay ventanas abiertas, arranca discretamente detrás de apps
     if autohide.enabled {
         autohide.tuck();
     }
@@ -594,6 +784,7 @@ pub fn run_dock(
             while unsafe { PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE) }.as_bool() {
                 if msg.message == WM_QUIT {
                     drop(active_flyout.take());
+                    drop(active_preview.take());
                     unsafe {
                         let _ = DestroyWindow(hwnd);
                     }
@@ -609,6 +800,7 @@ pub fn run_dock(
             let ret = unsafe { GetMessageW(&mut msg, None, 0, 0) };
             if ret.0 <= 0 {
                 drop(active_flyout.take());
+                drop(active_preview.take());
                 unsafe {
                     let _ = DestroyWindow(hwnd);
                 }
@@ -621,6 +813,7 @@ pub fn run_dock(
             while unsafe { PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE) }.as_bool() {
                 if msg.message == WM_QUIT {
                     drop(active_flyout.take());
+                    drop(active_preview.take());
                     unsafe {
                         let _ = DestroyWindow(hwnd);
                     }
@@ -639,7 +832,7 @@ pub fn run_dock(
             autohide.reveal();
             autohide.sync_watch_timer(
                 input.mouse_inside,
-                active_flyout.is_some(),
+                active_flyout.is_some() || active_preview.is_some(),
                 context_menu_open,
             );
             input.dirty = true;
@@ -654,7 +847,7 @@ pub fn run_dock(
             autohide.reveal();
             autohide.sync_watch_timer(
                 input.mouse_inside,
-                active_flyout.is_some(),
+                active_flyout.is_some() || active_preview.is_some(),
                 context_menu_open,
             );
             input.dirty = true;
@@ -677,23 +870,141 @@ pub fn run_dock(
             let cur_mtime = file_mtime(cfg.path());
             if cur_mtime != last_cfg_mtime {
                 input.reload_config = true;
+            } else if refresh_running_state(
+                &policy,
+                &style,
+                &gfx,
+                &mut scanner,
+                own_pid,
+                &mut items,
+                &mut disp_to_pinned,
+                &mut layout_items,
+                &mut animator,
+                &mut expanded_bounds,
+                &mut rest_pill,
+                &mut last_region,
+                win_w,
+                win_h,
+                log,
+            ) {
+                input.dirty = true;
             }
         }
 
         if input.mouse_left {
             input.mouse_left = false;
-            cancel_group_hover_timer(hwnd, &mut hover_group_candidate);
+            cancel_timer_candidate(hwnd, TIMER_GROUP_HOVER_ID, &mut hover_group_candidate);
+            cancel_timer_candidate(hwnd, TIMER_PREVIEW_HOVER_ID, &mut hover_preview_candidate);
             autohide.on_dock_mouse_leave(
-                active_flyout.is_some(),
+                active_flyout.is_some() || active_preview.is_some(),
                 context_menu_open,
                 effect_mgr.is_active(),
             );
+        }
+
+        if input.capture_lost {
+            input.capture_lost = false;
+            if drag_state.take().is_some() {
+                input.dirty = true;
+            }
+            input.lbtn_down_at = None;
+            input.lbtn_is_down = false;
+        }
+
+        // Arrastrar/soltar archivos externos (WM_DROPFILES)
+        if !input.pending_dropped_files.is_empty() {
+            let dropped = std::mem::take(&mut input.pending_dropped_files);
+            if !policy.locked
+                && handle_dropped_files(
+                    hwnd,
+                    &dropped,
+                    &items,
+                    &disp_to_pinned,
+                    &animator.last_rects,
+                    policy.position.is_vertical(),
+                    cfg.path(),
+                    log,
+                )
+            {
+                input.reload_config = true;
+            }
+        }
+
+        // Drag-and-drop interno
+        if let (Some((lx, ly)), true) = (input.lbtn_down_at, input.lbtn_is_down) {
+            if !policy.locked && drag_state.is_none() {
+                if let (Some(cx), Some(cy)) = (input.cursor_local_x, input.cursor_local_y) {
+                    let dist = ((cx - lx).powi(2) + (cy - ly).powi(2)).sqrt();
+                    if dist > 8.0 {
+                        if let Some(d_idx) = hit_test_item(&animator.last_rects, lx, ly) {
+                            if let Some(p_idx) = disp_to_pinned.get(d_idx).copied().flatten() {
+                                if !items[d_idx].is_dynamic {
+                                    close_flyout(hwnd, &mut active_flyout, &mut flyout_watch_armed);
+                                    close_preview(
+                                        hwnd,
+                                        &mut active_preview,
+                                        &mut preview_watch_armed,
+                                    );
+                                    cancel_timer_candidate(
+                                        hwnd,
+                                        TIMER_GROUP_HOVER_ID,
+                                        &mut hover_group_candidate,
+                                    );
+                                    cancel_timer_candidate(
+                                        hwnd,
+                                        TIMER_PREVIEW_HOVER_ID,
+                                        &mut hover_preview_candidate,
+                                    );
+                                    unsafe {
+                                        let _ = SetCapture(hwnd);
+                                    }
+                                    drag_state = Some(DragState {
+                                        src_disp_idx: d_idx,
+                                        src_pinned_idx: p_idx,
+                                        is_app: items[d_idx].layout.kind == ItemKind::App,
+                                        cursor_x: cx,
+                                        cursor_y: cy,
+                                        target: None,
+                                    });
+                                    input.dirty = true;
+                                }
+                            }
+                        }
+                    }
+                }
+            } else if let Some(ds) = drag_state.as_mut() {
+                if let (Some(cx), Some(cy)) = (input.cursor_local_x, input.cursor_local_y) {
+                    ds.cursor_x = cx;
+                    ds.cursor_y = cy;
+                    ds.target = compute_drag_target(
+                        ds.src_disp_idx,
+                        ds.is_app,
+                        cx,
+                        cy,
+                        &items,
+                        &animator.last_rects,
+                        policy.position.is_vertical(),
+                    );
+                    input.dirty = true;
+                }
+                let esc = (unsafe { GetAsyncKeyState(0x1B) } as u16 & 0x8000) != 0;
+                if esc {
+                    drag_state = None;
+                    input.lbtn_down_at = None;
+                    input.lbtn_is_down = false;
+                    unsafe {
+                        let _ = ReleaseCapture();
+                    }
+                    input.dirty = true;
+                }
+            }
         }
 
         if input.reload_config {
             input.reload_config = false;
             last_cfg_mtime = file_mtime(cfg.path());
             close_flyout(hwnd, &mut active_flyout, &mut flyout_watch_armed);
+            close_preview(hwnd, &mut active_preview, &mut preview_watch_armed);
             if let Err(e) = reload_config_in_place(
                 hwnd,
                 &mut cfg,
@@ -706,7 +1017,10 @@ pub fn run_dock(
                 &mut win_h,
                 &mut gfx,
                 &mut res,
+                &mut scanner,
+                own_pid,
                 &mut items,
+                &mut disp_to_pinned,
                 &mut layout_items,
                 &mut animator,
                 &mut expanded_bounds,
@@ -717,6 +1031,7 @@ pub fn run_dock(
             ) {
                 log(&format!("[Config] Error en recarga en vivo: {e}"));
             } else {
+                schedule_clock_timer(hwnd, style.needs_1s_clock_timer());
                 input.dirty = true;
             }
         }
@@ -738,7 +1053,10 @@ pub fn run_dock(
                     &mut win_h,
                     &mut gfx,
                     &mut res,
+                    &mut scanner,
+                    own_pid,
                     &mut items,
+                    &mut disp_to_pinned,
                     &mut layout_items,
                     &mut animator,
                     &mut expanded_bounds,
@@ -752,7 +1070,7 @@ pub fn run_dock(
             autohide.last_leave_at = Instant::now() + Duration::from_millis(1600);
             autohide.sync_watch_timer(
                 input.mouse_inside,
-                active_flyout.is_some(),
+                active_flyout.is_some() || active_preview.is_some(),
                 context_menu_open,
             );
 
@@ -769,11 +1087,6 @@ pub fn run_dock(
             if !candidates.is_empty() {
                 let mid = candidates[candidates.len() / 2];
                 effect_mgr.trigger(mid, &cfg, true);
-                log(&format!(
-                    "[Effects] Vista previa ejecutada en ítem '{}' ({:?})",
-                    mid,
-                    LaunchEffectKind::from_config(&cfg)
-                ));
                 input.dirty = true;
             }
         }
@@ -786,6 +1099,40 @@ pub fn run_dock(
                 context_menu_open,
                 effect_mgr.is_active(),
             );
+            let event_code = sh_wparam & 0x7FFF;
+            if matches!(event_code, 1 | 2 | 4 | 6) && !shell_rescan_armed {
+                shell_rescan_armed = true;
+                unsafe {
+                    let _ = SetTimer(Some(hwnd), TIMER_SHELL_RESCAN_ID, 180, None);
+                }
+            }
+        }
+
+        if input.shell_rescan_tick {
+            input.shell_rescan_tick = false;
+            shell_rescan_armed = false;
+            unsafe {
+                let _ = KillTimer(Some(hwnd), TIMER_SHELL_RESCAN_ID);
+            }
+            if refresh_running_state(
+                &policy,
+                &style,
+                &gfx,
+                &mut scanner,
+                own_pid,
+                &mut items,
+                &mut disp_to_pinned,
+                &mut layout_items,
+                &mut animator,
+                &mut expanded_bounds,
+                &mut rest_pill,
+                &mut last_region,
+                win_w,
+                win_h,
+                log,
+            ) {
+                input.dirty = true;
+            }
         }
 
         if input.show_desktop_z_tick {
@@ -805,11 +1152,12 @@ pub fn run_dock(
             if autohide.on_watch_tick(
                 policy.autohide_delay,
                 input.mouse_inside,
-                active_flyout.is_some(),
+                active_flyout.is_some() || active_preview.is_some(),
                 context_menu_open,
                 effect_mgr.is_active(),
             ) {
                 close_flyout(hwnd, &mut active_flyout, &mut flyout_watch_armed);
+                close_preview(hwnd, &mut active_preview, &mut preview_watch_armed);
                 autohide.tuck();
                 input.mouse_inside = false;
                 input.dirty = true;
@@ -817,9 +1165,26 @@ pub fn run_dock(
         }
 
         if let Some((cx, cy)) = input.pending_click.take() {
-            cancel_group_hover_timer(hwnd, &mut hover_group_candidate);
-            if let Some(idx) = hit_test_item(&animator.last_rects, cx, cy) {
+            input.lbtn_is_down = false;
+            input.lbtn_down_at = None;
+            cancel_timer_candidate(hwnd, TIMER_GROUP_HOVER_ID, &mut hover_group_candidate);
+            cancel_timer_candidate(hwnd, TIMER_PREVIEW_HOVER_ID, &mut hover_preview_candidate);
+
+            if let Some(ds) = drag_state.take() {
+                unsafe {
+                    let _ = ReleaseCapture();
+                }
+                if let Some(target) = ds.target {
+                    if commit_drag_drop(cfg.path(), ds.src_pinned_idx, target, &disp_to_pinned, log)
+                    {
+                        input.reload_config = true;
+                    }
+                }
+                input.dirty = true;
+            } else if let Some(idx) = hit_test_item(&animator.last_rects, cx, cy) {
+                let shift_held = (unsafe { GetAsyncKeyState(0x10) } as u16 & 0x8000) != 0;
                 if items[idx].layout.kind == ItemKind::Group {
+                    close_preview(hwnd, &mut active_preview, &mut preview_watch_armed);
                     let grp_id = items[idx].id.clone();
                     effect_mgr.trigger(&grp_id, &cfg, false);
                     let toggle_off = active_flyout
@@ -833,7 +1198,7 @@ pub fn run_dock(
                             hwnd,
                             &gfx,
                             &cfg,
-                            &policy.position,
+                            policy.position.as_str(),
                             win_x,
                             win_y,
                             &items,
@@ -846,27 +1211,97 @@ pub fn run_dock(
                         autohide.disarm_watch_timer();
                     }
                     input.dirty = true;
+                } else if items[idx].layout.kind == ItemKind::RunningWin {
+                    close_flyout(hwnd, &mut active_flyout, &mut flyout_watch_armed);
+                    close_preview(hwnd, &mut active_preview, &mut preview_watch_armed);
+                    if shift_held && !items[idx].target.trim().is_empty() {
+                        let out = execute_item(
+                            ItemKind::App,
+                            &items[idx].name,
+                            &items[idx].target,
+                            "",
+                            "",
+                            false,
+                            cfg.path(),
+                            notify_hwnd,
+                            log,
+                        );
+                        if out.executed {
+                            effect_mgr.trigger(&items[idx].id, &cfg, false);
+                        }
+                    } else {
+                        let wins = match_item_windows(&items[idx], &scanner.records);
+                        if wins.len() > 1 {
+                            open_preview_at_index(
+                                hwnd,
+                                &gfx,
+                                policy.position.as_str(),
+                                win_x,
+                                win_y,
+                                &items,
+                                &animator.last_rects,
+                                &scanner,
+                                idx,
+                                &mut active_preview,
+                                &mut preview_watch_armed,
+                            );
+                        } else if let Some(w) = wins.first() {
+                            activate_window(w.hwnd_raw);
+                        } else {
+                            activate_window(items[idx].hwnd_raw);
+                        }
+                    }
+                    input.dirty = true;
                 } else {
                     close_flyout(hwnd, &mut active_flyout, &mut flyout_watch_armed);
                     let it = &items[idx];
-                    let outcome = execute_item(
-                        it.layout.kind,
-                        &it.name,
-                        &it.target,
-                        &it.args,
-                        &it.action_type,
-                        it.run_as_admin,
-                        cfg.path(),
-                        notify_hwnd,
-                        log,
-                    );
-                    if outcome.executed {
+                    let matching = if it.layout.kind == ItemKind::App && !shift_held {
+                        match_item_windows(it, &scanner.records)
+                    } else {
+                        Vec::new()
+                    };
+                    if matching.len() == 1 {
+                        close_preview(hwnd, &mut active_preview, &mut preview_watch_armed);
+                        activate_window(matching[0].hwnd_raw);
                         effect_mgr.trigger(&it.id, &cfg, false);
                         input.dirty = true;
-                    }
-                    if outcome.post_show_desktop {
-                        unsafe {
-                            let _ = SetTimer(Some(hwnd), TIMER_SHOW_DESKTOP_Z_ID, 180, None);
+                    } else if matching.len() > 1 {
+                        open_preview_at_index(
+                            hwnd,
+                            &gfx,
+                            policy.position.as_str(),
+                            win_x,
+                            win_y,
+                            &items,
+                            &animator.last_rects,
+                            &scanner,
+                            idx,
+                            &mut active_preview,
+                            &mut preview_watch_armed,
+                        );
+                        autohide.disarm_watch_timer();
+                        input.dirty = true;
+                    } else {
+                        close_preview(hwnd, &mut active_preview, &mut preview_watch_armed);
+                        let outcome = execute_item(
+                            it.layout.kind,
+                            &it.name,
+                            &it.target,
+                            &it.args,
+                            &it.action_type,
+                            it.run_as_admin,
+                            cfg.path(),
+                            notify_hwnd,
+                            log,
+                        );
+                        if outcome.executed {
+                            effect_mgr.trigger(&it.id, &cfg, false);
+                            input.dirty = true;
+                        }
+                        if outcome.post_show_desktop {
+                            unsafe {
+                                let _ = SetTimer(Some(hwnd), TIMER_SHOW_DESKTOP_Z_ID, 180, None);
+                            }
                         }
                     }
                 }
@@ -874,15 +1309,22 @@ pub fn run_dock(
         }
 
         if let Some((cx, cy)) = input.pending_context_menu.take() {
-            cancel_group_hover_timer(hwnd, &mut hover_group_candidate);
+            cancel_timer_candidate(hwnd, TIMER_GROUP_HOVER_ID, &mut hover_group_candidate);
+            cancel_timer_candidate(hwnd, TIMER_PREVIEW_HOVER_ID, &mut hover_preview_candidate);
             close_flyout(hwnd, &mut active_flyout, &mut flyout_watch_armed);
+            close_preview(hwnd, &mut active_preview, &mut preview_watch_armed);
             autohide.disarm_watch_timer();
             let menu_act = handle_context_menu(
                 hwnd,
+                &gfx,
                 cx,
                 cy,
                 &items,
+                &disp_to_pinned,
                 &animator.last_rects,
+                &scanner.records,
+                &policy,
+                &style,
                 cfg.path(),
                 notify_hwnd,
                 log,
@@ -911,7 +1353,7 @@ pub fn run_dock(
                         hwnd,
                         &gfx,
                         &cfg,
-                        &policy.position,
+                        policy.position.as_str(),
                         win_x,
                         win_y,
                         &items,
@@ -929,7 +1371,11 @@ pub fn run_dock(
                 }
             }
             autohide.last_leave_at = Instant::now();
-            autohide.sync_watch_timer(input.mouse_inside, active_flyout.is_some(), false);
+            autohide.sync_watch_timer(
+                input.mouse_inside,
+                active_flyout.is_some() || active_preview.is_some(),
+                false,
+            );
         }
 
         if input.group_hover_tick {
@@ -940,6 +1386,7 @@ pub fn run_dock(
             if let Some(cand_idx) = hover_group_candidate.take() {
                 if input.mouse_inside
                     && !context_menu_open
+                    && drag_state.is_none()
                     && animator.hovered_index == Some(cand_idx)
                     && items
                         .get(cand_idx)
@@ -949,11 +1396,12 @@ pub fn run_dock(
                         .as_ref()
                         .is_some_and(|fl| fl.group_id == items[cand_idx].id);
                     if !already_same {
+                        close_preview(hwnd, &mut active_preview, &mut preview_watch_armed);
                         open_group_at_index(
                             hwnd,
                             &gfx,
                             &cfg,
-                            &policy.position,
+                            policy.position.as_str(),
                             win_x,
                             win_y,
                             &items,
@@ -965,6 +1413,48 @@ pub fn run_dock(
                         );
                         autohide.disarm_watch_timer();
                         input.dirty = true;
+                    }
+                }
+            }
+        }
+
+        if input.preview_hover_tick {
+            input.preview_hover_tick = false;
+            unsafe {
+                let _ = KillTimer(Some(hwnd), TIMER_PREVIEW_HOVER_ID);
+            }
+            if let Some(cand_idx) = hover_preview_candidate.take() {
+                if input.mouse_inside
+                    && !context_menu_open
+                    && drag_state.is_none()
+                    && active_flyout.is_none()
+                    && animator.hovered_index == Some(cand_idx)
+                {
+                    if let Some(it) = items.get(cand_idx) {
+                        let already_same = active_preview
+                            .as_ref()
+                            .is_some_and(|pv| pv.owner_item_id == it.id);
+                        if !already_same
+                            && matches!(it.layout.kind, ItemKind::App | ItemKind::RunningWin)
+                        {
+                            open_preview_at_index(
+                                hwnd,
+                                &gfx,
+                                policy.position.as_str(),
+                                win_x,
+                                win_y,
+                                &items,
+                                &animator.last_rects,
+                                &scanner,
+                                cand_idx,
+                                &mut active_preview,
+                                &mut preview_watch_armed,
+                            );
+                            if active_preview.is_some() {
+                                autohide.disarm_watch_timer();
+                                input.dirty = true;
+                            }
+                        }
                     }
                 }
             }
@@ -986,13 +1476,47 @@ pub fn run_dock(
             if dismiss {
                 close_flyout(hwnd, &mut active_flyout, &mut flyout_watch_armed);
                 autohide.last_leave_at = Instant::now();
-                autohide.sync_watch_timer(input.mouse_inside, false, context_menu_open);
+                autohide.sync_watch_timer(
+                    input.mouse_inside,
+                    active_preview.is_some(),
+                    context_menu_open,
+                );
+                input.dirty = true;
+            }
+        }
+
+        if input.preview_watch_tick {
+            input.preview_watch_tick = false;
+            let hov_item = if input.mouse_inside {
+                animator.hovered_index.and_then(|i| items.get(i))
+            } else {
+                None
+            };
+            let over_owner = active_preview
+                .as_ref()
+                .zip(hov_item)
+                .is_some_and(|(pv, it)| pv.owner_item_id == it.id);
+            let over_other = active_preview
+                .as_ref()
+                .zip(hov_item)
+                .is_some_and(|(pv, it)| pv.owner_item_id != it.id);
+            let dismiss = active_preview
+                .as_mut()
+                .is_some_and(|pv| pv.should_dismiss(over_owner, over_other));
+            if dismiss {
+                close_preview(hwnd, &mut active_preview, &mut preview_watch_armed);
+                autohide.last_leave_at = Instant::now();
+                autohide.sync_watch_timer(
+                    input.mouse_inside,
+                    active_flyout.is_some(),
+                    context_menu_open,
+                );
                 input.dirty = true;
             }
         }
 
         if let Some(fl) = active_flyout.as_mut() {
-            match fl.poll_and_render(cfg.path(), notify_hwnd, log) {
+            match fl.poll_and_render(&gfx, cfg.path(), notify_hwnd, log) {
                 Ok(FlyoutEvent::None) => {}
                 Ok(FlyoutEvent::CloseRequested) => {
                     close_flyout(hwnd, &mut active_flyout, &mut flyout_watch_armed);
@@ -1042,9 +1566,58 @@ pub fn run_dock(
             }
         }
 
+        if let Some(pv) = active_preview.as_mut() {
+            let owner_id = pv.owner_item_id.clone();
+            match pv.poll_and_render() {
+                Ok(PreviewEvent::None) => {}
+                Ok(PreviewEvent::Activate(target_hw)) => {
+                    close_preview(hwnd, &mut active_preview, &mut preview_watch_armed);
+                    activate_window(target_hw);
+                    autohide.last_leave_at = Instant::now();
+                    autohide.sync_watch_timer(input.mouse_inside, false, context_menu_open);
+                    input.dirty = true;
+                }
+                Ok(PreviewEvent::CloseTarget) => {
+                    close_preview(hwnd, &mut active_preview, &mut preview_watch_armed);
+                    if !shell_rescan_armed {
+                        shell_rescan_armed = true;
+                        unsafe {
+                            let _ = SetTimer(Some(hwnd), TIMER_SHELL_RESCAN_ID, 220, None);
+                        }
+                    }
+                    input.dirty = true;
+                }
+                Ok(PreviewEvent::LaunchNew) => {
+                    close_preview(hwnd, &mut active_preview, &mut preview_watch_armed);
+                    if let Some(it) = items.iter().find(|i| i.id == owner_id) {
+                        let out = execute_item(
+                            ItemKind::App,
+                            &it.name,
+                            &it.target,
+                            &it.args,
+                            "",
+                            it.run_as_admin,
+                            cfg.path(),
+                            notify_hwnd,
+                            log,
+                        );
+                        if out.executed {
+                            effect_mgr.trigger(&it.id, &cfg, false);
+                        }
+                    }
+                    input.dirty = true;
+                }
+                Err(e) => {
+                    log(&format!("[Preview] Error de renderizado: {e}"));
+                    close_preview(hwnd, &mut active_preview, &mut preview_watch_armed);
+                    input.dirty = true;
+                }
+            }
+        }
+
         if input.clock_tick {
             input.clock_tick = false;
-            schedule_next_minute_timer(hwnd);
+            schedule_clock_timer(hwnd, style.needs_1s_clock_timer());
             input.dirty = true;
         }
 
@@ -1065,40 +1638,81 @@ pub fn run_dock(
             &layout_items,
             &style.layout_cfg,
             win_w as f64,
+            win_h as f64,
             dt,
             input.mouse_inside,
             input.cursor_local_x,
+            input.cursor_local_y,
             pill_hovered,
         );
 
         if animator.hovered_index != prev_hov {
             if let Some(h_idx) = animator
                 .hovered_index
-                .filter(|_| input.mouse_inside && !context_menu_open)
+                .filter(|_| input.mouse_inside && !context_menu_open && drag_state.is_none())
             {
-                if items
-                    .get(h_idx)
-                    .is_some_and(|it| it.layout.kind == ItemKind::Group)
-                {
-                    let already_open = active_flyout
-                        .as_ref()
-                        .is_some_and(|fl| fl.group_id == items[h_idx].id);
-                    if !already_open && hover_group_candidate != Some(h_idx) {
-                        hover_group_candidate = Some(h_idx);
-                        unsafe {
-                            let _ = SetTimer(Some(hwnd), TIMER_GROUP_HOVER_ID, 220, None);
+                if let Some(it) = items.get(h_idx) {
+                    if it.layout.kind == ItemKind::Group {
+                        cancel_timer_candidate(
+                            hwnd,
+                            TIMER_PREVIEW_HOVER_ID,
+                            &mut hover_preview_candidate,
+                        );
+                        let already_open = active_flyout
+                            .as_ref()
+                            .is_some_and(|fl| fl.group_id == it.id);
+                        if !already_open && hover_group_candidate != Some(h_idx) {
+                            hover_group_candidate = Some(h_idx);
+                            unsafe {
+                                let _ = SetTimer(Some(hwnd), TIMER_GROUP_HOVER_ID, 220, None);
+                            }
                         }
+                    } else if matches!(it.layout.kind, ItemKind::App | ItemKind::RunningWin) {
+                        cancel_timer_candidate(
+                            hwnd,
+                            TIMER_GROUP_HOVER_ID,
+                            &mut hover_group_candidate,
+                        );
+                        let has_wins = !match_item_windows(it, &scanner.records).is_empty();
+                        if has_wins && active_flyout.is_none() {
+                            let already_open = active_preview
+                                .as_ref()
+                                .is_some_and(|pv| pv.owner_item_id == it.id);
+                            if !already_open && hover_preview_candidate != Some(h_idx) {
+                                hover_preview_candidate = Some(h_idx);
+                                unsafe {
+                                    let _ = SetTimer(Some(hwnd), TIMER_PREVIEW_HOVER_ID, 280, None);
+                                }
+                            }
+                        } else {
+                            cancel_timer_candidate(
+                                hwnd,
+                                TIMER_PREVIEW_HOVER_ID,
+                                &mut hover_preview_candidate,
+                            );
+                        }
+                    } else {
+                        cancel_timer_candidate(
+                            hwnd,
+                            TIMER_GROUP_HOVER_ID,
+                            &mut hover_group_candidate,
+                        );
+                        cancel_timer_candidate(
+                            hwnd,
+                            TIMER_PREVIEW_HOVER_ID,
+                            &mut hover_preview_candidate,
+                        );
                     }
-                } else {
-                    cancel_group_hover_timer(hwnd, &mut hover_group_candidate);
                 }
             } else {
-                cancel_group_hover_timer(hwnd, &mut hover_group_candidate);
+                cancel_timer_candidate(hwnd, TIMER_GROUP_HOVER_ID, &mut hover_group_candidate);
+                cancel_timer_candidate(hwnd, TIMER_PREVIEW_HOVER_ID, &mut hover_preview_candidate);
             }
         }
 
         let effects_running = effect_mgr.is_active();
-        let want_expanded = input.mouse_inside || still_animating || effects_running;
+        let want_expanded =
+            input.mouse_inside || still_animating || effects_running || drag_state.is_some();
         if needs_redraw || effects_running || input.dirty || animating != still_animating {
             input.dirty = false;
             render_frame(
@@ -1109,10 +1723,12 @@ pub fn run_dock(
                 &style,
                 &mut items,
                 &layout_items,
+                &scanner,
+                drag_state.as_ref(),
                 &mut animator,
                 &mut effect_mgr,
                 &mut battery_cache,
-                active_flyout.is_some(),
+                active_flyout.is_some() || active_preview.is_some(),
                 win_w as f64,
                 win_h as f64,
                 want_expanded,
@@ -1120,12 +1736,11 @@ pub fn run_dock(
                 &mut last_region,
                 log,
             )?;
-            // Si el último efecto acaba de expirar en este frame, asegurar un pase limpio final
             if effects_running && !effect_mgr.is_active() {
                 input.dirty = true;
                 autohide.sync_watch_timer(
                     input.mouse_inside,
-                    active_flyout.is_some(),
+                    active_flyout.is_some() || active_preview.is_some(),
                     context_menu_open,
                 );
             }
@@ -1133,14 +1748,27 @@ pub fn run_dock(
 
         let flyout_anim = active_flyout.as_ref().is_some_and(|f| f.is_animating());
         animating = still_animating;
-        busy = still_animating || effect_mgr.is_active() || flyout_anim || input.dirty;
+        busy = still_animating
+            || effect_mgr.is_active()
+            || flyout_anim
+            || drag_state.is_some()
+            || input.dirty;
     }
 }
 
-fn cancel_group_hover_timer(hwnd: HWND, candidate: &mut Option<usize>) {
+fn pill_screen_rect(win_x: i32, win_y: i32, rp: RectF) -> RECT {
+    RECT {
+        left: win_x + rp.x1.floor() as i32,
+        top: win_y + rp.y1.floor() as i32,
+        right: win_x + rp.x2.ceil() as i32,
+        bottom: win_y + rp.y2.ceil() as i32,
+    }
+}
+
+fn cancel_timer_candidate(hwnd: HWND, timer_id: usize, candidate: &mut Option<usize>) {
     if candidate.take().is_some() {
         unsafe {
-            let _ = KillTimer(Some(hwnd), TIMER_GROUP_HOVER_ID);
+            let _ = KillTimer(Some(hwnd), timer_id);
         }
     }
 }
@@ -1152,6 +1780,92 @@ fn close_flyout(hwnd: HWND, active_flyout: &mut Option<GroupFlyout>, watch_armed
             let _ = KillTimer(Some(hwnd), TIMER_FLYOUT_WATCH_ID);
         }
     }
+}
+
+fn close_preview(
+    hwnd: HWND,
+    active_preview: &mut Option<WindowPreviewFlyout>,
+    watch_armed: &mut bool,
+) {
+    if active_preview.take().is_some() && *watch_armed {
+        *watch_armed = false;
+        unsafe {
+            let _ = KillTimer(Some(hwnd), TIMER_PREVIEW_WATCH_ID);
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn refresh_running_state(
+    policy: &GeneralPolicy,
+    style: &AppearanceStyle,
+    gfx: &GfxContext,
+    scanner: &mut RunningWindowsScanner,
+    own_pid: u32,
+    items: &mut Vec<DockItemEntry>,
+    disp_to_pinned: &mut Vec<Option<usize>>,
+    layout_items: &mut Vec<LayoutItem>,
+    animator: &mut WaveAnimator,
+    expanded_bounds: &mut (i32, i32, i32, i32),
+    rest_pill: &mut RectF,
+    last_region: &mut Option<RegionMode>,
+    win_w: i32,
+    win_h: i32,
+    log: &mut dyn FnMut(&str),
+) -> bool {
+    let prev_indicators: Vec<bool> = items
+        .iter()
+        .map(|it| !match_item_windows(it, &scanner.records).is_empty())
+        .collect();
+    let prev_dyn_sig: Vec<(String, String)> = items
+        .iter()
+        .filter(|it| it.is_dynamic)
+        .map(|it| (it.dyn_key.clone(), it.name.clone()))
+        .collect();
+
+    scanner.scan(own_pid);
+
+    if policy.show_open_windows {
+        let mut pinned_only = Vec::new();
+        for (idx, it) in std::mem::take(items).into_iter().enumerate() {
+            if disp_to_pinned.get(idx).copied().flatten().is_some() {
+                pinned_only.push(it);
+            }
+        }
+        let dyn_items = scanner.build_dynamic_items(
+            &pinned_only,
+            &gfx.d2d_ctx,
+            style.layout_cfg.base_icon_size,
+            style.layout_cfg.max_zoom,
+            log,
+        );
+        let new_dyn_sig: Vec<(String, String)> = dyn_items
+            .iter()
+            .map(|it| (it.dyn_key.clone(), it.name.clone()))
+            .collect();
+        let (combined, map) =
+            combine_pinned_and_dynamic(pinned_only, dyn_items, true, &policy.open_windows_position);
+        *items = combined;
+        *disp_to_pinned = map;
+        if new_dyn_sig != prev_dyn_sig {
+            *layout_items = items.iter().map(|it| it.layout.clone()).collect();
+            if animator.current_sizes.len() != layout_items.len() {
+                *animator = WaveAnimator::new(layout_items.len(), style.layout_cfg.base_icon_size);
+            }
+            let (eb, rp) =
+                compute_expanded_region_bounds(layout_items, &style.layout_cfg, win_w, win_h);
+            *expanded_bounds = eb;
+            *rest_pill = rp;
+            *last_region = None;
+            return true;
+        }
+    }
+
+    let new_indicators: Vec<bool> = items
+        .iter()
+        .map(|it| !match_item_windows(it, &scanner.records).is_empty())
+        .collect();
+    new_indicators != prev_indicators
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1204,6 +1918,54 @@ fn open_group_at_index(
 }
 
 #[allow(clippy::too_many_arguments)]
+fn open_preview_at_index(
+    hwnd: HWND,
+    gfx: &GfxContext,
+    dock_pos: &str,
+    win_x: i32,
+    win_y: i32,
+    items: &[DockItemEntry],
+    rects: &[RectF],
+    scanner: &RunningWindowsScanner,
+    idx: usize,
+    active_preview: &mut Option<WindowPreviewFlyout>,
+    watch_armed: &mut bool,
+) {
+    close_preview(hwnd, active_preview, watch_armed);
+    let (Some(item), Some(r)) = (items.get(idx), rects.get(idx)) else {
+        return;
+    };
+    let wins = match_item_windows(item, &scanner.records);
+    if wins.is_empty() {
+        return;
+    }
+    let screen_rect = RECT {
+        left: win_x + r.x1.round() as i32,
+        top: win_y + r.y1.round() as i32,
+        right: win_x + r.x2.round() as i32,
+        bottom: win_y + r.y2.round() as i32,
+    };
+    let can_new = !item.target.trim().is_empty();
+    if let Ok(pv) = WindowPreviewFlyout::open(
+        gfx,
+        &item.id,
+        &item.name,
+        &wins,
+        can_new,
+        screen_rect,
+        dock_pos,
+    ) {
+        *active_preview = Some(pv);
+        if !*watch_armed {
+            *watch_armed = true;
+            unsafe {
+                let _ = SetTimer(Some(hwnd), TIMER_PREVIEW_WATCH_ID, 45, None);
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn reload_config_in_place(
     hwnd: HWND,
     cfg: &mut Config,
@@ -1216,7 +1978,10 @@ fn reload_config_in_place(
     win_h: &mut i32,
     gfx: &mut GfxContext,
     res: &mut RenderResources,
+    scanner: &mut RunningWindowsScanner,
+    own_pid: u32,
     items: &mut Vec<DockItemEntry>,
+    disp_to_pinned: &mut Vec<Option<usize>>,
     layout_items: &mut Vec<LayoutItem>,
     animator: &mut WaveAnimator,
     expanded_bounds: &mut (i32, i32, i32, i32),
@@ -1227,8 +1992,8 @@ fn reload_config_in_place(
 ) -> Result<(), String> {
     cfg.reload()?;
     *policy = GeneralPolicy::from_config(cfg);
-    *style = AppearanceStyle::from_config(cfg, &policy.position);
-    let (nx, ny, nw, nh) = compute_window_bounds(style, &policy.position, y_offset);
+    *style = AppearanceStyle::from_config(cfg, policy.position);
+    let (nx, ny, nw, nh) = compute_window_bounds(style, policy.position, y_offset);
     let size_changed = nw != *win_w || nh != *win_h;
     let pos_changed = nx != *win_x || ny != *win_y || size_changed;
 
@@ -1243,26 +2008,42 @@ fn reload_config_in_place(
         }
     }
 
-    let prev = std::mem::take(items);
-    if size_changed {
+    let prev_pinned: Vec<DockItemEntry> = std::mem::take(items)
+        .into_iter()
+        .filter(|it| !it.is_dynamic)
+        .collect();
+    if size_changed && gfx.resize(nw as u32, nh as u32).is_err() {
         *gfx = GfxContext::new(hwnd, nw as u32, nh as u32)?;
-        *items = load_dock_items(
-            cfg,
-            &gfx.d2d_ctx,
-            style.layout_cfg.base_icon_size,
-            style.layout_cfg.max_zoom,
-            log,
-        );
-    } else {
-        *items = sync_dock_items(
-            cfg,
-            &gfx.d2d_ctx,
-            style.layout_cfg.base_icon_size,
-            style.layout_cfg.max_zoom,
-            prev,
-            log,
-        );
     }
+    let pinned_only = load_dock_items(
+        cfg,
+        &gfx.d2d_ctx,
+        style.layout_cfg.base_icon_size,
+        style.layout_cfg.max_zoom,
+        log,
+    );
+    drop(prev_pinned);
+
+    scanner.scan(own_pid);
+    let dyn_items = if policy.show_open_windows {
+        scanner.build_dynamic_items(
+            &pinned_only,
+            &gfx.d2d_ctx,
+            style.layout_cfg.base_icon_size,
+            style.layout_cfg.max_zoom,
+            log,
+        )
+    } else {
+        Vec::new()
+    };
+    let (combined, map) = combine_pinned_and_dynamic(
+        pinned_only,
+        dyn_items,
+        policy.show_open_windows,
+        &policy.open_windows_position,
+    );
+    *items = combined;
+    *disp_to_pinned = map;
 
     *res = RenderResources::new(gfx, style)?;
     *layout_items = items.iter().map(|it| it.layout.clone()).collect();
@@ -1279,15 +2060,15 @@ fn reload_config_in_place(
         policy.autohide,
         y_offset,
         mon_rect,
-        &policy.position,
+        policy.position.as_str(),
         policy.edge_trigger_thickness,
-        nx + rp.x1.floor() as i32,
-        nx + rp.x2.ceil() as i32,
+        pill_screen_rect(nx, ny, rp),
     );
 
     log(&format!(
-        "[Config] Recarga en vivo aplicada ({} elementos)",
-        items.len()
+        "[Config] Recarga en vivo aplicada ({} elementos, pos={}, size={nw}x{nh})",
+        items.len(),
+        policy.position.as_str()
     ));
     Ok(())
 }
@@ -1302,18 +2083,22 @@ enum ContextMenuResult {
 #[allow(clippy::too_many_arguments)]
 fn handle_context_menu(
     hwnd: HWND,
+    gfx: &GfxContext,
     cx: f64,
     cy: f64,
     items: &[DockItemEntry],
+    disp_to_pinned: &[Option<usize>],
     rects: &[RectF],
+    records: &[crate::running_windows::WindowRecord],
+    policy: &GeneralPolicy,
+    style: &AppearanceStyle,
     config_path: &Path,
     notify_hwnd: usize,
     log: &mut dyn FnMut(&str),
 ) -> ContextMenuResult {
     let hit_idx = hit_test_item(rects, cx, cy);
-    let Ok(hmenu) = (unsafe { CreatePopupMenu() }) else {
-        return ContextMenuResult::None;
-    };
+    let mut entries: Vec<MenuEntry> = Vec::new();
+    let mut matching_hwnds: Vec<isize> = Vec::new();
 
     if let Some(idx) = hit_idx {
         if let Some(it) = items.get(idx) {
@@ -1322,43 +2107,125 @@ fn handle_context_menu(
             } else {
                 it.name.as_str()
             };
+            matching_hwnds = match_item_windows(it, records)
+                .into_iter()
+                .map(|w| w.hwnd_raw)
+                .collect();
+
             match it.layout.kind {
-                ItemKind::App => {
-                    let txt = HSTRING::from(format!("Abrir \"{label_name}\""));
-                    let adm = HSTRING::from("Ejecutar como administrador");
-                    unsafe {
-                        let _ = AppendMenuW(hmenu, MF_STRING, CMD_OPEN_ITEM, PCWSTR(txt.as_ptr()));
-                        let _ = AppendMenuW(hmenu, MF_STRING, CMD_RUN_ADMIN, PCWSTR(adm.as_ptr()));
+                ItemKind::RunningWin => {
+                    entries.push(MenuEntry::accent(
+                        CMD_ACTIVATE_WIN,
+                        format!("Cambiar a \"{label_name}\""),
+                    ));
+                    if !it.target.trim().is_empty() {
+                        entries.push(MenuEntry::action(
+                            CMD_PIN_DYNAMIC,
+                            format!("Fijar \"{label_name}\" en el Dock"),
+                        ));
                     }
+                    entries.push(MenuEntry::danger(
+                        CMD_CLOSE_ALL_WINS,
+                        format!("Cerrar \"{label_name}\""),
+                    ));
+                    entries.push(MenuEntry::separator());
+                }
+                ItemKind::App => {
+                    if !matching_hwnds.is_empty() {
+                        entries.push(MenuEntry::accent(
+                            CMD_ACTIVATE_WIN,
+                            format!("Mostrar ventana de \"{label_name}\""),
+                        ));
+                        entries.push(MenuEntry::action(
+                            CMD_OPEN_ITEM,
+                            format!("Abrir nueva instancia de \"{label_name}\""),
+                        ));
+                    } else {
+                        entries.push(MenuEntry::accent(
+                            CMD_OPEN_ITEM,
+                            format!("Abrir \"{label_name}\""),
+                        ));
+                    }
+                    entries.push(MenuEntry::action(
+                        CMD_RUN_ADMIN,
+                        "Ejecutar como administrador",
+                    ));
                     let clean_t = it.target.trim().trim_matches('"');
                     if !clean_t.is_empty() && Path::new(clean_t).exists() {
-                        let loc = HSTRING::from("Abrir ubicación del archivo");
-                        unsafe {
-                            let _ = AppendMenuW(
-                                hmenu,
-                                MF_STRING,
-                                CMD_OPEN_LOCATION,
-                                PCWSTR(loc.as_ptr()),
-                            );
-                        }
+                        entries.push(MenuEntry::action(
+                            CMD_OPEN_LOCATION,
+                            "Abrir ubicación del archivo",
+                        ));
+                    }
+                    if !matching_hwnds.is_empty() {
+                        let lbl = if matching_hwnds.len() > 1 {
+                            format!("Cerrar todas las ventanas ({})", matching_hwnds.len())
+                        } else {
+                            "Cerrar ventana".to_string()
+                        };
+                        entries.push(MenuEntry::danger(CMD_CLOSE_ALL_WINS, lbl));
                     }
                 }
                 ItemKind::Action => {
-                    let txt = HSTRING::from(format!("Ejecutar \"{label_name}\""));
-                    unsafe {
-                        let _ = AppendMenuW(hmenu, MF_STRING, CMD_OPEN_ITEM, PCWSTR(txt.as_ptr()));
-                    }
+                    entries.push(MenuEntry::accent(
+                        CMD_OPEN_ITEM,
+                        format!("Ejecutar \"{label_name}\""),
+                    ));
                 }
                 ItemKind::Group => {
-                    let opn = HSTRING::from(format!("Abrir carpeta \"{label_name}\""));
-                    let ung = HSTRING::from("Desagrupar todos los elementos");
-                    unsafe {
-                        let _ = AppendMenuW(hmenu, MF_STRING, CMD_OPEN_ITEM, PCWSTR(opn.as_ptr()));
-                        let _ =
-                            AppendMenuW(hmenu, MF_STRING, CMD_UNGROUP_FOLDER, PCWSTR(ung.as_ptr()));
-                    }
+                    entries.push(MenuEntry::accent(
+                        CMD_OPEN_ITEM,
+                        format!("Abrir carpeta \"{label_name}\""),
+                    ));
+                    entries.push(MenuEntry::action(
+                        CMD_UNGROUP_FOLDER,
+                        "Desagrupar todos los elementos",
+                    ));
                 }
-                _ => {}
+                ItemKind::Clock => {
+                    let clk_sub: Vec<MenuEntry> = CLOCK_STYLES
+                        .iter()
+                        .enumerate()
+                        .map(|(k, (id_str, lbl))| {
+                            MenuEntry::checked(
+                                CMD_CLK_STYLE_BASE + k,
+                                *lbl,
+                                style.clock_style == *id_str,
+                            )
+                        })
+                        .collect();
+                    entries.push(MenuEntry::submenu("Estilo del Reloj", clk_sub));
+                    entries.push(MenuEntry::checked(
+                        CMD_CLK_24H,
+                        "Formato 24 horas",
+                        style.clock_24h,
+                    ));
+                    entries.push(MenuEntry::checked(
+                        CMD_CLK_SECONDS,
+                        "Mostrar segundero",
+                        style.clock_seconds,
+                    ));
+                    entries.push(MenuEntry::checked(
+                        CMD_CLK_DATE,
+                        "Mostrar fecha",
+                        style.clock_show_date,
+                    ));
+                }
+                ItemKind::Battery => {
+                    let bat_sub: Vec<MenuEntry> = BATTERY_STYLES
+                        .iter()
+                        .enumerate()
+                        .map(|(k, (id_str, lbl))| {
+                            MenuEntry::checked(
+                                CMD_BAT_STYLE_BASE + k,
+                                *lbl,
+                                style.battery_style.eq_ignore_ascii_case(id_str),
+                            )
+                        })
+                        .collect();
+                    entries.push(MenuEntry::submenu("Estilo de Batería", bat_sub));
+                }
+                ItemKind::Separator => {}
             }
 
             if !it.id.is_empty()
@@ -1367,27 +2234,69 @@ fn handle_context_menu(
                     ItemKind::App | ItemKind::Action | ItemKind::Group
                 )
             {
-                let txt = HSTRING::from(format!("Cambiar icono de \"{label_name}\"..."));
-                unsafe {
-                    let _ = AppendMenuW(hmenu, MF_STRING, CMD_PICK_ICON, PCWSTR(txt.as_ptr()));
-                    let _ = AppendMenuW(hmenu, MF_SEPARATOR, 0, PCWSTR::null());
-                }
+                entries.push(MenuEntry::action(
+                    CMD_PICK_ICON,
+                    format!("Cambiar icono de \"{label_name}\"..."),
+                ));
+            }
+            if !policy.locked
+                && !it.is_dynamic
+                && disp_to_pinned.get(idx).copied().flatten().is_some()
+            {
+                entries.push(MenuEntry::danger(CMD_REMOVE_ITEM, "Quitar de la Dockbar"));
+            }
+            if !entries.is_empty() {
+                entries.push(MenuEntry::separator());
             }
         }
     }
 
-    let cfg_txt = HSTRING::from("Configuración de Alioth Dockbar...");
-    let exit_txt = HSTRING::from("Salir de Alioth Dockbar (Rust)");
-    unsafe {
-        let _ = AppendMenuW(
-            hmenu,
-            MF_STRING,
-            CMD_OPEN_SETTINGS,
-            PCWSTR(cfg_txt.as_ptr()),
-        );
-        let _ = AppendMenuW(hmenu, MF_SEPARATOR, 0, PCWSTR::null());
-        let _ = AppendMenuW(hmenu, MF_STRING, CMD_EXIT, PCWSTR(exit_txt.as_ptr()));
-    }
+    let add_sub = vec![
+        MenuEntry::action(CMD_ADD_SEPARATOR, "Separador"),
+        MenuEntry::action(CMD_ADD_CLOCK, "Reloj en el Dock"),
+        MenuEntry::action(CMD_ADD_BATTERY, "Indicador de Batería"),
+    ];
+    let pos_sub = vec![
+        MenuEntry::checked(
+            CMD_POS_BOTTOM,
+            "Abajo",
+            policy.position == DockPosition::Bottom,
+        ),
+        MenuEntry::checked(CMD_POS_TOP, "Arriba", policy.position == DockPosition::Top),
+        MenuEntry::checked(
+            CMD_POS_LEFT,
+            "Izquierda",
+            policy.position == DockPosition::Left,
+        ),
+        MenuEntry::checked(
+            CMD_POS_RIGHT,
+            "Derecha",
+            policy.position == DockPosition::Right,
+        ),
+    ];
+    entries.push(MenuEntry::header("Alioth Dockbar"));
+    entries.push(MenuEntry::submenu("Añadir al Dock", add_sub));
+    entries.push(MenuEntry::submenu("Ubicación en Pantalla", pos_sub));
+    entries.push(MenuEntry::checked(
+        CMD_TOGGLE_OPEN_WINDOWS,
+        "Mostrar programas abiertos",
+        policy.show_open_windows,
+    ));
+    entries.push(MenuEntry::checked(
+        CMD_TOGGLE_LOCKED,
+        "Bloquear iconos del Dock",
+        policy.locked,
+    ));
+    entries.push(MenuEntry::separator());
+    entries.push(MenuEntry::accent(
+        CMD_OPEN_SETTINGS,
+        "Configuración de Alioth Dockbar...",
+    ));
+    entries.push(MenuEntry::separator());
+    entries.push(MenuEntry::danger(
+        CMD_EXIT,
+        "Salir de Alioth Dockbar (Rust)",
+    ));
 
     let mut pt = POINT {
         x: cx.round() as i32,
@@ -1395,27 +2304,54 @@ fn handle_context_menu(
     };
     unsafe {
         let _ = ClientToScreen(hwnd, &mut pt);
-        let _ = SetForegroundWindow(hwnd);
     }
 
-    let cmd = unsafe {
-        TrackPopupMenu(
-            hmenu,
-            TPM_RIGHTBUTTON | TPM_RETURNCMD | TPM_NONOTIFY,
-            pt.x,
-            pt.y,
-            None,
-            hwnd,
-            None,
-        )
-    }
-    .0 as usize;
-
-    unsafe {
-        let _ = DestroyMenu(hmenu);
-    }
+    let cmd = show_context_menu(gfx, hwnd, pt, &entries, style.bg_opacity).unwrap_or(0);
 
     match cmd {
+        CMD_ACTIVATE_WIN => {
+            if let Some(&hw) = matching_hwnds.first() {
+                activate_window(hw);
+            } else if let Some(it) = hit_idx.and_then(|i| items.get(i)) {
+                activate_window(it.hwnd_raw);
+            }
+        }
+        CMD_CLOSE_ALL_WINS => {
+            for hw in matching_hwnds {
+                let hwnd_t = HWND(hw as *mut c_void);
+                unsafe {
+                    let _ = PostMessageW(Some(hwnd_t), WM_CLOSE, WPARAM(0), LPARAM(0));
+                }
+            }
+            if let Some(it) = hit_idx.and_then(|i| items.get(i)) {
+                if it.hwnd_raw != 0 {
+                    let hwnd_t = HWND(it.hwnd_raw as *mut c_void);
+                    unsafe {
+                        let _ = PostMessageW(Some(hwnd_t), WM_CLOSE, WPARAM(0), LPARAM(0));
+                    }
+                }
+            }
+        }
+        CMD_PIN_DYNAMIC => {
+            if let Some(it) = hit_idx.and_then(|i| items.get(i)) {
+                let cache_dir = app_dir().join("cache").join("icons");
+                let icon_path = icon_extract::extract_icon_to_png(&it.target, "", &cache_dir, 128)
+                    .map(|p| p.to_string_lossy().into_owned())
+                    .unwrap_or_default();
+                let new_it = json!({
+                    "id": new_item_id("app"),
+                    "type": "app",
+                    "name": it.name,
+                    "target": it.target,
+                    "args": "",
+                    "icon_path": icon_path,
+                    "run_as_admin": false
+                });
+                if mutate_config_push_item(config_path, new_it).is_ok() {
+                    return ContextMenuResult::ReloadConfig;
+                }
+            }
+        }
         CMD_OPEN_ITEM => {
             if let Some(idx) = hit_idx {
                 if let Some(it) = items.get(idx) {
@@ -1461,9 +2397,22 @@ fn handle_context_menu(
         }
         CMD_UNGROUP_FOLDER => {
             if let Some(it) = hit_idx.and_then(|i| items.get(i)) {
-                if let Err(e) = ungroup_in_config(config_path, &it.id) {
-                    log(&format!("[Group] Error desagrupando carpeta: {e}"));
-                } else {
+                if ungroup_in_config(config_path, &it.id).is_ok() {
+                    return ContextMenuResult::ReloadConfig;
+                }
+            }
+        }
+        CMD_REMOVE_ITEM => {
+            if let Some(p_idx) = hit_idx.and_then(|d| disp_to_pinned.get(d).copied().flatten()) {
+                let res = Config::mutate_file(config_path, |root| {
+                    if let Some(arr) = root.get_mut("items").and_then(|v| v.as_array_mut()) {
+                        if p_idx < arr.len() {
+                            arr.remove(p_idx);
+                        }
+                    }
+                    Ok(())
+                });
+                if res.is_ok() {
                     return ContextMenuResult::ReloadConfig;
                 }
             }
@@ -1479,6 +2428,119 @@ fn handle_context_menu(
                 ) {
                     log(&format!("[Settings] Error abriendo selector de icono: {e}"));
                 }
+            }
+        }
+        CMD_ADD_SEPARATOR => {
+            if mutate_config_push_item(
+                config_path,
+                json!({"id": new_item_id("sep"), "type": "separator"}),
+            )
+            .is_ok()
+            {
+                return ContextMenuResult::ReloadConfig;
+            }
+        }
+        CMD_ADD_CLOCK => {
+            if mutate_config_push_item(
+                config_path,
+                json!({"id": new_item_id("clk"), "type": "clock", "name": "Reloj"}),
+            )
+            .is_ok()
+            {
+                return ContextMenuResult::ReloadConfig;
+            }
+        }
+        CMD_ADD_BATTERY => {
+            if mutate_config_push_item(
+                config_path,
+                json!({"id": new_item_id("bat"), "type": "battery", "name": "Batería"}),
+            )
+            .is_ok()
+            {
+                return ContextMenuResult::ReloadConfig;
+            }
+        }
+        CMD_POS_BOTTOM | CMD_POS_TOP | CMD_POS_LEFT | CMD_POS_RIGHT => {
+            let p_str = match cmd {
+                CMD_POS_TOP => "top",
+                CMD_POS_LEFT => "left",
+                CMD_POS_RIGHT => "right",
+                _ => "bottom",
+            };
+            if mutate_setting(config_path, "general", "position", json!(p_str)).is_ok() {
+                return ContextMenuResult::ReloadConfig;
+            }
+        }
+        CMD_TOGGLE_LOCKED => {
+            if mutate_setting(config_path, "general", "locked", json!(!policy.locked)).is_ok() {
+                return ContextMenuResult::ReloadConfig;
+            }
+        }
+        CMD_TOGGLE_OPEN_WINDOWS => {
+            if mutate_setting(
+                config_path,
+                "general",
+                "show_open_windows",
+                json!(!policy.show_open_windows),
+            )
+            .is_ok()
+            {
+                return ContextMenuResult::ReloadConfig;
+            }
+        }
+        CMD_CLK_24H => {
+            if mutate_setting(
+                config_path,
+                "appearance",
+                "dock_clock_24h",
+                json!(!style.clock_24h),
+            )
+            .is_ok()
+            {
+                return ContextMenuResult::ReloadConfig;
+            }
+        }
+        CMD_CLK_SECONDS => {
+            if mutate_setting(
+                config_path,
+                "appearance",
+                "dock_clock_seconds",
+                json!(!style.clock_seconds),
+            )
+            .is_ok()
+            {
+                return ContextMenuResult::ReloadConfig;
+            }
+        }
+        CMD_CLK_DATE => {
+            if mutate_setting(
+                config_path,
+                "appearance",
+                "dock_clock_show_date",
+                json!(!style.clock_show_date),
+            )
+            .is_ok()
+            {
+                return ContextMenuResult::ReloadConfig;
+            }
+        }
+        c if (CMD_CLK_STYLE_BASE..CMD_CLK_STYLE_BASE + CLOCK_STYLES.len()).contains(&c) => {
+            let st_id = CLOCK_STYLES[c - CMD_CLK_STYLE_BASE].0;
+            if mutate_setting(config_path, "appearance", "dock_clock_style", json!(st_id)).is_ok() {
+                return ContextMenuResult::ReloadConfig;
+            }
+        }
+        c if (CMD_BAT_STYLE_BASE..CMD_BAT_STYLE_BASE + BATTERY_STYLES.len()).contains(&c) => {
+            let st_id = BATTERY_STYLES[c - CMD_BAT_STYLE_BASE].0;
+            if mutate_setting(
+                config_path,
+                "appearance",
+                "dock_battery_style",
+                json!(st_id),
+            )
+            .is_ok()
+            {
+                return ContextMenuResult::ReloadConfig;
             }
         }
         CMD_OPEN_SETTINGS => {
@@ -1497,6 +2559,265 @@ fn handle_context_menu(
     ContextMenuResult::None
 }
 
+fn new_item_id(prefix: &str) -> String {
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    format!("{prefix}_{:x}", nanos & 0xFFFF_FFFF_FFFF)
+}
+
+fn mutate_setting(path: &Path, sec: &str, key: &str, val: Value) -> Result<(), String> {
+    Config::mutate_file(path, |root| {
+        let obj = root
+            .as_object_mut()
+            .ok_or_else(|| "Config inválida".to_string())?;
+        let sec_obj = obj
+            .entry(sec.to_string())
+            .or_insert_with(|| Value::Object(serde_json::Map::new()));
+        if let Some(m) = sec_obj.as_object_mut() {
+            m.insert(key.to_string(), val);
+        }
+        Ok(())
+    })
+    .map(|_| ())
+}
+
+fn mutate_config_push_item(path: &Path, item: Value) -> Result<(), String> {
+    Config::mutate_file(path, |root| {
+        let obj = root
+            .as_object_mut()
+            .ok_or_else(|| "Config inválida".to_string())?;
+        let arr = obj
+            .entry("items".to_string())
+            .or_insert_with(|| Value::Array(Vec::new()));
+        if let Some(v) = arr.as_array_mut() {
+            v.push(item);
+        }
+        Ok(())
+    })
+    .map(|_| ())
+}
+
+fn compute_drag_target(
+    src_disp_idx: usize,
+    src_is_app: bool,
+    cx: f64,
+    cy: f64,
+    items: &[DockItemEntry],
+    rects: &[RectF],
+    vertical: bool,
+) -> Option<DropTarget> {
+    if rects.is_empty() {
+        return None;
+    }
+    let cur_main = if vertical { cy } else { cx };
+    for (i, r) in rects.iter().enumerate() {
+        if i == src_disp_idx || items.get(i).is_some_and(|it| it.is_dynamic) {
+            continue;
+        }
+        let (a, b) = if vertical { (r.y1, r.y2) } else { (r.x1, r.x2) };
+        let span = (b - a).max(1.0);
+        if cur_main >= a && cur_main <= b {
+            let frac = (cur_main - a) / span;
+            if src_is_app
+                && (0.25..=0.75).contains(&frac)
+                && items
+                    .get(i)
+                    .is_some_and(|it| matches!(it.layout.kind, ItemKind::App | ItemKind::Group))
+            {
+                return Some(DropTarget::MergeInto(i));
+            }
+            return Some(DropTarget::Reorder(if frac < 0.5 { i } else { i + 1 }));
+        }
+    }
+
+    let first_r = rects.first()?;
+    let first_mid = if vertical {
+        first_r.center_y()
+    } else {
+        first_r.center_x()
+    };
+    if cur_main < first_mid {
+        return Some(DropTarget::Reorder(0));
+    }
+    Some(DropTarget::Reorder(rects.len()))
+}
+
+fn commit_drag_drop(
+    config_path: &Path,
+    src_pinned: usize,
+    target: DropTarget,
+    disp_to_pinned: &[Option<usize>],
+    log: &mut dyn FnMut(&str),
+) -> bool {
+    let res = Config::mutate_file(config_path, |root| {
+        let arr = root
+            .get_mut("items")
+            .and_then(|v| v.as_array_mut())
+            .ok_or_else(|| "items inválido".to_string())?;
+        if src_pinned >= arr.len() {
+            return Err("Índice origen fuera de rango".to_string());
+        }
+        match target {
+            DropTarget::Reorder(disp_ins) => {
+                let dst_pinned = if disp_ins >= disp_to_pinned.len() {
+                    arr.len()
+                } else {
+                    disp_to_pinned[disp_ins..]
+                        .iter()
+                        .flatten()
+                        .copied()
+                        .next()
+                        .unwrap_or(arr.len())
+                };
+                if dst_pinned == src_pinned || dst_pinned == src_pinned + 1 {
+                    return Ok(());
+                }
+                let moved = arr.remove(src_pinned);
+                let final_dst = if dst_pinned > src_pinned {
+                    (dst_pinned - 1).min(arr.len())
+                } else {
+                    dst_pinned.min(arr.len())
+                };
+                arr.insert(final_dst, moved);
+            }
+            DropTarget::MergeInto(disp_tgt) => {
+                let Some(tgt_pinned) = disp_to_pinned.get(disp_tgt).copied().flatten() else {
+                    return Ok(());
+                };
+                if tgt_pinned >= arr.len() || tgt_pinned == src_pinned {
+                    return Ok(());
+                }
+                let src_val = arr[src_pinned].clone();
+                let tgt_is_group = arr[tgt_pinned]
+                    .get("type")
+                    .and_then(|v| v.as_str())
+                    .is_some_and(|s| s.eq_ignore_ascii_case("group"));
+                if tgt_is_group {
+                    if let Some(obj) = arr[tgt_pinned].as_object_mut() {
+                        let ch = obj
+                            .entry("items".to_string())
+                            .or_insert_with(|| Value::Array(Vec::new()));
+                        if let Some(ch_arr) = ch.as_array_mut() {
+                            ch_arr.push(src_val);
+                        }
+                    }
+                    arr.remove(src_pinned);
+                } else {
+                    let tgt_val = arr[tgt_pinned].clone();
+                    let grp = json!({
+                        "id": new_item_id("grp"),
+                        "type": "group",
+                        "name": "Nueva Carpeta",
+                        "items": [tgt_val, src_val],
+                    });
+                    arr[tgt_pinned] = grp;
+                    arr.remove(src_pinned);
+                }
+            }
+        }
+        Ok(())
+    });
+    if let Err(e) = res {
+        log(&format!("[Drag] Error actualizando orden/carpeta: {e}"));
+        false
+    } else {
+        true
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn handle_dropped_files(
+    hwnd: HWND,
+    dropped: &[(String, POINT)],
+    items: &[DockItemEntry],
+    disp_to_pinned: &[Option<usize>],
+    rects: &[RectF],
+    vertical: bool,
+    config_path: &Path,
+    log: &mut dyn FnMut(&str),
+) -> bool {
+    let cache_dir = app_dir().join("cache").join("icons");
+    let mut changed = false;
+    for (file_path, drop_pt) in dropped {
+        let mut local = *drop_pt;
+        unsafe {
+            let _ = ScreenToClient(hwnd, &mut local);
+        }
+        let lx = f64::from(local.x);
+        let ly = f64::from(local.y);
+        let name = Path::new(file_path)
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .filter(|s| !s.is_empty())
+            .unwrap_or("Acceso")
+            .to_string();
+        let icon_path = icon_extract::extract_icon_to_png(file_path, "", &cache_dir, 128)
+            .map(|p| p.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        let new_entry = json!({
+            "id": new_item_id("app"),
+            "type": "app",
+            "name": name,
+            "target": file_path,
+            "args": "",
+            "icon_path": icon_path,
+            "run_as_admin": false
+        });
+
+        let hit_group_pinned = hit_test_item(rects, lx, ly).and_then(|d_idx| {
+            if items
+                .get(d_idx)
+                .is_some_and(|it| it.layout.kind == ItemKind::Group)
+            {
+                disp_to_pinned.get(d_idx).copied().flatten()
+            } else {
+                None
+            }
+        });
+
+        let res = Config::mutate_file(config_path, |root| {
+            let obj = root
+                .as_object_mut()
+                .ok_or_else(|| "Config inválida".to_string())?;
+            let arr = obj
+                .entry("items".to_string())
+                .or_insert_with(|| Value::Array(Vec::new()))
+                .as_array_mut()
+                .ok_or_else(|| "items inválido".to_string())?;
+            if let Some(g_idx) = hit_group_pinned {
+                if let Some(g_obj) = arr.get_mut(g_idx).and_then(|v| v.as_object_mut()) {
+                    let ch = g_obj
+                        .entry("items".to_string())
+                        .or_insert_with(|| Value::Array(Vec::new()));
+                    if let Some(ch_arr) = ch.as_array_mut() {
+                        ch_arr.push(new_entry);
+                        return Ok(());
+                    }
+                }
+            }
+            let cur_main = if vertical { ly } else { lx };
+            let insert_at = rects
+                .iter()
+                .enumerate()
+                .find(|(idx, r)| {
+                    disp_to_pinned.get(*idx).copied().flatten().is_some()
+                        && cur_main < if vertical { r.center_y() } else { r.center_x() }
+                })
+                .and_then(|(idx, _)| disp_to_pinned.get(idx).copied().flatten())
+                .unwrap_or(arr.len());
+            arr.insert(insert_at.min(arr.len()), new_entry);
+            Ok(())
+        });
+        if res.is_ok() {
+            changed = true;
+            log(&format!("[Drop] Agregado elemento al Dock: {file_path}"));
+        }
+    }
+    changed
+}
+
 fn compute_expanded_region_bounds(
     layout_items: &[LayoutItem],
     cfg: &LayoutConfig,
@@ -1509,9 +2830,15 @@ fn compute_expanded_region_bounds(
     let mut anim_exp = WaveAnimator::new(layout_items.len(), cfg.base_icon_size);
     anim_exp.pill_hover_blend = 1.0;
     let f = anim_exp.compute_frame(layout_items, cfg, f64::from(win_w), f64::from(win_h));
-    let x1 = (f.pill.x1.floor() as i32 - 140).max(0);
-    let x2 = (f.pill.x2.ceil() as i32 + 140).min(win_w);
-    ((x1, 0, x2, win_h), rest_frame.pill)
+    if cfg.position.is_vertical() {
+        let y1 = (f.pill.y1.floor() as i32 - 120).max(0);
+        let y2 = (f.pill.y2.ceil() as i32 + 120).min(win_h);
+        ((0, y1, win_w, y2), rest_frame.pill)
+    } else {
+        let x1 = (f.pill.x1.floor() as i32 - 140).max(0);
+        let x2 = (f.pill.x2.ceil() as i32 + 140).min(win_w);
+        ((x1, 0, x2, win_h), rest_frame.pill)
+    }
 }
 
 struct PendingOverlay {
@@ -1532,6 +2859,8 @@ fn render_frame(
     style: &AppearanceStyle,
     items: &mut [DockItemEntry],
     layout_items: &[LayoutItem],
+    scanner: &RunningWindowsScanner,
+    drag_state: Option<&DragState>,
     animator: &mut WaveAnimator,
     effect_mgr: &mut EffectManager,
     battery_cache: &mut BatteryCache,
@@ -1545,107 +2874,92 @@ fn render_frame(
 ) -> Result<(), String> {
     let frame = animator.compute_frame(layout_items, &style.layout_cfg, win_w, win_h);
     let now_eff = Instant::now();
-    let is_top = style.layout_cfg.top_dock;
-    let floor_y = if is_top {
-        frame.pill.y1 + 5.0
-    } else {
-        frame.pill.y2 - 5.0
+    let pos = style.layout_cfg.position;
+    let vertical = pos.is_vertical();
+    let is_top = pos == DockPosition::Top;
+    let floor_y = match pos {
+        DockPosition::Top => frame.pill.y1 + 5.0,
+        DockPosition::Bottom => frame.pill.y2 - 5.0,
+        DockPosition::Left | DockPosition::Right => frame.pill.y2 - 5.0,
     };
+
+    let main_span = if vertical { win_h } else { win_w };
+    let fit_scale = compute_fit_scale(layout_items, &style.layout_cfg, main_span);
+    let eff_base = style.layout_cfg.base_icon_size * fit_scale;
 
     gfx.begin_draw();
 
-    let pill_r = (style.layout_cfg.corner_radius as f32)
-        .min(frame.pill.height() as f32 * 0.5)
-        .min(frame.pill.width() as f32 * 0.5);
-    let pill_d2d_rect = if style.round_all_corners {
-        D2D_RECT_F {
-            left: frame.pill.x1 as f32,
-            top: frame.pill.y1 as f32,
-            right: frame.pill.x2 as f32,
-            bottom: frame.pill.y2 as f32,
-        }
-    } else if is_top {
-        D2D_RECT_F {
-            left: frame.pill.x1 as f32,
-            top: frame.pill.y1 as f32 - pill_r,
-            right: frame.pill.x2 as f32,
-            bottom: frame.pill.y2 as f32,
-        }
-    } else {
-        D2D_RECT_F {
-            left: frame.pill.x1 as f32,
-            top: frame.pill.y1 as f32,
-            right: frame.pill.x2 as f32,
-            bottom: frame.pill.y2 as f32 + pill_r,
-        }
-    };
-    let pill_rr = D2D1_ROUNDED_RECT {
-        rect: pill_d2d_rect,
-        radiusX: pill_r,
-        radiusY: pill_r,
-    };
-
-    unsafe {
-        gfx.d2d_ctx.FillRoundedRectangle(&pill_rr, &res.pill_bg);
-    }
-    if style.border_enabled && style.border_color.a > 0.01 {
-        let inset = style.border_width * 0.5;
-        let b_rr = D2D1_ROUNDED_RECT {
-            rect: D2D_RECT_F {
-                left: pill_d2d_rect.left + inset,
-                top: pill_d2d_rect.top + inset,
-                right: pill_d2d_rect.right - inset,
-                bottom: pill_d2d_rect.bottom - inset,
-            },
-            radiusX: (pill_r - inset).max(1.0),
-            radiusY: (pill_r - inset).max(1.0),
-        };
-        unsafe {
-            gfx.d2d_ctx
-                .DrawRoundedRectangle(&b_rr, &res.pill_border, style.border_width, None);
-        }
-    }
+    draw_dock_pill(gfx, res, style, &frame.pill, eff_base);
 
     let mut overlays: Vec<PendingOverlay> = Vec::new();
+    let mut clock_style_spec = ClockStyleSpec {
+        style_name: &style.clock_style,
+        clock_24h: style.clock_24h,
+        show_seconds: style.clock_seconds,
+        show_date: style.clock_show_date,
+        color_rgb: style.clock_color_rgb,
+        font_family: &style.clock_font_family,
+        font_scale: style.clock_font_scale,
+        font_bold: style.clock_font_bold,
+        font_italic: style.clock_font_italic,
+    };
+    let _ = &mut clock_style_spec;
 
     for (i, item) in items.iter().enumerate() {
         let base_r = frame.item_rects[i];
         if item.layout.kind == ItemKind::Separator {
-            let cx = base_r.center_x() as f32;
-            let sep_h = (frame.pill.height() * 0.58) as f32;
-            let y1 = frame.pill.y1 as f32 + (frame.pill.height() as f32 - sep_h) * 0.5;
-            let y2 = y1 + sep_h;
-            unsafe {
-                gfx.d2d_ctx.DrawLine(
-                    Vector2 { x: cx, y: y1 },
-                    Vector2 { x: cx, y: y2 },
-                    &res.separator,
-                    style.separator_width,
-                    None,
-                );
-            }
+            draw_dock_separator(gfx, res, style, &frame.pill, base_r, vertical);
             continue;
         }
 
-        let pose_opt = effect_mgr.eval_item(
-            &item.id,
-            now_eff,
-            style.effect_duration,
-            style.layout_cfg.base_icon_size,
-        );
+        let is_drag_src = drag_state.is_some_and(|ds| ds.src_disp_idx == i);
+        let merge_target = drag_state
+            .and_then(|ds| ds.target)
+            .is_some_and(|t| t == DropTarget::MergeInto(i));
+
+        if merge_target {
+            let aura = D2D1_ROUNDED_RECT {
+                rect: D2D_RECT_F {
+                    left: base_r.x1 as f32 - 5.0,
+                    top: base_r.y1 as f32 - 5.0,
+                    right: base_r.x2 as f32 + 5.0,
+                    bottom: base_r.y2 as f32 + 5.0,
+                },
+                radiusX: 16.0,
+                radiusY: 16.0,
+            };
+            set_rgba(&res.fx_brush, 56, 189, 248, 70);
+            unsafe {
+                gfx.d2d_ctx.FillRoundedRectangle(&aura, &res.fx_brush);
+            }
+            set_rgba(&res.fx_brush, 56, 189, 248, 225);
+            unsafe {
+                gfx.d2d_ctx
+                    .DrawRoundedRectangle(&aura, &res.fx_brush, 2.2, None);
+            }
+        }
+
+        let pose_opt = effect_mgr.eval_item(&item.id, now_eff, style.effect_duration, eff_base);
         let (bounce_dy, eff_scale) = pose_opt
             .map(|p| (p.bounce_dy, p.eff_scale))
             .unwrap_or((0.0, 1.0));
 
         let raw_h = base_r.height();
         let raw_w = base_r.width();
-        let item_y = if is_top {
+        let item_y = if vertical {
+            base_r.y1
+        } else if is_top {
             (base_r.y1 - bounce_dy).min((win_h - raw_h - 2.0).max(0.0))
         } else {
             (base_r.y1 + bounce_dy).max(2.0)
         };
         let icx = base_r.center_x();
         let icy = item_y + raw_h * 0.5;
+        let item_floor = if vertical {
+            icy + raw_h * 0.45
+        } else {
+            floor_y
+        };
 
         if let Some(pose) = pose_opt {
             draw_under_icon(
@@ -1656,8 +2970,8 @@ fn render_frame(
                 icx,
                 icy,
                 raw_h,
-                style.layout_cfg.base_icon_size,
-                floor_y,
+                eff_base,
+                item_floor,
                 style.effect_base_rgb,
                 style.effect_hi_rgb,
             );
@@ -1673,7 +2987,7 @@ fn render_frame(
                     icy,
                     item_y,
                     size: raw_h,
-                    floor_y,
+                    floor_y: item_floor,
                 });
             }
         }
@@ -1687,13 +3001,35 @@ fn render_frame(
             y2: icy + scaled_h * 0.5,
         };
 
+        let norm_mult = if style.standardize_icon_sizes || item.normalize_icon {
+            f64::from(item.trim_scale)
+        } else {
+            1.0
+        };
+        let eff_draw_scale = (item.icon_scale * norm_mult).clamp(0.5, 1.45);
+        let item_alpha = if is_drag_src { 0.35 } else { 1.0 };
+
         match item.layout.kind {
             ItemKind::Clock => {
-                draw_clock_item(gfx, res, style, adj_rect);
+                draw_dock_clock(
+                    gfx,
+                    &res.fx_brush,
+                    &res.round_stroke,
+                    &mut res.clock_formats,
+                    &clock_style_spec,
+                    adj_rect,
+                );
             }
             ItemKind::Battery => {
                 if let Some(bmp) = item.bitmap.as_ref() {
-                    draw_scaled_bitmap(&gfx.d2d_ctx, bmp, adj_rect, item.icon_scale, is_top);
+                    draw_scaled_bitmap(
+                        &gfx.d2d_ctx,
+                        bmp,
+                        adj_rect,
+                        eff_draw_scale,
+                        pos,
+                        item_alpha,
+                    );
                 } else {
                     let bat_info = battery_cache.get();
                     let font_px = (adj_rect.height() as f32
@@ -1720,7 +3056,14 @@ fn render_frame(
             }
             ItemKind::Group => {
                 if let Some(bmp) = item.bitmap.as_ref() {
-                    draw_scaled_bitmap(&gfx.d2d_ctx, bmp, adj_rect, item.icon_scale, is_top);
+                    draw_scaled_bitmap(
+                        &gfx.d2d_ctx,
+                        bmp,
+                        adj_rect,
+                        eff_draw_scale,
+                        pos,
+                        item_alpha,
+                    );
                 } else {
                     let dst = D2D_RECT_F {
                         left: adj_rect.x1 as f32,
@@ -1728,7 +3071,7 @@ fn render_frame(
                         right: adj_rect.x2 as f32,
                         bottom: adj_rect.y2 as f32,
                     };
-                    draw_group_fallback_icon(
+                    crate::icons::draw_group_fallback_icon(
                         &gfx.d2d_ctx,
                         &res.fx_brush,
                         &res.round_stroke,
@@ -1740,7 +3083,14 @@ fn render_frame(
             }
             ItemKind::Action => {
                 if let Some(bmp) = item.bitmap.as_ref() {
-                    draw_scaled_bitmap(&gfx.d2d_ctx, bmp, adj_rect, item.icon_scale, is_top);
+                    draw_scaled_bitmap(
+                        &gfx.d2d_ctx,
+                        bmp,
+                        adj_rect,
+                        eff_draw_scale,
+                        pos,
+                        item_alpha,
+                    );
                 } else {
                     let dst = D2D_RECT_F {
                         left: adj_rect.x1 as f32,
@@ -1759,15 +3109,44 @@ fn render_frame(
             }
             _ => {
                 if let Some(bmp) = item.bitmap.as_ref() {
-                    draw_scaled_bitmap(&gfx.d2d_ctx, bmp, adj_rect, item.icon_scale, is_top);
+                    draw_scaled_bitmap(
+                        &gfx.d2d_ctx,
+                        bmp,
+                        adj_rect,
+                        eff_draw_scale,
+                        pos,
+                        item_alpha,
+                    );
                 } else {
                     draw_placeholder_item(gfx, res, item, adj_rect);
                 }
             }
         }
+
+        // Indicador de app en ejecución (en los 4 bordes y 5 estilos)
+        if style.show_running_indicators
+            && !matches!(item.layout.kind, ItemKind::Clock | ItemKind::Battery)
+            && !match_item_windows(item, &scanner.records).is_empty()
+        {
+            let ind_center = match pos {
+                DockPosition::Top => (icx as f32, (frame.pill.y1 + 5.0) as f32),
+                DockPosition::Left => ((frame.pill.x1 + 5.0) as f32, icy as f32),
+                DockPosition::Right => ((frame.pill.x2 - 5.0) as f32, icy as f32),
+                DockPosition::Bottom => (icx as f32, (frame.pill.y2 - 5.0) as f32),
+            };
+            draw_running_indicator(
+                &gfx.d2d_ctx,
+                &res.fx_brush,
+                &style.indicator_style,
+                &style.indicator_color,
+                style.indicator_size,
+                ind_center,
+                vertical,
+                raw_h as f32,
+            );
+        }
     }
 
-    // Fase 2 de efectos sobre todos los iconos (gota cayendo, corona y perlas líquidas)
     for ov in overlays {
         draw_over_icon(
             &gfx.d2d_ctx,
@@ -1784,7 +3163,89 @@ fn render_frame(
         );
     }
 
-    if style.show_labels && !flyout_open {
+    // Barra de inserción + fantasma durante drag-and-drop interno
+    if let Some(ds) = drag_state {
+        if let Some(DropTarget::Reorder(ins_idx)) = ds.target {
+            let line_pos = if ins_idx == 0 {
+                frame
+                    .item_rects
+                    .first()
+                    .map(|r| if vertical { r.y1 - 4.0 } else { r.x1 - 4.0 })
+                    .unwrap_or(0.0)
+            } else if ins_idx >= frame.item_rects.len() {
+                frame
+                    .item_rects
+                    .last()
+                    .map(|r| if vertical { r.y2 + 4.0 } else { r.x2 + 4.0 })
+                    .unwrap_or(0.0)
+            } else {
+                let r_prev = frame.item_rects[ins_idx - 1];
+                let r_next = frame.item_rects[ins_idx];
+                if vertical {
+                    0.5 * (r_prev.y2 + r_next.y1)
+                } else {
+                    0.5 * (r_prev.x2 + r_next.x1)
+                }
+            };
+            set_rgba(&res.fx_brush, 96, 165, 250, 240);
+            unsafe {
+                if vertical {
+                    gfx.d2d_ctx.DrawLine(
+                        Vector2 {
+                            x: frame.pill.x1 as f32 + 8.0,
+                            y: line_pos as f32,
+                        },
+                        Vector2 {
+                            x: frame.pill.x2 as f32 - 8.0,
+                            y: line_pos as f32,
+                        },
+                        &res.fx_brush,
+                        3.5,
+                        Some(&res.round_stroke),
+                    );
+                } else {
+                    gfx.d2d_ctx.DrawLine(
+                        Vector2 {
+                            x: line_pos as f32,
+                            y: frame.pill.y1 as f32 + 8.0,
+                        },
+                        Vector2 {
+                            x: line_pos as f32,
+                            y: frame.pill.y2 as f32 - 8.0,
+                        },
+                        &res.fx_brush,
+                        3.5,
+                        Some(&res.round_stroke),
+                    );
+                }
+            }
+        }
+        if let Some(src_it) = items.get(ds.src_disp_idx) {
+            if let Some(bmp) = src_it.bitmap.as_ref() {
+                let g_sz = (eff_base * 0.92).max(28.0) as f32;
+                let gx = ds.cursor_x as f32 - g_sz * 0.5;
+                let gy = ds.cursor_y as f32 - g_sz * 0.5;
+                let gr = D2D_RECT_F {
+                    left: gx,
+                    top: gy,
+                    right: gx + g_sz,
+                    bottom: gy + g_sz,
+                };
+                unsafe {
+                    gfx.d2d_ctx.DrawBitmap(
+                        bmp,
+                        Some(&gr),
+                        0.82,
+                        D2D1_INTERPOLATION_MODE_MULTI_SAMPLE_LINEAR,
+                        None,
+                        None,
+                    );
+                }
+            }
+        }
+    }
+
+    if style.show_labels && !flyout_open && drag_state.is_none() {
         if let Some(idx) = animator.hovered_index {
             if let Some(item) = items.get(idx) {
                 if item.layout.kind != ItemKind::Separator && !effect_mgr.has_item(&item.id) {
@@ -1832,87 +3293,370 @@ fn render_frame(
     Ok(())
 }
 
+fn draw_dock_pill(
+    gfx: &GfxContext,
+    res: &mut RenderResources,
+    style: &AppearanceStyle,
+    pill: &RectF,
+    _eff_base: f64,
+) {
+    let ctx = &gfx.d2d_ctx;
+    let pos = style.layout_cfg.position;
+    let pill_w = pill.width() as f32;
+    let pill_h = pill.height() as f32;
+    let pill_r = (style.layout_cfg.corner_radius as f32)
+        .min(pill_h * 0.5)
+        .min(pill_w * 0.5);
+
+    let bg_tilt = style.layout_cfg.bg_tilt as f32;
+    if bg_tilt > 0.5 && !pos.is_vertical() {
+        let tilt_inset = ((pill_h * 0.72).min(pill_w * 0.16) * (bg_tilt / 40.0)).round();
+        let (top_ins, bot_ins) = if pos == DockPosition::Top {
+            (0.0, tilt_inset)
+        } else {
+            (tilt_inset, 0.0)
+        };
+        if let Ok(geom) = gfx.create_rounded_trapezoid_geometry(
+            pill.x1 as f32,
+            pill.y1 as f32,
+            pill.x2 as f32,
+            pill.y2 as f32,
+            top_ins,
+            bot_ins,
+            pill_r,
+        ) {
+            unsafe {
+                ctx.FillGeometry(&geom, &res.pill_bg, None);
+            }
+            // Sutil borde de profundidad en la arista frontal del trapecio 3D
+            let rim_a = ((style.bg_opacity * 0.24 * 255.0).round() as u8).clamp(14, 90);
+            let rim_y = if pos == DockPosition::Top {
+                pill.y1 as f32 + 2.0
+            } else {
+                pill.y2 as f32 - 2.0
+            };
+            set_rgba(&res.fx_brush, 255, 255, 255, rim_a);
+            unsafe {
+                ctx.DrawLine(
+                    Vector2 {
+                        x: pill.x1 as f32 + pill_r * 0.5,
+                        y: rim_y,
+                    },
+                    Vector2 {
+                        x: pill.x2 as f32 - pill_r * 0.5,
+                        y: rim_y,
+                    },
+                    &res.fx_brush,
+                    2.0,
+                    None,
+                );
+            }
+            if style.border_enabled && style.border_color.a > 0.01 {
+                let bw = style.border_width;
+                let (br, bg, bb) = style.border_rgb;
+                match style.border_style.as_str() {
+                    "neon" => {
+                        set_rgba(
+                            &res.fx_brush,
+                            br,
+                            bg,
+                            bb,
+                            ((style.border_color.a * 0.35 * 255.0) as u8).max(15),
+                        );
+                        unsafe {
+                            ctx.DrawGeometry(&geom, &res.fx_brush, bw * 3.0, None);
+                            ctx.DrawGeometry(&geom, &res.pill_border, bw, None);
+                        }
+                    }
+                    "double" => {
+                        let w1 = (bw * 0.55).max(1.0);
+                        unsafe {
+                            ctx.DrawGeometry(&geom, &res.pill_border, w1, None);
+                        }
+                        let ins = bw + 3.0;
+                        if let Ok(inner_geom) = gfx.create_rounded_trapezoid_geometry(
+                            pill.x1 as f32 + ins,
+                            pill.y1 as f32 + ins,
+                            pill.x2 as f32 - ins,
+                            pill.y2 as f32 - ins,
+                            top_ins,
+                            bot_ins,
+                            (pill_r - ins).max(2.0),
+                        ) {
+                            unsafe {
+                                ctx.DrawGeometry(&inner_geom, &res.pill_border, w1, None);
+                            }
+                        }
+                    }
+                    "dashed" | "dotted" => unsafe {
+                        ctx.DrawGeometry(
+                            &geom,
+                            &res.pill_border,
+                            bw,
+                            res.border_dash_stroke.as_ref(),
+                        );
+                    },
+                    _ => unsafe {
+                        ctx.DrawGeometry(&geom, &res.pill_border, bw, None);
+                    },
+                }
+            }
+            return;
+        }
+    }
+
+    let pill_d2d_rect = if style.round_all_corners || style.edge_offset > 0 {
+        D2D_RECT_F {
+            left: pill.x1 as f32,
+            top: pill.y1 as f32,
+            right: pill.x2 as f32,
+            bottom: pill.y2 as f32,
+        }
+    } else {
+        match pos {
+            DockPosition::Top => D2D_RECT_F {
+                left: pill.x1 as f32,
+                top: pill.y1 as f32 - pill_r,
+                right: pill.x2 as f32,
+                bottom: pill.y2 as f32,
+            },
+            DockPosition::Left => D2D_RECT_F {
+                left: pill.x1 as f32 - pill_r,
+                top: pill.y1 as f32,
+                right: pill.x2 as f32,
+                bottom: pill.y2 as f32,
+            },
+            DockPosition::Right => D2D_RECT_F {
+                left: pill.x1 as f32,
+                top: pill.y1 as f32,
+                right: pill.x2 as f32 + pill_r,
+                bottom: pill.y2 as f32,
+            },
+            DockPosition::Bottom => D2D_RECT_F {
+                left: pill.x1 as f32,
+                top: pill.y1 as f32,
+                right: pill.x2 as f32,
+                bottom: pill.y2 as f32 + pill_r,
+            },
+        }
+    };
+    let pill_rr = D2D1_ROUNDED_RECT {
+        rect: pill_d2d_rect,
+        radiusX: pill_r,
+        radiusY: pill_r,
+    };
+
+    unsafe {
+        ctx.FillRoundedRectangle(&pill_rr, &res.pill_bg);
+    }
+
+    if style.border_enabled && style.border_color.a > 0.01 {
+        let bw = style.border_width;
+        let inset = bw * 0.5;
+        let b_rr = D2D1_ROUNDED_RECT {
+            rect: D2D_RECT_F {
+                left: pill_d2d_rect.left + inset,
+                top: pill_d2d_rect.top + inset,
+                right: pill_d2d_rect.right - inset,
+                bottom: pill_d2d_rect.bottom - inset,
+            },
+            radiusX: (pill_r - inset).max(1.0),
+            radiusY: (pill_r - inset).max(1.0),
+        };
+        let (br, bg, bb) = style.border_rgb;
+        match style.border_style.as_str() {
+            "neon" => {
+                set_rgba(
+                    &res.fx_brush,
+                    br,
+                    bg,
+                    bb,
+                    ((style.border_color.a * 0.35 * 255.0) as u8).max(15),
+                );
+                unsafe {
+                    ctx.DrawRoundedRectangle(&b_rr, &res.fx_brush, bw * 3.0, None);
+                    ctx.DrawRoundedRectangle(&b_rr, &res.pill_border, bw, None);
+                }
+            }
+            "double" => {
+                let w1 = (bw * 0.55).max(1.0);
+                unsafe {
+                    ctx.DrawRoundedRectangle(&b_rr, &res.pill_border, w1, None);
+                }
+                let ins2 = bw + 3.0;
+                let in_rr = D2D1_ROUNDED_RECT {
+                    rect: D2D_RECT_F {
+                        left: b_rr.rect.left + ins2,
+                        top: b_rr.rect.top + ins2,
+                        right: b_rr.rect.right - ins2,
+                        bottom: b_rr.rect.bottom - ins2,
+                    },
+                    radiusX: (b_rr.radiusX - ins2).max(1.0),
+                    radiusY: (b_rr.radiusY - ins2).max(1.0),
+                };
+                if in_rr.rect.right > in_rr.rect.left + 12.0
+                    && in_rr.rect.bottom > in_rr.rect.top + 12.0
+                {
+                    unsafe {
+                        ctx.DrawRoundedRectangle(&in_rr, &res.pill_border, w1, None);
+                    }
+                }
+            }
+            "dashed" | "dotted" => unsafe {
+                ctx.DrawRoundedRectangle(
+                    &b_rr,
+                    &res.pill_border,
+                    bw,
+                    res.border_dash_stroke.as_ref(),
+                );
+            },
+            _ => unsafe {
+                ctx.DrawRoundedRectangle(&b_rr, &res.pill_border, bw, None);
+            },
+        }
+    }
+}
+
+fn draw_dock_separator(
+    gfx: &GfxContext,
+    res: &RenderResources,
+    style: &AppearanceStyle,
+    pill: &RectF,
+    base_r: RectF,
+    vertical: bool,
+) {
+    let ctx = &gfx.d2d_ctx;
+    let sw = style.separator_width;
+    let (sr, sg, sb) = style.separator_rgb;
+    let (p1, p2, off_vec) = if vertical {
+        let cy = base_r.center_y() as f32;
+        let sep_len = (pill.width() * 0.58) as f32;
+        let x1 = pill.x1 as f32 + (pill.width() as f32 - sep_len) * 0.5;
+        let x2 = x1 + sep_len;
+        (
+            Vector2 { x: x1, y: cy },
+            Vector2 { x: x2, y: cy },
+            Vector2 {
+                x: 0.0,
+                y: sw.max(2.0),
+            },
+        )
+    } else {
+        let cx = base_r.center_x() as f32;
+        let sep_len = (pill.height() * 0.58) as f32;
+        let y1 = pill.y1 as f32 + (pill.height() as f32 - sep_len) * 0.5;
+        let y2 = y1 + sep_len;
+        (
+            Vector2 { x: cx, y: y1 },
+            Vector2 { x: cx, y: y2 },
+            Vector2 {
+                x: sw.max(2.0),
+                y: 0.0,
+            },
+        )
+    };
+
+    match style.separator_style.as_str() {
+        "double" => {
+            let w1 = (sw * 0.55).max(1.0);
+            unsafe {
+                ctx.DrawLine(
+                    Vector2 {
+                        x: p1.x - off_vec.x,
+                        y: p1.y - off_vec.y,
+                    },
+                    Vector2 {
+                        x: p2.x - off_vec.x,
+                        y: p2.y - off_vec.y,
+                    },
+                    &res.separator,
+                    w1,
+                    None,
+                );
+                ctx.DrawLine(
+                    Vector2 {
+                        x: p1.x + off_vec.x,
+                        y: p1.y + off_vec.y,
+                    },
+                    Vector2 {
+                        x: p2.x + off_vec.x,
+                        y: p2.y + off_vec.y,
+                    },
+                    &res.separator,
+                    w1,
+                    None,
+                );
+            }
+        }
+        "glow" => {
+            set_rgba(
+                &res.fx_brush,
+                sr,
+                sg,
+                sb,
+                ((style.separator_color.a * 0.35 * 255.0) as u8).max(18),
+            );
+            unsafe {
+                ctx.DrawLine(p1, p2, &res.fx_brush, sw + 6.0, Some(&res.round_stroke));
+                ctx.DrawLine(p1, p2, &res.separator, sw, Some(&res.round_stroke));
+            }
+        }
+        "dashed" | "dotted" => unsafe {
+            ctx.DrawLine(p1, p2, &res.separator, sw, res.sep_dash_stroke.as_ref());
+        },
+        _ => unsafe {
+            ctx.DrawLine(p1, p2, &res.separator, sw, None);
+        },
+    }
+}
+
 fn draw_scaled_bitmap(
     ctx: &windows::Win32::Graphics::Direct2D::ID2D1DeviceContext,
-    bmp: &windows::Win32::Graphics::Direct2D::ID2D1Bitmap1,
+    bmp: &ID2D1Bitmap1,
     r: RectF,
     scale: f64,
-    is_top: bool,
+    pos: DockPosition,
+    alpha: f32,
 ) {
     let w = r.width() * scale;
     let h = r.height() * scale;
     let cx = r.center_x();
-    let dst = if is_top {
-        D2D_RECT_F {
+    let cy = r.center_y();
+    let dst = match pos {
+        DockPosition::Top => D2D_RECT_F {
             left: (cx - w * 0.5) as f32,
             top: r.y1 as f32,
             right: (cx + w * 0.5) as f32,
             bottom: (r.y1 + h) as f32,
-        }
-    } else {
-        D2D_RECT_F {
+        },
+        DockPosition::Left => D2D_RECT_F {
+            left: r.x1 as f32,
+            top: (cy - h * 0.5) as f32,
+            right: (r.x1 + w) as f32,
+            bottom: (cy + h * 0.5) as f32,
+        },
+        DockPosition::Right => D2D_RECT_F {
+            left: (r.x2 - w) as f32,
+            top: (cy - h * 0.5) as f32,
+            right: r.x2 as f32,
+            bottom: (cy + h * 0.5) as f32,
+        },
+        DockPosition::Bottom => D2D_RECT_F {
             left: (cx - w * 0.5) as f32,
             top: (r.y2 - h) as f32,
             right: (cx + w * 0.5) as f32,
             bottom: r.y2 as f32,
-        }
+        },
     };
     unsafe {
         ctx.DrawBitmap(
             bmp,
             Some(&dst),
-            1.0,
+            alpha,
             D2D1_INTERPOLATION_MODE_MULTI_SAMPLE_LINEAR,
             None,
             None,
         );
-    }
-}
-
-fn draw_clock_item(gfx: &GfxContext, res: &mut RenderResources, style: &AppearanceStyle, r: RectF) {
-    let ctx = &gfx.d2d_ctx;
-    let rr = D2D1_ROUNDED_RECT {
-        rect: D2D_RECT_F {
-            left: r.x1 as f32,
-            top: r.y1 as f32,
-            right: r.x2 as f32,
-            bottom: r.y2 as f32,
-        },
-        radiusX: (r.height() * 0.22) as f32,
-        radiusY: (r.height() * 0.22) as f32,
-    };
-    unsafe {
-        ctx.FillRoundedRectangle(&rr, &res.clock_bg);
-        ctx.DrawRoundedRectangle(&rr, &res.clock_border, 1.2, None);
-    }
-
-    let st = unsafe { GetLocalTime() };
-    let text = if style.clock_24h {
-        format!("{:02}:{:02}", st.wHour, st.wMinute)
-    } else {
-        let h12 = match st.wHour % 12 {
-            0 => 12,
-            v => v,
-        };
-        let ampm = if st.wHour >= 12 { "PM" } else { "AM" };
-        format!("{h12}:{:02} {ampm}", st.wMinute)
-    };
-
-    let font_px = (r.height() as f32 * 0.36 * style.clock_font_scale)
-        .round()
-        .clamp(11.0, 56.0) as u32;
-    if let Some(fmt) = res.get_clock_format(gfx, style, font_px) {
-        let h_txt: Vec<u16> = text.encode_utf16().collect();
-        unsafe {
-            ctx.DrawText(
-                &h_txt,
-                &fmt,
-                &rr.rect,
-                &res.clock_fg,
-                D2D1_DRAW_TEXT_OPTIONS_NONE,
-                DWRITE_MEASURING_MODE_NATURAL,
-            );
-        }
     }
 }
 
@@ -2054,19 +3798,37 @@ fn draw_hover_label(
 
     let pad_x = (style.label_font_size * 0.65).max(10.0) as f64;
     let pad_y = (style.label_font_size * 0.30).max(5.0) as f64;
-    let lbl_w = text_w + pad_x * 2.0;
+    let lbl_w = (text_w + pad_x * 2.0).min((win_w - 8.0).max(40.0));
     let lbl_h = text_h + pad_y * 2.0;
 
-    let cx = item_rect.center_x();
-    let lbl_x1 = (cx - lbl_w * 0.5).clamp(4.0, (win_w - lbl_w - 4.0).max(4.0));
-    let lbl_x2 = lbl_x1 + lbl_w;
-    let (lbl_y1, lbl_y2) = if style.layout_cfg.top_dock {
-        let y1 = (pill.y2.max(item_rect.y2) + 6.0).min((win_h - lbl_h - 2.0).max(2.0));
-        (y1, y1 + lbl_h)
-    } else {
-        let y2 = (pill.y1.min(item_rect.y1) - 6.0).max(lbl_h + 2.0);
-        ((y2 - lbl_h).max(2.0), y2)
+    let (lbl_x1, lbl_y1) = match style.layout_cfg.position {
+        DockPosition::Top => {
+            let cx = item_rect.center_x();
+            let x1 = (cx - lbl_w * 0.5).clamp(4.0, (win_w - lbl_w - 4.0).max(4.0));
+            let y1 = (pill.y2.max(item_rect.y2) + 6.0).min((win_h - lbl_h - 2.0).max(2.0));
+            (x1, y1)
+        }
+        DockPosition::Left => {
+            let cy = item_rect.center_y();
+            let x1 = (pill.x2.max(item_rect.x2) + 8.0).min((win_w - lbl_w - 4.0).max(4.0));
+            let y1 = (cy - lbl_h * 0.5).clamp(4.0, (win_h - lbl_h - 4.0).max(4.0));
+            (x1, y1)
+        }
+        DockPosition::Right => {
+            let cy = item_rect.center_y();
+            let x2 = (pill.x1.min(item_rect.x1) - 8.0).max(lbl_w + 4.0);
+            let y1 = (cy - lbl_h * 0.5).clamp(4.0, (win_h - lbl_h - 4.0).max(4.0));
+            ((x2 - lbl_w).max(4.0), y1)
+        }
+        DockPosition::Bottom => {
+            let cx = item_rect.center_x();
+            let x1 = (cx - lbl_w * 0.5).clamp(4.0, (win_w - lbl_w - 4.0).max(4.0));
+            let y2 = (pill.y1.min(item_rect.y1) - 6.0).max(lbl_h + 2.0);
+            (x1, (y2 - lbl_h).max(2.0))
+        }
     };
+    let lbl_x2 = lbl_x1 + lbl_w;
+    let lbl_y2 = lbl_y1 + lbl_h;
 
     let rr = D2D1_ROUNDED_RECT {
         rect: D2D_RECT_F {
@@ -2169,12 +3931,16 @@ fn client_cursor_pos(hwnd: HWND) -> Option<(f64, f64)> {
     None
 }
 
-fn schedule_next_minute_timer(hwnd: HWND) {
+fn schedule_clock_timer(hwnd: HWND, one_sec: bool) {
     let st = unsafe { GetLocalTime() };
-    let ms = ((60u32.saturating_sub(u32::from(st.wSecond))) * 1000)
-        .saturating_sub(u32::from(st.wMilliseconds))
-        .max(100)
-        + 50;
+    let ms = if one_sec {
+        (1000u32.saturating_sub(u32::from(st.wMilliseconds))).max(60) + 20
+    } else {
+        ((60u32.saturating_sub(u32::from(st.wSecond))) * 1000)
+            .saturating_sub(u32::from(st.wMilliseconds))
+            .max(100)
+            + 50
+    };
     unsafe {
         let _ = SetTimer(Some(hwnd), TIMER_CLOCK_ID, ms, None);
     }
@@ -2312,10 +4078,22 @@ unsafe extern "system" fn wnd_proc(
                 state.dirty = true;
                 return LRESULT(0);
             }
+            WM_LBUTTONDOWN => {
+                let x = (lparam.0 & 0xFFFF) as i16 as f64;
+                let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as f64;
+                state.lbtn_down_at = Some((x, y));
+                state.lbtn_is_down = true;
+                return LRESULT(0);
+            }
             WM_LBUTTONUP => {
                 let x = (lparam.0 & 0xFFFF) as i16 as f64;
                 let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as f64;
+                state.lbtn_is_down = false;
                 state.pending_click = Some((x, y));
+                return LRESULT(0);
+            }
+            WM_CAPTURECHANGED => {
+                state.capture_lost = true;
                 return LRESULT(0);
             }
             WM_RBUTTONUP => {
@@ -2324,12 +4102,36 @@ unsafe extern "system" fn wnd_proc(
                 state.pending_context_menu = Some((x, y));
                 return LRESULT(0);
             }
+            WM_DROPFILES => {
+                let hdrop = HDROP(wparam.0 as *mut c_void);
+                let mut drop_pt = POINT::default();
+                let count = DragQueryFileW(hdrop, 0xFFFF_FFFF, None);
+                let _ = windows::Win32::UI::Shell::DragQueryPoint(hdrop, &mut drop_pt);
+                let mut screen_pt = drop_pt;
+                let _ = ClientToScreen(hwnd, &mut screen_pt);
+                for idx in 0..count {
+                    let needed = DragQueryFileW(hdrop, idx, None);
+                    if needed > 0 {
+                        let mut buf = vec![0u16; (needed as usize) + 2];
+                        let got = DragQueryFileW(hdrop, idx, Some(&mut buf));
+                        if got > 0 {
+                            let path_str = String::from_utf16_lossy(&buf[..got as usize]);
+                            state.pending_dropped_files.push((path_str, screen_pt));
+                        }
+                    }
+                }
+                DragFinish(hdrop);
+                return LRESULT(0);
+            }
             WM_TIMER => {
                 match wparam.0 {
                     TIMER_CLOCK_ID => state.clock_tick = true,
                     TIMER_AUTOHIDE_WATCH_ID => state.autohide_watch_tick = true,
                     TIMER_GROUP_HOVER_ID => state.group_hover_tick = true,
                     TIMER_FLYOUT_WATCH_ID => state.flyout_watch_tick = true,
+                    TIMER_PREVIEW_HOVER_ID => state.preview_hover_tick = true,
+                    TIMER_PREVIEW_WATCH_ID => state.preview_watch_tick = true,
+                    TIMER_SHELL_RESCAN_ID => state.shell_rescan_tick = true,
                     TIMER_SHOW_DESKTOP_Z_ID => state.show_desktop_z_tick = true,
                     _ => {}
                 }

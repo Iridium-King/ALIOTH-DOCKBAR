@@ -28,15 +28,20 @@ pub fn data_dir() -> PathBuf {
 }
 
 /// Devuelve el directorio raíz de recursos de la aplicación: busca `settings.html`
-/// en `app_dir()` y hasta 4 directorios padre (útil al ejecutar desde `target/release`).
+/// o `assets/` en `app_dir()`, sus directorios padre (hasta 10 niveles, útil en
+/// `target/release` o `target/debug/build/.../out`) y `current_dir()`.
 pub fn resource_dir() -> PathBuf {
     let exe_dir = app_dir();
-    if exe_dir.join("settings.html").is_file() {
-        return exe_dir;
+    for cand in std::iter::once(exe_dir.as_path()).chain(exe_dir.ancestors().skip(1).take(10)) {
+        if cand.join("settings.html").is_file() || cand.join("assets").is_dir() {
+            return cand.to_path_buf();
+        }
     }
-    for anc in exe_dir.ancestors().skip(1).take(4) {
-        if anc.join("settings.html").is_file() {
-            return anc.to_path_buf();
+    if let Ok(cwd) = std::env::current_dir() {
+        for cand in std::iter::once(cwd.as_path()).chain(cwd.ancestors().skip(1).take(4)) {
+            if cand.join("settings.html").is_file() || cand.join("assets").is_dir() {
+                return cand.to_path_buf();
+            }
         }
     }
     exe_dir

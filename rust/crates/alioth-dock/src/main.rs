@@ -1,12 +1,17 @@
 #![windows_subsystem = "windows"]
 
 mod autohide;
+mod clock;
 mod effects;
 mod flyout;
 mod gfx;
+mod icon_extract;
 mod icons;
 mod launch;
 mod layout;
+mod menu;
+mod preview;
+mod running_windows;
 mod settings_server;
 mod window;
 
