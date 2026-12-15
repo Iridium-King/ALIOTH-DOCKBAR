@@ -925,8 +925,8 @@ impl SidePanelDrawer {
         }
         .map_err(|e| format!("CreateSolidColorBrush(sidepanel): {e}"))?;
         let stroke = gfx.create_round_stroke_style()?;
-        let title_fmt = gfx.create_text_format("Segoe UI", 12.0 * dpi, true, false)?;
-        let tab_fmt = gfx.create_text_format("Segoe UI", 10.0 * dpi, true, false)?;
+        let title_fmt = gfx.create_text_format("Segoe UI", 10.5 * dpi, false, false)?;
+        let tab_fmt = gfx.create_text_format("Segoe UI", 9.5 * dpi, true, false)?;
         unsafe {
             let _ = title_fmt.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING);
             let _ = title_fmt.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
@@ -1315,7 +1315,7 @@ impl SidePanelDrawer {
         };
 
         let (pin_r, gear_r, close_r) = self.header_buttons();
-        set_rgba(&self.brush, 203, 213, 225, 240);
+        set_rgba(&self.brush, 148, 163, 184, 235);
         let t_u16: Vec<u16> = title.encode_utf16().collect();
         unsafe {
             ctx.DrawText(
@@ -1380,11 +1380,11 @@ impl SidePanelDrawer {
                 tg,
                 tb,
                 if active {
-                    115
+                    102
                 } else if hov {
-                    58
+                    55
                 } else {
-                    24
+                    22
                 },
             );
             unsafe {
@@ -1397,22 +1397,7 @@ impl SidePanelDrawer {
                     &self.brush,
                 );
             }
-            if active {
-                set_rgba(&self.brush, tr, tg, tb, 185);
-                unsafe {
-                    ctx.DrawRoundedRectangle(
-                        &D2D1_ROUNDED_RECT {
-                            rect: trect,
-                            radiusX: 7.0 * d,
-                            radiusY: 7.0 * d,
-                        },
-                        &self.brush,
-                        1.0 * d,
-                        None,
-                    );
-                }
-            }
-            set_rgba(&self.brush, 241, 245, 249, if active { 255 } else { 215 });
+            set_rgba(&self.brush, 241, 245, 249, if active { 255 } else { 225 });
             let u16s: Vec<u16> = tname.encode_utf16().collect();
             unsafe {
                 ctx.DrawText(
@@ -1479,35 +1464,33 @@ impl SidePanelDrawer {
             }
         }
 
-        // Píldora vertical de redimensionado en el borde interior
+        // Píldora vertical de redimensionado en el borde interior (solo visible en hover/resize como Python)
         let active_rsz = self.is_resizing || self.hover == DrawerHover::Resize;
-        let grip_h = (if active_rsz { 58.0 } else { 42.0 }) * d;
-        let grip_w = (4.0 * d).max(3.0);
-        let grip_cx = match self.side {
-            PanelSide::Left => w - (pad_x * 0.42).max(5.0 * d),
-            PanelSide::Right => (pad_x * 0.42).max(5.0 * d),
-        };
-        let grip_cy = self.header_h() + (h - self.header_h()) * 0.5;
-        let grip_r = D2D_RECT_F {
-            left: grip_cx - grip_w * 0.5,
-            top: grip_cy - grip_h * 0.5,
-            right: grip_cx + grip_w * 0.5,
-            bottom: grip_cy + grip_h * 0.5,
-        };
         if active_rsz {
+            let grip_h = 54.0 * d;
+            let grip_w = (4.0 * d).max(3.0);
+            let grip_cx = match self.side {
+                PanelSide::Left => w - (pad_x * 0.42).max(5.0 * d),
+                PanelSide::Right => (pad_x * 0.42).max(5.0 * d),
+            };
+            let grip_cy = self.header_h() + (h - self.header_h()) * 0.5;
+            let grip_r = D2D_RECT_F {
+                left: grip_cx - grip_w * 0.5,
+                top: grip_cy - grip_h * 0.5,
+                right: grip_cx + grip_w * 0.5,
+                bottom: grip_cy + grip_h * 0.5,
+            };
             set_rgba(&self.brush, accent_rgb.0, accent_rgb.1, accent_rgb.2, 240);
-        } else {
-            set_rgba(&self.brush, 203, 213, 225, 72);
-        }
-        unsafe {
-            ctx.FillRoundedRectangle(
-                &D2D1_ROUNDED_RECT {
-                    rect: grip_r,
-                    radiusX: grip_w * 0.5,
-                    radiusY: grip_w * 0.5,
-                },
-                &self.brush,
-            );
+            unsafe {
+                ctx.FillRoundedRectangle(
+                    &D2D1_ROUNDED_RECT {
+                        rect: grip_r,
+                        radiusX: grip_w * 0.5,
+                        radiusY: grip_w * 0.5,
+                    },
+                    &self.brush,
+                );
+            }
         }
 
         let _ = self.surface.end_draw_and_present();
@@ -1544,15 +1527,30 @@ fn draw_panel_header_icon(
     unsafe {
         match kind {
             0 => {
-                // Pin vectorial (cabeza inclinada + aguja)
+                // Chincheta vertical clásica (idéntica a side_panels.py)
+                // Tapa superior
                 ctx.DrawLine(
                     Vector2 {
-                        x: cx - r * 0.45,
-                        y: cy - r * 0.85,
+                        x: cx - r * 0.62,
+                        y: cy - r * 0.86,
                     },
                     Vector2 {
-                        x: cx + r * 0.85,
-                        y: cy + r * 0.45,
+                        x: cx + r * 0.62,
+                        y: cy - r * 0.86,
+                    },
+                    brush,
+                    sw,
+                    Some(stroke),
+                );
+                // Lados del cuerpo
+                ctx.DrawLine(
+                    Vector2 {
+                        x: cx - r * 0.42,
+                        y: cy - r * 0.86,
+                    },
+                    Vector2 {
+                        x: cx - r * 0.46,
+                        y: cy - r * 0.14,
                     },
                     brush,
                     sw,
@@ -1560,12 +1558,26 @@ fn draw_panel_header_icon(
                 );
                 ctx.DrawLine(
                     Vector2 {
-                        x: cx + r * 0.25,
-                        y: cy - r * 0.95,
+                        x: cx + r * 0.42,
+                        y: cy - r * 0.86,
                     },
                     Vector2 {
-                        x: cx + r * 0.95,
-                        y: cy - r * 0.25,
+                        x: cx + r * 0.46,
+                        y: cy - r * 0.14,
+                    },
+                    brush,
+                    sw,
+                    Some(stroke),
+                );
+                // Base del cuerpo (ensanchada)
+                ctx.DrawLine(
+                    Vector2 {
+                        x: cx - r * 0.82,
+                        y: cy + r * 0.16,
+                    },
+                    Vector2 {
+                        x: cx + r * 0.82,
+                        y: cy + r * 0.16,
                     },
                     brush,
                     sw,
@@ -1573,12 +1585,39 @@ fn draw_panel_header_icon(
                 );
                 ctx.DrawLine(
                     Vector2 {
-                        x: cx + r * 0.15,
-                        y: cy - r * 0.15,
+                        x: cx - r * 0.46,
+                        y: cy - r * 0.14,
                     },
                     Vector2 {
-                        x: cx - r * 0.85,
-                        y: cy + r * 0.85,
+                        x: cx - r * 0.82,
+                        y: cy + r * 0.16,
+                    },
+                    brush,
+                    sw,
+                    Some(stroke),
+                );
+                ctx.DrawLine(
+                    Vector2 {
+                        x: cx + r * 0.46,
+                        y: cy - r * 0.14,
+                    },
+                    Vector2 {
+                        x: cx + r * 0.82,
+                        y: cy + r * 0.16,
+                    },
+                    brush,
+                    sw,
+                    Some(stroke),
+                );
+                // Aguja inferior
+                ctx.DrawLine(
+                    Vector2 {
+                        x: cx,
+                        y: cy + r * 0.16,
+                    },
+                    Vector2 {
+                        x: cx,
+                        y: cy + r * 0.96,
                     },
                     brush,
                     sw,

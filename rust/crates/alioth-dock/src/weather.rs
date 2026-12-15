@@ -16,6 +16,7 @@ use windows::Win32::UI::WindowsAndMessaging::PostMessageW;
 const REFRESH_TTL: Duration = Duration::from_secs(15 * 60);
 const RETRY_TTL: Duration = Duration::from_secs(60);
 
+#[allow(dead_code)]
 #[derive(Clone, Debug)]
 pub struct HourlyPoint {
     pub label: String,
@@ -23,6 +24,7 @@ pub struct HourlyPoint {
     pub code: i64,
 }
 
+#[allow(dead_code)]
 #[derive(Clone, Debug)]
 pub struct DailyPoint {
     pub label: String,
@@ -31,6 +33,7 @@ pub struct DailyPoint {
     pub code: i64,
 }
 
+#[allow(dead_code)]
 #[derive(Clone, Debug)]
 pub struct WeatherData {
     pub location_name: String,
@@ -150,6 +153,7 @@ impl WeatherCache {
     }
 }
 
+#[allow(dead_code)]
 pub fn format_temp(temp_c: f32, fahrenheit: bool) -> String {
     if fahrenheit {
         format!("{:.0}°F", temp_c * 1.8 + 32.0)

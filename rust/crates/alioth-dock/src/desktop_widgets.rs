@@ -7,7 +7,7 @@ use crate::launch::shell_exec;
 use crate::menu::{show_context_menu, MenuEntry};
 use crate::settings_server::{self, WM_APP_RELOAD_CONFIG};
 use crate::surface::{paint_surface_d2d, set_native_blur, surface_style_spec, system_dpi_scale};
-use crate::weather::{format_temp, wmo_weather_info, WeatherCache};
+use crate::weather::{wmo_weather_info, WeatherCache};
 use alioth_core::config::Config;
 use alioth_core::paths::data_dir;
 use alioth_core::todo_store::{self, AddTaskOpts};
@@ -173,6 +173,7 @@ pub fn compute_cpu_delta(prev: (u64, u64, u64), cur: (u64, u64, u64)) -> f32 {
     ((busy as f64 / total as f64) * 100.0).clamp(0.0, 100.0) as f32
 }
 
+#[allow(dead_code)]
 pub fn format_stopwatch_ms(ms: u64) -> String {
     let tenths = (ms / 100) % 10;
     let total_sec = ms / 1000;
@@ -184,6 +185,108 @@ pub fn format_stopwatch_ms(ms: u64) -> String {
     } else {
         format!("{min:02}:{sec:02}.{tenths}")
     }
+}
+
+fn format_stopwatch_hms_cs(ms: u64) -> String {
+    let cs = (ms / 10) % 100;
+    let total_sec = ms / 1000;
+    let sec = total_sec % 60;
+    let min = (total_sec / 60) % 60;
+    let hrs = total_sec / 3600;
+    format!("{hrs:02}:{min:02}:{sec:02}.{cs:02}")
+}
+
+fn world_clock_display_py(zone: &str, format_24h: bool, show_seconds: bool) -> (String, String) {
+    let local = unsafe { GetLocalTime() };
+    let utc = unsafe { GetSystemTime() };
+    let local_total = i32::from(local.wHour) * 60 + i32::from(local.wMinute);
+    let utc_total = i32::from(utc.wHour) * 60 + i32::from(utc.wMinute);
+    let mut local_off = local_total - utc_total;
+    if local_off > 720 {
+        local_off -= 1440;
+    } else if local_off < -720 {
+        local_off += 1440;
+    }
+    let Some(off) = zone_utc_offset_minutes(zone) else {
+        let (tm, _) = world_clock_time(zone, format_24h, show_seconds);
+        let sub = format!("{:02}/{:02} · Misma hora", local.wDay, local.wMonth);
+        return (tm, sub);
+    };
+    let (tm, _) = format_utc_with_offset(
+        i32::from(utc.wHour),
+        i32::from(utc.wMinute),
+        i32::from(utc.wSecond),
+        off,
+        format_24h,
+        show_seconds,
+    );
+    let rel_min = off - local_off;
+    let mut target_total = local_total + rel_min;
+    let mut day_delta = 0i32;
+    while target_total < 0 {
+        target_total += 1440;
+        day_delta -= 1;
+    }
+    while target_total >= 1440 {
+        target_total -= 1440;
+        day_delta += 1;
+    }
+    let (day, month) = shift_day_month(
+        i32::from(local.wYear),
+        i32::from(local.wMonth),
+        i32::from(local.wDay),
+        day_delta,
+    );
+    let rel_str = if rel_min == 0 {
+        "Misma hora".to_string()
+    } else {
+        let sign = if rel_min > 0 { "+" } else { "-" };
+        let ah = rel_min.abs() / 60;
+        let am = rel_min.abs() % 60;
+        if am == 0 {
+            format!("{sign}{ah} h")
+        } else {
+            format!("{sign}{ah}:{am:02} h")
+        }
+    };
+    (tm, format!("{day:02}/{month:02} · {rel_str}"))
+}
+
+fn shift_day_month(year: i32, month: i32, day: i32, delta: i32) -> (i32, i32) {
+    let dim = |y: i32, m: i32| -> i32 {
+        match m {
+            1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+            4 | 6 | 9 | 11 => 30,
+            2 => {
+                if (y % 4 == 0 && y % 100 != 0) || (y % 400 == 0) {
+                    29
+                } else {
+                    28
+                }
+            }
+            _ => 30,
+        }
+    };
+    let mut y = year;
+    let mut m = month;
+    let mut d = day + delta;
+    while d > dim(y, m) {
+        d -= dim(y, m);
+        m += 1;
+        if m > 12 {
+            m = 1;
+            y += 1;
+        }
+    }
+    while d < 1 {
+        m -= 1;
+        if m < 1 {
+            m = 12;
+            y -= 1;
+        }
+        d += dim(y, m);
+    }
+    (d, m)
 }
 
 fn zone_utc_offset_minutes(zone: &str) -> Option<i32> {
@@ -548,26 +651,26 @@ pub fn widget_natural_size(cfg: &Config, id: &str, panel_inner_w: Option<f32>) -
                 (cw.clamp(180.0, 800.0), ch.clamp(96.0, 640.0))
             } else {
                 (
-                    280.0 * size_scale * dpi,
-                    (46.0 + (cnt as f32) * 36.0) * size_scale * dpi,
+                    290.0 * size_scale * dpi,
+                    (58.0 + (cnt as f32) * 48.0) * size_scale * dpi,
                 )
             }
         }
         "stopwatch" => {
             if has_custom {
-                (cw.clamp(180.0, 800.0), ch.clamp(100.0, 500.0))
+                (cw.clamp(180.0, 800.0), ch.clamp(110.0, 500.0))
             } else {
-                (258.0 * size_scale * dpi, 142.0 * size_scale * dpi)
+                (280.0 * size_scale * dpi, 168.0 * size_scale * dpi)
             }
         }
         "weather" => {
-            let compact = get_b("compact", false);
+            let locs_cnt = weather_locations(wobj).len().clamp(1, 3);
             if has_custom {
                 (cw.clamp(180.0, 860.0), ch.clamp(84.0, 560.0))
             } else {
                 (
-                    276.0 * size_scale * dpi,
-                    (if compact { 104.0 } else { 164.0 }) * size_scale * dpi,
+                    290.0 * size_scale * dpi,
+                    (58.0 + (locs_cnt as f32) * 88.0) * size_scale * dpi,
                 )
             }
         }
@@ -582,15 +685,16 @@ pub fn widget_natural_size(cfg: &Config, id: &str, panel_inner_w: Option<f32>) -
                 right: (card_w - pad).max(pad + 160.0 * dpi),
                 bottom: 2400.0 * dpi,
             };
-            let (inp_r, _) = todo_input_and_tag_rects(cfg, virt_inner, dpi);
+            let list_top = todo_list_top(cfg, virt_inner, dpi);
             let (_, total_list_h) =
                 todo_compute_rows(cfg, virt_inner, dpi, font_scale, item_spacing, 0, false);
-            let min_list_h = 56.0 * dpi;
-            let auto_h = (inp_r.bottom + 14.0 * dpi + total_list_h.max(min_list_h) + pad)
-                .clamp(200.0 * dpi, 760.0 * dpi);
+            let min_list_h = 64.0 * dpi;
+            let footer_h = 44.0 * dpi;
+            let auto_h = (list_top + total_list_h.max(min_list_h) + footer_h + pad)
+                .clamp(220.0 * dpi, 760.0 * dpi);
             let auto_grow = get_b("auto_grow", false);
             if panel_inner_w.is_some() {
-                (card_w, auto_h.clamp(200.0 * dpi, 680.0 * dpi))
+                (card_w, auto_h.clamp(220.0 * dpi, 720.0 * dpi))
             } else if has_custom {
                 let h = if auto_grow {
                     ch.max(auto_h).clamp(200.0, 860.0)
@@ -601,15 +705,17 @@ pub fn widget_natural_size(cfg: &Config, id: &str, panel_inner_w: Option<f32>) -
             } else {
                 (
                     320.0 * size_scale * dpi,
-                    auto_h.clamp(240.0 * dpi, 540.0 * dpi),
+                    auto_h.clamp(240.0 * dpi, 560.0 * dpi),
                 )
             }
         }
         "notes" => {
-            if has_custom {
-                (cw.clamp(200.0, 860.0), ch.clamp(140.0, 720.0))
+            if panel_inner_w.is_some() {
+                (panel_inner_w.unwrap_or(304.0 * dpi), 380.0 * dpi)
+            } else if has_custom {
+                (cw.clamp(200.0, 860.0), ch.clamp(160.0, 760.0))
             } else {
-                (304.0 * size_scale * dpi, 250.0 * size_scale * dpi)
+                (310.0 * size_scale * dpi, 340.0 * size_scale * dpi)
             }
         }
         "quick_access" => {
@@ -835,7 +941,9 @@ pub fn draw_widget_card(
             draw_world_clock_widget(ctx, gfx, brush, wobj, inner, dpi, font_scale, item_spacing)
         }
         "stopwatch" => draw_stopwatch_widget(ctx, gfx, brush, runtime, inner, dpi, font_scale),
-        "weather" => draw_weather_widget(ctx, gfx, brush, wobj, runtime, inner, dpi, font_scale),
+        "weather" => draw_weather_widget(
+            ctx, gfx, brush, stroke, wobj, runtime, inner, dpi, font_scale,
+        ),
         "todo_list" => draw_todo_widget(
             ctx,
             gfx,
@@ -2381,19 +2489,58 @@ fn draw_world_clock_widget(
         ctx,
         gfx,
         brush,
-        "RELOJ MUNDIAL",
-        10.0 * dpi * font_scale.min(1.25),
+        "Hora mundial",
+        13.0 * dpi * font_scale.min(1.2),
         true,
         0,
         false,
         D2D_RECT_F {
             left: inner.left,
             top: inner.top,
-            right: inner.right - 22.0 * dpi,
-            bottom: inner.top + 18.0 * dpi,
+            right: inner.right - 56.0 * dpi,
+            bottom: inner.top + 22.0 * dpi,
         },
-        (148, 163, 184, 220),
+        (248, 250, 252, 245),
     );
+    let btn_s = 22.0 * dpi;
+    let gear_r = D2D_RECT_F {
+        left: inner.right - btn_s,
+        top: inner.top,
+        right: inner.right,
+        bottom: inner.top + btn_s,
+    };
+    let plus_r = D2D_RECT_F {
+        left: gear_r.left - 5.0 * dpi - btn_s,
+        top: inner.top,
+        right: gear_r.left - 5.0 * dpi,
+        bottom: inner.top + btn_s,
+    };
+    for (r, sym) in [(plus_r, "+"), (gear_r, "⚙")] {
+        set_rgba(brush, 255, 255, 255, 20);
+        unsafe {
+            ctx.FillRoundedRectangle(
+                &D2D1_ROUNDED_RECT {
+                    rect: r,
+                    radiusX: 6.0 * dpi,
+                    radiusY: 6.0 * dpi,
+                },
+                brush,
+            );
+        }
+        draw_text(
+            ctx,
+            gfx,
+            brush,
+            sym,
+            11.0 * dpi,
+            true,
+            1,
+            false,
+            r,
+            (226, 232, 240, 220),
+        );
+    }
+
     let f24 = wobj
         .and_then(|o| o.get("format_24h"))
         .and_then(|v| v.as_bool())
@@ -2408,16 +2555,16 @@ fn draw_world_clock_widget(
         .map(Vec::as_slice)
         .unwrap_or(&[]);
 
-    let row_step = (35.0 * item_spacing).clamp(26.0, 56.0) * dpi;
+    let row_step = (46.0 * item_spacing).clamp(36.0, 62.0) * dpi;
     for (i, city) in cities.iter().take(6).enumerate() {
         let name = city
             .get("name")
             .and_then(|v| v.as_str())
             .unwrap_or("Ciudad");
         let zone = city.get("zone").and_then(|v| v.as_str()).unwrap_or("");
-        let (tm, tag) = world_clock_time(zone, f24, sec);
-        let y = inner.top + 22.0 * dpi + (i as f32) * row_step;
-        if y + 26.0 * dpi > inner.bottom {
+        let (tm, tag) = world_clock_display_py(zone, f24, sec);
+        let y = inner.top + 32.0 * dpi + (i as f32) * row_step;
+        if y + 32.0 * dpi > inner.bottom + 2.0 * dpi {
             break;
         }
         draw_text(
@@ -2425,51 +2572,51 @@ fn draw_world_clock_widget(
             gfx,
             brush,
             name,
-            12.0 * dpi * font_scale,
+            12.2 * dpi * font_scale,
             true,
             0,
             false,
             D2D_RECT_F {
                 left: inner.left,
                 top: y,
-                right: inner.right - 96.0 * dpi,
-                bottom: y + 18.0 * dpi,
+                right: inner.right - 108.0 * dpi,
+                bottom: y + 19.0 * dpi,
             },
-            (241, 245, 249, 240),
+            (248, 250, 252, 246),
         );
         draw_text(
             ctx,
             gfx,
             brush,
             &tag,
-            9.5 * dpi * font_scale.min(1.25),
+            9.8 * dpi * font_scale.min(1.2),
             false,
             0,
             false,
             D2D_RECT_F {
                 left: inner.left,
-                top: y + 16.0 * dpi,
-                right: inner.right - 96.0 * dpi,
-                bottom: y + 30.0 * dpi,
+                top: y + 19.0 * dpi,
+                right: inner.right - 108.0 * dpi,
+                bottom: y + 34.0 * dpi,
             },
-            (148, 163, 184, 200),
+            (148, 163, 184, 210),
         );
         draw_text(
             ctx,
             gfx,
             brush,
             &tm,
-            14.5 * dpi * font_scale,
+            19.5 * dpi * font_scale.clamp(0.8, 1.3),
             true,
             2,
             false,
             D2D_RECT_F {
-                left: inner.right - 104.0 * dpi,
-                top: y + 2.0 * dpi,
+                left: inner.right - 116.0 * dpi,
+                top: y - 2.0 * dpi,
                 right: inner.right,
-                bottom: y + 28.0 * dpi,
+                bottom: y + 30.0 * dpi,
             },
-            (96, 165, 250, 245),
+            (248, 250, 252, 252),
         );
     }
 }
@@ -2477,8 +2624,8 @@ fn draw_world_clock_widget(
 fn stopwatch_button_rects(inner: D2D_RECT_F, dpi: f32) -> (D2D_RECT_F, D2D_RECT_F, D2D_RECT_F) {
     let gap = 8.0 * dpi;
     let bw = ((inner.right - inner.left) - gap * 2.0) / 3.0;
-    let top = inner.bottom - 32.0 * dpi;
-    let bot = inner.bottom - 2.0 * dpi;
+    let top = inner.bottom - 52.0 * dpi;
+    let bot = inner.bottom - 22.0 * dpi;
     (
         D2D_RECT_F {
             left: inner.left,
@@ -2514,60 +2661,70 @@ fn draw_stopwatch_widget(
         ctx,
         gfx,
         brush,
-        "CRONÓMETRO",
-        10.0 * dpi,
+        "Cronómetro",
+        13.0 * dpi,
         true,
         0,
         false,
         D2D_RECT_F {
             left: inner.left,
             top: inner.top,
-            right: inner.right - 22.0 * dpi,
-            bottom: inner.top + 16.0 * dpi,
+            right: inner.right - 28.0 * dpi,
+            bottom: inner.top + 22.0 * dpi,
         },
-        (148, 163, 184, 220),
+        (248, 250, 252, 245),
     );
-    let disp = format_stopwatch_ms(runtime.current_stopwatch_ms());
+    let btn_s = 22.0 * dpi;
+    let gear_r = D2D_RECT_F {
+        left: inner.right - btn_s,
+        top: inner.top,
+        right: inner.right,
+        bottom: inner.top + btn_s,
+    };
+    set_rgba(brush, 255, 255, 255, 20);
+    unsafe {
+        ctx.FillRoundedRectangle(
+            &D2D1_ROUNDED_RECT {
+                rect: gear_r,
+                radiusX: 6.0 * dpi,
+                radiusY: 6.0 * dpi,
+            },
+            brush,
+        );
+    }
     draw_text(
         ctx,
         gfx,
         brush,
+        "⚙",
+        11.0 * dpi,
+        false,
+        1,
+        false,
+        gear_r,
+        (226, 232, 240, 215),
+    );
+
+    let disp = format_stopwatch_hms_cs(runtime.current_stopwatch_ms());
+    draw_text_styled(
+        ctx,
+        gfx,
+        brush,
+        "Consolas",
         &disp,
-        28.0 * dpi * font_scale,
+        26.0 * dpi * font_scale.clamp(0.8, 1.3),
         true,
+        false,
         1,
         false,
         D2D_RECT_F {
             left: inner.left,
-            top: inner.top + 18.0 * dpi,
+            top: inner.top + 28.0 * dpi,
             right: inner.right,
-            bottom: inner.top + 58.0 * dpi,
+            bottom: inner.top + 74.0 * dpi,
         },
-        (248, 250, 252, 250),
+        (248, 250, 252, 252),
     );
-    if let Some(last_lap) = runtime.sw_laps.last() {
-        draw_text(
-            ctx,
-            gfx,
-            brush,
-            &format!(
-                "Vuelta {}: {}",
-                runtime.sw_laps.len(),
-                format_stopwatch_ms(*last_lap)
-            ),
-            10.5 * dpi,
-            false,
-            1,
-            false,
-            D2D_RECT_F {
-                left: inner.left,
-                top: inner.top + 56.0 * dpi,
-                right: inner.right,
-                bottom: inner.top + 74.0 * dpi,
-            },
-            (148, 163, 184, 220),
-        );
-    }
 
     let (b1, b2, b3) = stopwatch_button_rects(inner, dpi);
     let btns = [
@@ -2579,16 +2736,16 @@ fn draw_stopwatch_widget(
                 "Iniciar"
             },
             if runtime.sw_running {
-                (245, 158, 11)
+                (245, 158, 11, 225)
             } else {
-                (59, 130, 246)
+                (16, 185, 129, 225)
             },
         ),
-        (b2, "Vuelta", (71, 85, 105)),
-        (b3, "Reiniciar", (239, 68, 68)),
+        (b2, "Vuelta", (255, 255, 255, 24)),
+        (b3, "Reiniciar", (255, 255, 255, 24)),
     ];
-    for (r, lbl, rgb) in btns {
-        set_rgba(brush, rgb.0, rgb.1, rgb.2, 200);
+    for (r, lbl, rgba) in btns {
+        set_rgba(brush, rgba.0, rgba.1, rgba.2, rgba.3);
         unsafe {
             ctx.FillRoundedRectangle(
                 &D2D1_ROUNDED_RECT {
@@ -2612,6 +2769,33 @@ fn draw_stopwatch_widget(
             (255, 255, 255, 245),
         );
     }
+
+    let footer_txt = if let Some(last_lap) = runtime.sw_laps.last() {
+        format!(
+            "Vuelta {} · {}",
+            runtime.sw_laps.len(),
+            format_stopwatch_hms_cs(*last_lap)
+        )
+    } else {
+        "Sin vueltas registradas".to_string()
+    };
+    draw_text(
+        ctx,
+        gfx,
+        brush,
+        &footer_txt,
+        9.6 * dpi,
+        false,
+        1,
+        false,
+        D2D_RECT_F {
+            left: inner.left,
+            top: b1.bottom + 4.0 * dpi,
+            right: inner.right,
+            bottom: inner.bottom,
+        },
+        (148, 163, 184, 195),
+    );
 }
 
 fn weather_locations(wobj: Option<&Value>) -> Vec<(String, Option<f64>, Option<f64>)> {
@@ -2715,47 +2899,149 @@ fn weather_active_location(wobj: Option<&Value>) -> (String, Option<f64>, Option
     })
 }
 
-fn weather_refresh_rect(inner: D2D_RECT_F, dpi: f32) -> D2D_RECT_F {
-    D2D_RECT_F {
-        left: inner.right - 44.0 * dpi,
+fn weather_header_rects(inner: D2D_RECT_F, dpi: f32) -> (D2D_RECT_F, D2D_RECT_F, D2D_RECT_F) {
+    let btn_s = 22.0 * dpi;
+    let gap = 5.0 * dpi;
+    let gear_r = D2D_RECT_F {
+        left: inner.right - btn_s,
         top: inner.top,
-        right: inner.right - 24.0 * dpi,
-        bottom: inner.top + 18.0 * dpi,
-    }
+        right: inner.right,
+        bottom: inner.top + btn_s,
+    };
+    let ref_r = D2D_RECT_F {
+        left: gear_r.left - gap - btn_s,
+        top: inner.top,
+        right: gear_r.left - gap,
+        bottom: inner.top + btn_s,
+    };
+    let unit_r = D2D_RECT_F {
+        left: ref_r.left - gap - 26.0 * dpi,
+        top: inner.top,
+        right: ref_r.left - gap,
+        bottom: inner.top + btn_s,
+    };
+    (unit_r, ref_r, gear_r)
 }
 
-fn weather_city_chip_rects(
-    wobj: Option<&Value>,
-    inner: D2D_RECT_F,
-    dpi: f32,
-) -> (Vec<(String, D2D_RECT_F)>, f32) {
-    let locs = weather_locations(wobj);
-    if locs.len() <= 1 {
-        return (Vec::new(), inner.top + 20.0 * dpi);
-    }
-    let y1 = inner.top + 20.0 * dpi;
-    let h = 20.0 * dpi;
-    let gap = 5.0 * dpi;
-    let mut x = inner.left;
-    let mut out = Vec::new();
-    for (name, _, _) in locs {
-        let w =
-            ((name.chars().count() as f32) * 6.5 * dpi + 14.0 * dpi).clamp(46.0 * dpi, 120.0 * dpi);
-        if x + w > inner.right && !out.is_empty() {
-            break;
+#[allow(clippy::too_many_arguments)]
+fn draw_weather_icon_d2d(
+    ctx: &ID2D1DeviceContext,
+    brush: &ID2D1SolidColorBrush,
+    stroke: &ID2D1StrokeStyle,
+    code: i64,
+    is_day: bool,
+    cx: f32,
+    cy: f32,
+    size: f32,
+) {
+    let r = size * 0.34;
+    let sw = (size * 0.085).max(1.2);
+    unsafe {
+        if code == 0 {
+            if is_day {
+                set_rgba(brush, 250, 204, 21, 245);
+                ctx.DrawEllipse(
+                    &D2D1_ELLIPSE {
+                        point: Vector2 { x: cx, y: cy },
+                        radiusX: r * 0.65,
+                        radiusY: r * 0.65,
+                    },
+                    brush,
+                    sw,
+                    None,
+                );
+                for i in 0..8 {
+                    let a = ((i as f32) * 45.0).to_radians();
+                    ctx.DrawLine(
+                        Vector2 {
+                            x: cx + r * 0.92 * a.cos(),
+                            y: cy + r * 0.92 * a.sin(),
+                        },
+                        Vector2 {
+                            x: cx + r * 1.25 * a.cos(),
+                            y: cy + r * 1.25 * a.sin(),
+                        },
+                        brush,
+                        sw,
+                        Some(stroke),
+                    );
+                }
+            } else {
+                set_rgba(brush, 191, 219, 254, 240);
+                ctx.DrawEllipse(
+                    &D2D1_ELLIPSE {
+                        point: Vector2 { x: cx, y: cy },
+                        radiusX: r * 0.85,
+                        radiusY: r * 0.85,
+                    },
+                    brush,
+                    sw,
+                    None,
+                );
+            }
+            return;
         }
-        out.push((
-            name,
-            D2D_RECT_F {
-                left: x,
-                top: y1,
-                right: (x + w).min(inner.right),
-                bottom: y1 + h,
+        if code == 1 || code == 2 {
+            set_rgba(brush, 250, 204, 21, 235);
+            ctx.DrawEllipse(
+                &D2D1_ELLIPSE {
+                    point: Vector2 {
+                        x: cx - r * 0.45,
+                        y: cy - r * 0.45,
+                    },
+                    radiusX: r * 0.48,
+                    radiusY: r * 0.48,
+                },
+                brush,
+                sw,
+                None,
+            );
+        }
+        let cloud_y = cy - r * 0.05;
+        set_rgba(brush, 226, 232, 240, 235);
+        let base_r = D2D1_ROUNDED_RECT {
+            rect: D2D_RECT_F {
+                left: cx - r * 1.05,
+                top: cloud_y - r * 0.25,
+                right: cx + r * 1.05,
+                bottom: cloud_y + r * 0.55,
             },
-        ));
-        x += w + gap;
+            radiusX: r * 0.40,
+            radiusY: r * 0.40,
+        };
+        ctx.DrawRoundedRectangle(&base_r, brush, sw, Some(stroke));
+        ctx.DrawEllipse(
+            &D2D1_ELLIPSE {
+                point: Vector2 {
+                    x: cx - r * 0.22,
+                    y: cloud_y - r * 0.35,
+                },
+                radiusX: r * 0.52,
+                radiusY: r * 0.44,
+            },
+            brush,
+            sw,
+            None,
+        );
+        if (51..=99).contains(&code) {
+            set_rgba(brush, 56, 189, 248, 240);
+            for dx in [-0.52f32, 0.0, 0.52] {
+                ctx.DrawLine(
+                    Vector2 {
+                        x: cx + r * dx,
+                        y: cloud_y + r * 0.72,
+                    },
+                    Vector2 {
+                        x: cx + r * dx - r * 0.14,
+                        y: cloud_y + r * 1.15,
+                    },
+                    brush,
+                    sw,
+                    Some(stroke),
+                );
+            }
+        }
     }
-    (out, y1 + h + 6.0 * dpi)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2763,78 +3049,58 @@ fn draw_weather_widget(
     ctx: &ID2D1DeviceContext,
     gfx: &GfxContext,
     brush: &ID2D1SolidColorBrush,
+    stroke: &ID2D1StrokeStyle,
     wobj: Option<&Value>,
     runtime: &SharedWidgetRuntime,
     inner: D2D_RECT_F,
     dpi: f32,
     font_scale: f32,
 ) {
-    let (loc_name, lat, lon) = weather_active_location(wobj);
-    runtime
-        .weather
-        .request_if_needed(&loc_name, lat, lon, runtime.dock_hwnd);
-    let data = runtime.weather.get(&loc_name);
+    let mut locs = weather_locations(wobj);
+    if locs.is_empty() {
+        locs.push(weather_active_location(wobj));
+    }
+    for (lname, lat, lon) in locs.iter().take(3) {
+        runtime
+            .weather
+            .request_if_needed(lname, *lat, *lon, runtime.dock_hwnd);
+    }
+
     let units = wobj
         .and_then(|o| o.get("units"))
         .and_then(|v| v.as_str())
         .unwrap_or("celsius");
     let use_f = units.eq_ignore_ascii_case("fahrenheit");
-    let compact = wobj
-        .and_then(|o| o.get("compact"))
-        .and_then(|v| v.as_bool())
-        .unwrap_or(false);
-    let forecast_mode = wobj
-        .and_then(|o| o.get("compact_forecast"))
-        .and_then(|v| v.as_str())
-        .unwrap_or("hours");
-
-    let ref_r = weather_refresh_rect(inner, dpi);
+    let (unit_r, ref_r, gear_r) = weather_header_rects(inner, dpi);
     draw_text(
         ctx,
         gfx,
         brush,
-        "CLIMA",
-        10.0 * dpi,
+        "Clima",
+        13.0 * dpi,
         true,
         0,
         false,
         D2D_RECT_F {
             left: inner.left,
             top: inner.top,
-            right: ref_r.left - 4.0 * dpi,
-            bottom: inner.top + 18.0 * dpi,
+            right: unit_r.left - 6.0 * dpi,
+            bottom: inner.top + 22.0 * dpi,
         },
-        (148, 163, 184, 220),
+        (248, 250, 252, 245),
     );
-    draw_text(
-        ctx,
-        gfx,
-        brush,
-        "↻",
-        11.5 * dpi,
-        true,
-        1,
-        false,
-        ref_r,
-        (148, 163, 184, 210),
-    );
-
-    let (chips, body_top) = weather_city_chip_rects(wobj, inner, dpi);
-    for (cname, cr) in &chips {
-        let is_act = cname.eq_ignore_ascii_case(&loc_name);
-        set_rgba(
-            brush,
-            if is_act { 56 } else { 255 },
-            if is_act { 189 } else { 255 },
-            if is_act { 248 } else { 255 },
-            if is_act { 160 } else { 22 },
-        );
+    for (r, lbl) in [
+        (unit_r, if use_f { "°C" } else { "°F" }),
+        (ref_r, "↻"),
+        (gear_r, "⚙"),
+    ] {
+        set_rgba(brush, 255, 255, 255, 20);
         unsafe {
             ctx.FillRoundedRectangle(
                 &D2D1_ROUNDED_RECT {
-                    rect: *cr,
-                    radiusX: 9.0 * dpi,
-                    radiusY: 9.0 * dpi,
+                    rect: r,
+                    radiusX: 6.0 * dpi,
+                    radiusY: 6.0 * dpi,
                 },
                 brush,
             );
@@ -2843,288 +3109,225 @@ fn draw_weather_widget(
             ctx,
             gfx,
             brush,
-            cname,
-            9.0 * dpi,
-            is_act,
+            lbl,
+            10.0 * dpi,
+            true,
             1,
             false,
-            *cr,
-            (248, 250, 252, if is_act { 255 } else { 205 }),
+            r,
+            (226, 232, 240, 225),
         );
     }
 
-    match data {
-        Some(ref w) if !w.failed => {
-            let (ico, cond) = wmo_weather_info(w.code, w.is_day);
-            let temp_str = format_temp(w.temp_c, use_f);
-            let feels_str = format_temp(w.feels_like_c, use_f);
-            let w_avail = (inner.right - inner.left).max(80.0);
+    let w_avail = (inner.right - inner.left).max(100.0);
+    let block_h = 86.0 * dpi;
+    let mut cur_y = inner.top + 30.0 * dpi;
 
-            draw_text(
-                ctx,
-                gfx,
-                brush,
-                &format!("{ico} {temp_str}"),
-                (22.0 * dpi * font_scale).clamp(15.0 * dpi, 34.0 * dpi),
-                true,
-                0,
-                false,
-                D2D_RECT_F {
-                    left: inner.left,
-                    top: body_top,
-                    right: inner.left + w_avail * 0.56,
-                    bottom: body_top + 32.0 * dpi,
-                },
-                (248, 250, 252, 250),
-            );
-            draw_text(
-                ctx,
-                gfx,
-                brush,
-                &w.location_name,
-                11.5 * dpi * font_scale.min(1.25),
-                true,
-                2,
-                false,
-                D2D_RECT_F {
-                    left: inner.left + w_avail * 0.48,
-                    top: body_top + 2.0 * dpi,
-                    right: inner.right,
-                    bottom: body_top + 19.0 * dpi,
-                },
-                (226, 232, 240, 240),
-            );
-            draw_text(
-                ctx,
-                gfx,
-                brush,
-                cond,
-                10.0 * dpi,
-                false,
-                2,
-                false,
-                D2D_RECT_F {
-                    left: inner.left + w_avail * 0.44,
-                    top: body_top + 18.0 * dpi,
-                    right: inner.right,
-                    bottom: body_top + 34.0 * dpi,
-                },
-                (148, 163, 184, 220),
-            );
-
-            if !compact && inner.bottom - body_top >= 66.0 * dpi {
+    for (lname, _, _) in locs.iter().take(3) {
+        if cur_y + 44.0 * dpi > inner.bottom {
+            break;
+        }
+        let data = runtime.weather.get(lname);
+        match data {
+            Some(ref w) if !w.failed => {
+                let (_, cond) = wmo_weather_info(w.code, w.is_day);
+                let temp_num = if use_f {
+                    format!("{:.0}°", w.temp_c * 9.0 / 5.0 + 32.0)
+                } else {
+                    format!("{:.0}°", w.temp_c)
+                };
                 draw_text(
                     ctx,
                     gfx,
                     brush,
-                    &format!(
-                        "Sensación {feels_str} · Hum {}% · {:.0} km/h",
-                        w.humidity, w.wind_kmh
-                    ),
-                    9.5 * dpi,
+                    lname,
+                    12.2 * dpi * font_scale.min(1.2),
+                    true,
+                    0,
+                    false,
+                    D2D_RECT_F {
+                        left: inner.left,
+                        top: cur_y,
+                        right: inner.right - 96.0 * dpi,
+                        bottom: cur_y + 19.0 * dpi,
+                    },
+                    (248, 250, 252, 248),
+                );
+                draw_text(
+                    ctx,
+                    gfx,
+                    brush,
+                    cond,
+                    9.8 * dpi,
                     false,
                     0,
                     false,
                     D2D_RECT_F {
                         left: inner.left,
-                        top: body_top + 36.0 * dpi,
-                        right: inner.right,
-                        bottom: body_top + 52.0 * dpi,
+                        top: cur_y + 18.0 * dpi,
+                        right: inner.right - 96.0 * dpi,
+                        bottom: cur_y + 33.0 * dpi,
                     },
-                    (148, 163, 184, 215),
+                    (148, 163, 184, 210),
                 );
-            }
+                draw_weather_icon_d2d(
+                    ctx,
+                    brush,
+                    stroke,
+                    w.code,
+                    w.is_day,
+                    inner.right - 66.0 * dpi,
+                    cur_y + 15.0 * dpi,
+                    22.0 * dpi,
+                );
+                draw_text(
+                    ctx,
+                    gfx,
+                    brush,
+                    &temp_num,
+                    20.5 * dpi * font_scale.clamp(0.85, 1.25),
+                    true,
+                    2,
+                    false,
+                    D2D_RECT_F {
+                        left: inner.right - 52.0 * dpi,
+                        top: cur_y - 2.0 * dpi,
+                        right: inner.right,
+                        bottom: cur_y + 30.0 * dpi,
+                    },
+                    (248, 250, 252, 252),
+                );
 
-            // Franja de pronóstico (horas o días) si hay espacio vertical
-            let strip_top = body_top + if compact { 36.0 * dpi } else { 56.0 * dpi };
-            if inner.bottom - strip_top >= 34.0 * dpi {
-                let show_days = forecast_mode.eq_ignore_ascii_case("days") && !w.daily.is_empty();
-                let count = if show_days {
-                    w.daily.len().min(4)
-                } else {
-                    w.hourly.len().min(4)
-                };
-                if count > 0 {
-                    let gap = 5.0 * dpi;
-                    let cw = ((w_avail - gap * ((count - 1) as f32)) / (count as f32)).max(24.0);
-                    for i in 0..count {
-                        let x1 = inner.left + (i as f32) * (cw + gap);
-                        let cell = D2D_RECT_F {
-                            left: x1,
-                            top: strip_top,
-                            right: x1 + cw,
-                            bottom: inner.bottom,
-                        };
-                        set_rgba(brush, 255, 255, 255, 16);
-                        unsafe {
-                            ctx.FillRoundedRectangle(
-                                &D2D1_ROUNDED_RECT {
-                                    rect: cell,
-                                    radiusX: 7.0 * dpi,
-                                    radiusY: 7.0 * dpi,
-                                },
-                                brush,
-                            );
-                        }
-                        if show_days {
-                            let d = &w.daily[i];
-                            let (dico, _) = wmo_weather_info(d.code, true);
-                            let line1 = format!("{} {dico}", d.label);
-                            let line2 = format!(
-                                "{}/{}",
-                                format_temp(d.max_c, use_f),
-                                format_temp(d.min_c, use_f)
-                            );
-                            draw_text(
-                                ctx,
-                                gfx,
-                                brush,
-                                &line1,
-                                9.0 * dpi,
-                                false,
-                                1,
-                                false,
-                                D2D_RECT_F {
-                                    left: cell.left,
-                                    top: cell.top + 2.0 * dpi,
-                                    right: cell.right,
-                                    bottom: (cell.top + cell.bottom) * 0.5,
-                                },
-                                (203, 213, 225, 225),
-                            );
-                            draw_text(
-                                ctx,
-                                gfx,
-                                brush,
-                                &line2,
-                                9.0 * dpi,
-                                true,
-                                1,
-                                false,
-                                D2D_RECT_F {
-                                    left: cell.left,
-                                    top: (cell.top + cell.bottom) * 0.5,
-                                    right: cell.right,
-                                    bottom: cell.bottom - 2.0 * dpi,
-                                },
-                                (248, 250, 252, 240),
-                            );
+                if cur_y + 72.0 * dpi <= inner.bottom {
+                    let strip_y = cur_y + 39.0 * dpi;
+                    let col_w = w_avail / 3.0;
+                    let slots: Vec<(String, i64, f32)> = if w.hourly.len() >= 3 {
+                        ["+6 h", "+12 h", "+24 h"]
+                            .iter()
+                            .enumerate()
+                            .map(|(idx, lbl)| {
+                                let hr = &w.hourly[idx.min(w.hourly.len() - 1)];
+                                (lbl.to_string(), hr.code, hr.temp_c)
+                            })
+                            .collect()
+                    } else {
+                        w.daily
+                            .iter()
+                            .take(3)
+                            .map(|d| (d.label.clone(), d.code, d.max_c))
+                            .collect()
+                    };
+                    for (ci, (lbl, fcode, ftemp)) in slots.into_iter().enumerate() {
+                        let cx0 = inner.left + (ci as f32) * col_w;
+                        draw_weather_icon_d2d(
+                            ctx,
+                            brush,
+                            stroke,
+                            fcode,
+                            w.is_day,
+                            cx0 + 13.0 * dpi,
+                            strip_y + 15.0 * dpi,
+                            16.0 * dpi,
+                        );
+                        let ft_str = if use_f {
+                            format!("{:.0}°", ftemp * 9.0 / 5.0 + 32.0)
                         } else {
-                            let hr = &w.hourly[i];
-                            let (hico, _) = wmo_weather_info(hr.code, w.is_day);
-                            let line2 = format!("{hico} {}", format_temp(hr.temp_c, use_f));
-                            draw_text(
-                                ctx,
-                                gfx,
-                                brush,
-                                &hr.label,
-                                9.0 * dpi,
-                                false,
-                                1,
-                                false,
-                                D2D_RECT_F {
-                                    left: cell.left,
-                                    top: cell.top + 2.0 * dpi,
-                                    right: cell.right,
-                                    bottom: (cell.top + cell.bottom) * 0.5,
-                                },
-                                (148, 163, 184, 220),
-                            );
-                            draw_text(
-                                ctx,
-                                gfx,
-                                brush,
-                                &line2,
-                                9.5 * dpi,
-                                true,
-                                1,
-                                false,
-                                D2D_RECT_F {
-                                    left: cell.left,
-                                    top: (cell.top + cell.bottom) * 0.5,
-                                    right: cell.right,
-                                    bottom: cell.bottom - 2.0 * dpi,
-                                },
-                                (248, 250, 252, 240),
-                            );
-                        }
+                            format!("{:.0}°", ftemp)
+                        };
+                        draw_text(
+                            ctx,
+                            gfx,
+                            brush,
+                            &lbl,
+                            8.8 * dpi,
+                            false,
+                            0,
+                            false,
+                            D2D_RECT_F {
+                                left: cx0 + 28.0 * dpi,
+                                top: strip_y,
+                                right: cx0 + col_w - 4.0 * dpi,
+                                bottom: strip_y + 13.0 * dpi,
+                            },
+                            (148, 163, 184, 210),
+                        );
+                        draw_text(
+                            ctx,
+                            gfx,
+                            brush,
+                            &ft_str,
+                            11.0 * dpi,
+                            true,
+                            0,
+                            false,
+                            D2D_RECT_F {
+                                left: cx0 + 28.0 * dpi,
+                                top: strip_y + 12.0 * dpi,
+                                right: cx0 + col_w - 4.0 * dpi,
+                                bottom: strip_y + 28.0 * dpi,
+                            },
+                            (241, 245, 249, 245),
+                        );
                     }
                 }
             }
+            _ => {
+                draw_text(
+                    ctx,
+                    gfx,
+                    brush,
+                    lname,
+                    12.2 * dpi,
+                    true,
+                    0,
+                    false,
+                    D2D_RECT_F {
+                        left: inner.left,
+                        top: cur_y,
+                        right: inner.right,
+                        bottom: cur_y + 19.0 * dpi,
+                    },
+                    (248, 250, 252, 240),
+                );
+                draw_text(
+                    ctx,
+                    gfx,
+                    brush,
+                    "Obteniendo pronóstico...",
+                    9.6 * dpi,
+                    false,
+                    0,
+                    false,
+                    D2D_RECT_F {
+                        left: inner.left,
+                        top: cur_y + 19.0 * dpi,
+                        right: inner.right,
+                        bottom: cur_y + 34.0 * dpi,
+                    },
+                    (148, 163, 184, 195),
+                );
+            }
         }
-        Some(_) => {
-            draw_text(
-                ctx,
-                gfx,
-                brush,
-                &loc_name,
-                13.5 * dpi,
-                true,
-                0,
-                false,
-                D2D_RECT_F {
-                    left: inner.left,
-                    top: body_top,
-                    right: inner.right,
-                    bottom: body_top + 24.0 * dpi,
-                },
-                (248, 250, 252, 240),
-            );
-            draw_text(
-                ctx,
-                gfx,
-                brush,
-                "Sin conexión · pulsa ↻ para reintentar",
-                10.5 * dpi,
-                false,
-                0,
-                true,
-                D2D_RECT_F {
-                    left: inner.left,
-                    top: body_top + 26.0 * dpi,
-                    right: inner.right,
-                    bottom: inner.bottom,
-                },
-                (148, 163, 184, 210),
-            );
-        }
-        None => {
-            draw_text(
-                ctx,
-                gfx,
-                brush,
-                &loc_name,
-                13.5 * dpi,
-                true,
-                0,
-                false,
-                D2D_RECT_F {
-                    left: inner.left,
-                    top: body_top,
-                    right: inner.right,
-                    bottom: body_top + 24.0 * dpi,
-                },
-                (248, 250, 252, 240),
-            );
-            draw_text(
-                ctx,
-                gfx,
-                brush,
-                "Obteniendo pronóstico Open-Meteo...",
-                10.5 * dpi,
-                false,
-                0,
-                true,
-                D2D_RECT_F {
-                    left: inner.left,
-                    top: body_top + 26.0 * dpi,
-                    right: inner.right,
-                    bottom: inner.bottom,
-                },
-                (148, 163, 184, 210),
-            );
-        }
+        cur_y += block_h;
     }
+
+    draw_text(
+        ctx,
+        gfx,
+        brush,
+        "Open-Meteo",
+        8.2 * dpi,
+        false,
+        0,
+        false,
+        D2D_RECT_F {
+            left: inner.left,
+            top: (inner.bottom - 13.0 * dpi).max(inner.top + 24.0 * dpi),
+            right: inner.right,
+            bottom: inner.bottom,
+        },
+        (148, 163, 184, 145),
+    );
 }
 
 #[derive(Clone)]
@@ -3132,6 +3335,7 @@ struct TodoNotebookTab {
     id: String,
     name: String,
     color_rgb: (u8, u8, u8),
+    pending_count: usize,
 }
 
 fn todo_notebooks_list(cfg: &Config) -> Vec<TodoNotebookTab> {
@@ -3160,15 +3364,34 @@ fn todo_notebooks_list(cfg: &Config) -> Vec<TodoNotebookTab> {
             .get("color")
             .and_then(|v| v.as_str())
             .unwrap_or("#60a5fa");
+        let pending_count = nb
+            .get("tasks")
+            .and_then(|v| v.as_array())
+            .map(|arr| {
+                arr.iter()
+                    .filter(|t| !t.get("done").and_then(|v| v.as_bool()).unwrap_or(false))
+                    .count()
+            })
+            .unwrap_or(0);
         if !id.is_empty() {
             out.push(TodoNotebookTab {
                 id,
                 name,
                 color_rgb: parse_hex_rgb(color_hex),
+                pending_count,
             });
         }
     }
     out
+}
+
+fn todo_notebook_label(nb: &TodoNotebookTab) -> String {
+    let short: String = nb.name.chars().take(10).collect();
+    if nb.pending_count > 0 {
+        format!("{short} ({})", nb.pending_count)
+    } else {
+        short
+    }
 }
 
 fn todo_notebook_rects(
@@ -3177,19 +3400,21 @@ fn todo_notebook_rects(
     dpi: f32,
 ) -> (Vec<(TodoNotebookTab, D2D_RECT_F)>, Option<D2D_RECT_F>, f32) {
     let nbs = todo_notebooks_list(cfg);
+    let y1 = inner.top;
+    let h = 25.0 * dpi;
     if nbs.is_empty() {
-        return (Vec::new(), None, inner.top + 24.0 * dpi);
+        return (Vec::new(), None, y1 + h + 6.0 * dpi);
     }
-    let y1 = inner.top + 24.0 * dpi;
-    let h = 22.0 * dpi;
     let gap = 5.0 * dpi;
     let plus_w = 24.0 * dpi;
-    let max_x = inner.right - plus_w - gap;
+    let gear_reserve = 26.0 * dpi;
+    let max_x = inner.right - gear_reserve - plus_w - gap;
     let mut x = inner.left;
     let mut pills = Vec::new();
     for nb in nbs {
-        let w = ((nb.name.chars().count() as f32) * 6.8 * dpi + 16.0 * dpi)
-            .clamp(48.0 * dpi, 128.0 * dpi);
+        let lbl = todo_notebook_label(&nb);
+        let w =
+            ((lbl.chars().count() as f32) * 6.5 * dpi + 22.0 * dpi).clamp(50.0 * dpi, 132.0 * dpi);
         if x + w > max_x && !pills.is_empty() {
             break;
         }
@@ -3205,9 +3430,9 @@ fn todo_notebook_rects(
         x += w + gap;
     }
     let plus_rect = D2D_RECT_F {
-        left: x.min(inner.right - plus_w),
+        left: x.min(inner.right - gear_reserve - plus_w),
         top: y1,
-        right: (x.min(inner.right - plus_w)) + plus_w,
+        right: (x.min(inner.right - gear_reserve - plus_w)) + plus_w,
         bottom: y1 + h,
     };
     (pills, Some(plus_rect), y1 + h + 6.0 * dpi)
@@ -3251,11 +3476,113 @@ fn todo_filtered_indices(cfg: &Config) -> Vec<usize> {
         .collect()
 }
 
-fn todo_input_and_tag_rects(cfg: &Config, inner: D2D_RECT_F, dpi: f32) -> (D2D_RECT_F, D2D_RECT_F) {
-    let (_, _, top) = todo_notebook_rects(cfg, inner, dpi);
+fn todo_counts(cfg: &Config) -> (usize, usize) {
+    let root = cfg.raw_data();
+    let todo = root.get("widgets").and_then(|w| w.get("todo_list"));
+    let active_nb = todo
+        .and_then(|o| o.get("active_notebook_id"))
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .trim();
+    let tasks = todo
+        .and_then(|o| o.get("tasks"))
+        .and_then(|v| v.as_array())
+        .map(Vec::as_slice)
+        .unwrap_or(&[]);
+    let mut pend = 0usize;
+    let mut done = 0usize;
+    for t in tasks {
+        if !active_nb.is_empty() && active_nb != "all" {
+            let nb = t.get("notebook_id").and_then(|v| v.as_str()).unwrap_or("");
+            if !nb.is_empty() && nb != active_nb {
+                continue;
+            }
+        }
+        if t.get("done").and_then(|v| v.as_bool()).unwrap_or(false) {
+            done += 1;
+        } else {
+            pend += 1;
+        }
+    }
+    (pend, done)
+}
+
+fn todo_header_action_rects(cfg: &Config, inner: D2D_RECT_F, dpi: f32) -> (D2D_RECT_F, D2D_RECT_F) {
+    let (_, _, sub_y1) = todo_notebook_rects(cfg, inner, dpi);
+    let sub_h = 23.0 * dpi;
+    let sub_y2 = sub_y1 + sub_h;
+    let (pend_c, done_c) = todo_counts(cfg);
+    let show_completed = cfg
+        .raw_data()
+        .pointer("/widgets/todo_list/show_completed")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    let clr_w = if done_c > 0 && show_completed {
+        (format!("Limpiar ({done_c})").chars().count() as f32 * 5.8 * dpi + 16.0 * dpi)
+            .clamp(68.0 * dpi, 108.0 * dpi)
+    } else {
+        0.0
+    };
+    let flt_lbl = if show_completed {
+        format!("Ver pendientes ({pend_c})")
+    } else {
+        format!("Ver completados ({done_c})")
+    };
+    let flt_w = (flt_lbl.chars().count() as f32 * 5.8 * dpi + 30.0 * dpi).clamp(
+        112.0 * dpi,
+        (inner.right - inner.left - clr_w - 8.0 * dpi).max(96.0 * dpi),
+    );
+    let max_fx2 = if clr_w > 0.0 {
+        inner.right - clr_w - 6.0 * dpi
+    } else {
+        inner.right
+    };
+    let fx1 = ((inner.left + inner.right - flt_w) * 0.5)
+        .clamp(inner.left, (max_fx2 - flt_w).max(inner.left));
+    let toggle = D2D_RECT_F {
+        left: fx1,
+        top: sub_y1,
+        right: (fx1 + flt_w).min(max_fx2),
+        bottom: sub_y2,
+    };
+    let clear = if clr_w > 0.0 {
+        D2D_RECT_F {
+            left: inner.right - clr_w,
+            top: sub_y1,
+            right: inner.right,
+            bottom: sub_y2,
+        }
+    } else {
+        D2D_RECT_F {
+            left: 0.0,
+            top: 0.0,
+            right: 0.0,
+            bottom: 0.0,
+        }
+    };
+    (clear, toggle)
+}
+
+fn todo_list_top(cfg: &Config, inner: D2D_RECT_F, dpi: f32) -> f32 {
+    let (_, toggle_r) = todo_header_action_rects(cfg, inner, dpi);
+    toggle_r.bottom + 12.0 * dpi
+}
+
+fn todo_add_fab_rect(inner: D2D_RECT_F, dpi: f32) -> D2D_RECT_F {
+    let side = 28.0 * dpi;
+    D2D_RECT_F {
+        left: inner.right - side,
+        top: inner.bottom - side,
+        right: inner.right,
+        bottom: inner.bottom,
+    }
+}
+
+fn todo_input_and_tag_rects(inner: D2D_RECT_F, dpi: f32) -> (D2D_RECT_F, D2D_RECT_F) {
     let tag_w = 68.0 * dpi;
     let gap = 6.0 * dpi;
     let h = 28.0 * dpi;
+    let top = (inner.bottom - h).max(inner.top + 48.0 * dpi);
     let inp = D2D_RECT_F {
         left: inner.left,
         top,
@@ -3269,23 +3596,6 @@ fn todo_input_and_tag_rects(cfg: &Config, inner: D2D_RECT_F, dpi: f32) -> (D2D_R
         bottom: top + h,
     };
     (inp, tag)
-}
-
-fn todo_header_action_rects(inner: D2D_RECT_F, dpi: f32) -> (D2D_RECT_F, D2D_RECT_F) {
-    let right_margin = 22.0 * dpi;
-    let toggle = D2D_RECT_F {
-        left: inner.right - right_margin - 72.0 * dpi,
-        top: inner.top,
-        right: inner.right - right_margin,
-        bottom: inner.top + 20.0 * dpi,
-    };
-    let clear = D2D_RECT_F {
-        left: toggle.left - 48.0 * dpi,
-        top: inner.top,
-        right: toggle.left - 4.0 * dpi,
-        bottom: inner.top + 20.0 * dpi,
-    };
-    (clear, toggle)
 }
 
 fn parse_optional_hex_rgb(hex: &str) -> Option<(u8, u8, u8)> {
@@ -3415,17 +3725,17 @@ fn todo_compute_rows(
         .and_then(|v| v.as_array())
         .map(Vec::as_slice)
         .unwrap_or(&[]);
-    let (inp_r, _) = todo_input_and_tag_rects(cfg, inner, dpi);
-    let list_top = inp_r.bottom + 12.0 * dpi;
+    let list_top = todo_list_top(cfg, inner, dpi);
+    let list_bottom = (inner.bottom - 34.0 * dpi).max(list_top + 32.0 * dpi);
 
     let fs = font_scale.clamp(0.75, 1.45);
-    let chk_sz = (15.0 * dpi).max(13.0);
-    let del_w = 20.0 * dpi;
-    let base_row_h = (28.0 * item_spacing).clamp(24.0, 44.0) * dpi;
-    let line_h = (15.5 * dpi * fs).max(13.5 * dpi);
-    let row_pad_v = (8.0 * item_spacing).clamp(5.0, 14.0) * dpi;
+    let chk_sz = (16.0 * dpi).max(14.0);
+    let del_w = 18.0 * dpi;
+    let base_row_h = (32.0 * item_spacing).clamp(26.0, 48.0) * dpi;
+    let line_h = (17.5 * dpi * fs).max(14.5 * dpi);
+    let row_pad_v = (9.0 * item_spacing).clamp(6.0, 15.0) * dpi;
     // Ancho promedio conservador por carácter (incluyendo mayúsculas) para evitar cortes horizontales
-    let char_w = (6.6 * dpi * fs).max(5.2 * dpi);
+    let char_w = (7.2 * dpi * fs).max(5.6 * dpi);
 
     let mut rows = Vec::new();
     let mut cur_y = list_top;
@@ -3461,7 +3771,7 @@ fn todo_compute_rows(
         let max_chars = ((text_right - text_left) / char_w).floor().max(10.0) as usize;
         let lines = todo_wrap_lines(text, max_chars, 3);
         let rh = base_row_h.max((lines.len() as f32) * line_h + row_pad_v);
-        if respect_bottom && !rows.is_empty() && cur_y + rh > inner.bottom + 2.0 * dpi {
+        if respect_bottom && !rows.is_empty() && cur_y + rh > list_bottom {
             break;
         }
         let y1 = cur_y;
@@ -3527,7 +3837,6 @@ fn draw_todo_widget(
     font_scale: f32,
     item_spacing: f32,
 ) {
-    let indices = todo_filtered_indices(cfg);
     let todo_obj = cfg
         .raw_data()
         .get("widgets")
@@ -3546,60 +3855,9 @@ fn draw_todo_widget(
         .and_then(|v| v.as_array())
         .map(Vec::as_slice)
         .unwrap_or(&[]);
-    let has_done = tasks
-        .iter()
-        .any(|t| t.get("done").and_then(|v| v.as_bool()).unwrap_or(false));
+    let (pend_c, done_c) = todo_counts(cfg);
 
-    let (clear_r, toggle_r) = todo_header_action_rects(inner, dpi);
-    draw_text(
-        ctx,
-        gfx,
-        brush,
-        &format!("TAREAS ({})", indices.len()),
-        10.5 * dpi,
-        true,
-        0,
-        false,
-        D2D_RECT_F {
-            left: inner.left,
-            top: inner.top,
-            right: clear_r.left - 4.0 * dpi,
-            bottom: inner.top + 20.0 * dpi,
-        },
-        (148, 163, 184, 225),
-    );
-    if has_done {
-        draw_text(
-            ctx,
-            gfx,
-            brush,
-            "Limpiar",
-            9.5 * dpi,
-            false,
-            2,
-            false,
-            clear_r,
-            (248, 113, 113, 225),
-        );
-    }
-    draw_text(
-        ctx,
-        gfx,
-        brush,
-        if show_completed {
-            "Ocultar hechas"
-        } else {
-            "Ver hechas"
-        },
-        9.5 * dpi,
-        false,
-        2,
-        false,
-        toggle_r,
-        (96, 165, 250, 230),
-    );
-
-    // Barra de cuadernos (notebooks) + botón '+'
+    // Fila 1: Pestañas de cuadernos directamente en cabecera (idéntico a desktop_widgets.py)
     let (nb_pills, plus_opt, _) = todo_notebook_rects(cfg, inner, dpi);
     let mut active_nb_rgb = (59u8, 130u8, 246u8);
     for (nb, r) in &nb_pills {
@@ -3610,40 +3868,142 @@ fn draw_todo_widget(
         if is_active {
             active_nb_rgb = (cr, cg, cb);
         }
-        set_rgba(brush, cr, cg, cb, if is_active { 185 } else { 42 });
-        unsafe {
-            ctx.FillRoundedRectangle(
-                &D2D1_ROUNDED_RECT {
-                    rect: *r,
-                    radiusX: 10.0 * dpi,
-                    radiusY: 10.0 * dpi,
-                },
+        let lbl = todo_notebook_label(nb);
+        if is_active {
+            set_rgba(brush, cr, cg, cb, 86);
+            unsafe {
+                ctx.FillRoundedRectangle(
+                    &D2D1_ROUNDED_RECT {
+                        rect: *r,
+                        radiusX: 7.0 * dpi,
+                        radiusY: 7.0 * dpi,
+                    },
+                    brush,
+                );
+            }
+            set_rgba(brush, cr, cg, cb, 230);
+            unsafe {
+                ctx.DrawRoundedRectangle(
+                    &D2D1_ROUNDED_RECT {
+                        rect: *r,
+                        radiusX: 7.0 * dpi,
+                        radiusY: 7.0 * dpi,
+                    },
+                    brush,
+                    1.0 * dpi,
+                    None,
+                );
+                // Línea de acento inferior en pestaña activa
+                ctx.DrawLine(
+                    Vector2 {
+                        x: r.left + 6.0 * dpi,
+                        y: r.bottom - 1.0 * dpi,
+                    },
+                    Vector2 {
+                        x: r.right - 6.0 * dpi,
+                        y: r.bottom - 1.0 * dpi,
+                    },
+                    brush,
+                    2.0 * dpi,
+                    Some(stroke),
+                );
+            }
+            draw_text(
+                ctx,
+                gfx,
                 brush,
+                &lbl,
+                10.0 * dpi,
+                true,
+                1,
+                false,
+                *r,
+                (255, 255, 255, 255),
+            );
+        } else {
+            set_rgba(brush, 255, 255, 255, 16);
+            unsafe {
+                ctx.FillRoundedRectangle(
+                    &D2D1_ROUNDED_RECT {
+                        rect: *r,
+                        radiusX: 7.0 * dpi,
+                        radiusY: 7.0 * dpi,
+                    },
+                    brush,
+                );
+            }
+            set_rgba(brush, 148, 163, 184, 48);
+            unsafe {
+                ctx.DrawRoundedRectangle(
+                    &D2D1_ROUNDED_RECT {
+                        rect: *r,
+                        radiusX: 7.0 * dpi,
+                        radiusY: 7.0 * dpi,
+                    },
+                    brush,
+                    1.0 * dpi,
+                    None,
+                );
+            }
+            let dot_r = 2.6 * dpi;
+            let dot_cx = r.left + 8.0 * dpi;
+            let dot_cy = (r.top + r.bottom) * 0.5;
+            set_rgba(brush, cr, cg, cb, 230);
+            unsafe {
+                ctx.FillEllipse(
+                    &D2D1_ELLIPSE {
+                        point: Vector2 {
+                            x: dot_cx,
+                            y: dot_cy,
+                        },
+                        radiusX: dot_r,
+                        radiusY: dot_r,
+                    },
+                    brush,
+                );
+            }
+            draw_text(
+                ctx,
+                gfx,
+                brush,
+                &lbl,
+                10.0 * dpi,
+                false,
+                1,
+                false,
+                D2D_RECT_F {
+                    left: r.left + 8.0 * dpi,
+                    top: r.top,
+                    right: r.right,
+                    bottom: r.bottom,
+                },
+                (203, 213, 225, 225),
             );
         }
-        draw_text(
-            ctx,
-            gfx,
-            brush,
-            &nb.name,
-            9.5 * dpi,
-            is_active,
-            1,
-            false,
-            *r,
-            (248, 250, 252, if is_active { 255 } else { 205 }),
-        );
     }
     if let Some(pr) = plus_opt {
-        set_rgba(brush, 255, 255, 255, 24);
+        set_rgba(brush, 255, 255, 255, 18);
         unsafe {
             ctx.FillRoundedRectangle(
                 &D2D1_ROUNDED_RECT {
                     rect: pr,
-                    radiusX: 10.0 * dpi,
-                    radiusY: 10.0 * dpi,
+                    radiusX: 6.0 * dpi,
+                    radiusY: 6.0 * dpi,
                 },
                 brush,
+            );
+        }
+        set_rgba(brush, 148, 163, 184, 58);
+        unsafe {
+            ctx.DrawRoundedRectangle(
+                &D2D1_ROUNDED_RECT {
+                    rect: pr,
+                    radiusX: 6.0 * dpi,
+                    radiusY: 6.0 * dpi,
+                },
+                brush,
+                1.0 * dpi,
+                None,
             );
         }
         draw_text(
@@ -3651,107 +4011,184 @@ fn draw_todo_widget(
             gfx,
             brush,
             "+",
-            11.0 * dpi,
+            12.0 * dpi,
             true,
             1,
             false,
             pr,
-            (226, 232, 240, 225),
+            (226, 232, 240, 235),
         );
     }
 
-    // Campo rápido "+ Nueva tarea..." + selector de etiqueta de prioridad
-    let (inp_r, tag_r) = todo_input_and_tag_rects(cfg, inner, dpi);
-    set_rgba(
-        brush,
-        255,
-        255,
-        255,
-        if runtime.todo_input_active { 32 } else { 16 },
-    );
+    // Fila 2: Píldora centrada '✓ Ver completados (N)' + 'Limpiar (N)' opcional
+    let (clear_r, toggle_r) = todo_header_action_rects(cfg, inner, dpi);
+    let flt_rad = (toggle_r.bottom - toggle_r.top) * 0.5;
+    if show_completed {
+        set_rgba(brush, 16, 185, 129, 78);
+    } else {
+        set_rgba(brush, 255, 255, 255, 18);
+    }
     unsafe {
         ctx.FillRoundedRectangle(
             &D2D1_ROUNDED_RECT {
-                rect: inp_r,
-                radiusX: 8.0 * dpi,
-                radiusY: 8.0 * dpi,
+                rect: toggle_r,
+                radiusX: flt_rad,
+                radiusY: flt_rad,
             },
             brush,
         );
     }
-    if runtime.todo_input_active {
-        set_rgba(brush, 96, 165, 250, 175);
+    if show_completed {
+        set_rgba(brush, 52, 211, 153, 215);
+    } else {
+        set_rgba(brush, 148, 163, 184, 92);
+    }
+    unsafe {
+        ctx.DrawRoundedRectangle(
+            &D2D1_ROUNDED_RECT {
+                rect: toggle_r,
+                radiusX: flt_rad,
+                radiusY: flt_rad,
+            },
+            brush,
+            1.0 * dpi,
+            None,
+        );
+    }
+    let fcy = (toggle_r.top + toggle_r.bottom) * 0.5;
+    let fix = toggle_r.left + 10.0 * dpi;
+    unsafe {
+        if show_completed {
+            set_rgba(brush, 236, 253, 245, 250);
+            ctx.DrawLine(
+                Vector2 {
+                    x: fix + 4.0 * dpi,
+                    y: fcy - 3.5 * dpi,
+                },
+                Vector2 { x: fix, y: fcy },
+                brush,
+                1.6 * dpi,
+                Some(stroke),
+            );
+            ctx.DrawLine(
+                Vector2 { x: fix, y: fcy },
+                Vector2 {
+                    x: fix + 4.0 * dpi,
+                    y: fcy + 3.5 * dpi,
+                },
+                brush,
+                1.6 * dpi,
+                Some(stroke),
+            );
+            ctx.DrawLine(
+                Vector2 { x: fix, y: fcy },
+                Vector2 {
+                    x: fix + 7.5 * dpi,
+                    y: fcy,
+                },
+                brush,
+                1.6 * dpi,
+                Some(stroke),
+            );
+        } else {
+            set_rgba(brush, 52, 211, 153, 245);
+            ctx.DrawLine(
+                Vector2 {
+                    x: fix,
+                    y: fcy + 0.5 * dpi,
+                },
+                Vector2 {
+                    x: fix + 2.8 * dpi,
+                    y: fcy + 3.2 * dpi,
+                },
+                brush,
+                1.8 * dpi,
+                Some(stroke),
+            );
+            ctx.DrawLine(
+                Vector2 {
+                    x: fix + 2.8 * dpi,
+                    y: fcy + 3.2 * dpi,
+                },
+                Vector2 {
+                    x: fix + 7.4 * dpi,
+                    y: fcy - 3.0 * dpi,
+                },
+                brush,
+                1.8 * dpi,
+                Some(stroke),
+            );
+        }
+    }
+    let flt_lbl = if show_completed {
+        format!("Ver pendientes ({pend_c})")
+    } else {
+        format!("Ver completados ({done_c})")
+    };
+    draw_text(
+        ctx,
+        gfx,
+        brush,
+        &flt_lbl,
+        9.5 * dpi,
+        true,
+        0,
+        false,
+        D2D_RECT_F {
+            left: fix + 12.0 * dpi,
+            top: toggle_r.top,
+            right: toggle_r.right - 6.0 * dpi,
+            bottom: toggle_r.bottom,
+        },
+        if show_completed {
+            (236, 253, 245, 255)
+        } else {
+            (226, 232, 240, 242)
+        },
+    );
+
+    if clear_r.right > clear_r.left {
+        let cr = (clear_r.bottom - clear_r.top) * 0.5;
+        set_rgba(brush, 239, 68, 68, 128);
+        unsafe {
+            ctx.FillRoundedRectangle(
+                &D2D1_ROUNDED_RECT {
+                    rect: clear_r,
+                    radiusX: cr,
+                    radiusY: cr,
+                },
+                brush,
+            );
+        }
+        set_rgba(brush, 252, 165, 165, 220);
         unsafe {
             ctx.DrawRoundedRectangle(
                 &D2D1_ROUNDED_RECT {
-                    rect: inp_r,
-                    radiusX: 8.0 * dpi,
-                    radiusY: 8.0 * dpi,
+                    rect: clear_r,
+                    radiusX: cr,
+                    radiusY: cr,
                 },
                 brush,
                 1.0 * dpi,
                 None,
             );
         }
-    }
-    let inp_text = if runtime.todo_input.is_empty() {
-        if runtime.todo_input_active {
-            "Escribe y pulsa Enter|"
-        } else {
-            "+ Nueva tarea..."
-        }
-    } else {
-        &runtime.todo_input
-    };
-    draw_text(
-        ctx,
-        gfx,
-        brush,
-        inp_text,
-        11.0 * dpi * font_scale.min(1.25),
-        false,
-        0,
-        false,
-        D2D_RECT_F {
-            left: inp_r.left + 8.0 * dpi,
-            top: inp_r.top,
-            right: inp_r.right - 8.0 * dpi,
-            bottom: inp_r.bottom,
-        },
-        if runtime.todo_input.is_empty() {
-            (148, 163, 184, 185)
-        } else {
-            (248, 250, 252, 245)
-        },
-    );
-
-    let (_, tag_lbl, (tr, tg, tb)) = PRIORITY_TAGS[runtime.todo_tag_idx % PRIORITY_TAGS.len()];
-    set_rgba(brush, tr, tg, tb, 175);
-    unsafe {
-        ctx.FillRoundedRectangle(
-            &D2D1_ROUNDED_RECT {
-                rect: tag_r,
-                radiusX: 8.0 * dpi,
-                radiusY: 8.0 * dpi,
-            },
+        draw_text(
+            ctx,
+            gfx,
             brush,
+            &format!("Limpiar ({done_c})"),
+            9.2 * dpi,
+            true,
+            1,
+            false,
+            clear_r,
+            (254, 226, 226, 255),
         );
     }
-    draw_text(
-        ctx,
-        gfx,
-        brush,
-        tag_lbl,
-        9.5 * dpi,
-        true,
-        1,
-        false,
-        tag_r,
-        (255, 255, 255, 250),
-    );
 
     // Divisor sutil coloreado por el cuaderno activo (igual que Python)
-    let div_y = inp_r.bottom + 6.0 * dpi;
+    let div_y = toggle_r.bottom + 6.0 * dpi;
     set_rgba(brush, active_nb_rgb.0, active_nb_rgb.1, active_nb_rgb.2, 72);
     unsafe {
         ctx.DrawLine(
@@ -3913,7 +4350,7 @@ fn draw_todo_widget(
             );
         }
 
-        let txt_sz = 11.0 * dpi * font_scale.clamp(0.75, 1.45);
+        let txt_sz = 12.2 * dpi * font_scale.clamp(0.75, 1.45);
         if is_editing_task {
             let edit_r = D2D_RECT_F {
                 left: row.text_left - 4.0 * dpi,
@@ -4002,37 +4439,188 @@ fn draw_todo_widget(
             }
         }
 
-        // Botón eliminar × alineado con la primera línea
+        // Botón eliminar × muy sutil alineado con la primera línea
         draw_text(
             ctx,
             gfx,
             brush,
             "×",
-            12.5 * dpi,
+            11.5 * dpi,
             false,
             1,
             false,
             row.del_rect,
-            (148, 163, 184, 185),
+            (148, 163, 184, 72),
         );
+    }
+
+    if rows.is_empty() {
+        let empty_msg = if show_completed {
+            "No hay tareas completadas aún."
+        } else {
+            "Sin pendientes. Pulsa + para crear."
+        };
+        draw_text(
+            ctx,
+            gfx,
+            brush,
+            empty_msg,
+            11.0 * dpi,
+            false,
+            0,
+            false,
+            D2D_RECT_F {
+                left: inner.left + 4.0 * dpi,
+                top: todo_list_top(cfg, inner, dpi) + 6.0 * dpi,
+                right: inner.right - 4.0 * dpi,
+                bottom: inner.bottom - 34.0 * dpi,
+            },
+            (148, 163, 184, 210),
+        );
+    }
+
+    // Pie de To-Do: botón flotante verde '+' (como Python) o barra de entrada rápida si está activa
+    if runtime.todo_input_active {
+        let (inp_r, tag_r) = todo_input_and_tag_rects(inner, dpi);
+        set_rgba(brush, 255, 255, 255, 28);
+        unsafe {
+            ctx.FillRoundedRectangle(
+                &D2D1_ROUNDED_RECT {
+                    rect: inp_r,
+                    radiusX: 8.0 * dpi,
+                    radiusY: 8.0 * dpi,
+                },
+                brush,
+            );
+        }
+        set_rgba(brush, 96, 165, 250, 185);
+        unsafe {
+            ctx.DrawRoundedRectangle(
+                &D2D1_ROUNDED_RECT {
+                    rect: inp_r,
+                    radiusX: 8.0 * dpi,
+                    radiusY: 8.0 * dpi,
+                },
+                brush,
+                1.1 * dpi,
+                None,
+            );
+        }
+        let inp_text = if runtime.todo_input.is_empty() {
+            "Escribe y pulsa Enter|"
+        } else {
+            &runtime.todo_input
+        };
+        draw_text(
+            ctx,
+            gfx,
+            brush,
+            inp_text,
+            11.0 * dpi,
+            false,
+            0,
+            false,
+            D2D_RECT_F {
+                left: inp_r.left + 8.0 * dpi,
+                top: inp_r.top,
+                right: inp_r.right - 8.0 * dpi,
+                bottom: inp_r.bottom,
+            },
+            if runtime.todo_input.is_empty() {
+                (148, 163, 184, 195)
+            } else {
+                (248, 250, 252, 250)
+            },
+        );
+        let (_, tag_lbl, (tr, tg, tb)) = PRIORITY_TAGS[runtime.todo_tag_idx % PRIORITY_TAGS.len()];
+        set_rgba(brush, tr, tg, tb, 185);
+        unsafe {
+            ctx.FillRoundedRectangle(
+                &D2D1_ROUNDED_RECT {
+                    rect: tag_r,
+                    radiusX: 8.0 * dpi,
+                    radiusY: 8.0 * dpi,
+                },
+                brush,
+            );
+        }
+        draw_text(
+            ctx,
+            gfx,
+            brush,
+            tag_lbl,
+            9.5 * dpi,
+            true,
+            1,
+            false,
+            tag_r,
+            (255, 255, 255, 250),
+        );
+    } else {
+        let fab = todo_add_fab_rect(inner, dpi);
+        let rad = (fab.right - fab.left) * 0.5;
+        set_rgba(brush, 16, 185, 129, 225);
+        unsafe {
+            ctx.FillRoundedRectangle(
+                &D2D1_ROUNDED_RECT {
+                    rect: fab,
+                    radiusX: rad,
+                    radiusY: rad,
+                },
+                brush,
+            );
+            let cx = (fab.left + fab.right) * 0.5;
+            let cy = (fab.top + fab.bottom) * 0.5;
+            let arm = 5.5 * dpi;
+            set_rgba(brush, 255, 255, 255, 255);
+            ctx.DrawLine(
+                Vector2 { x: cx - arm, y: cy },
+                Vector2 { x: cx + arm, y: cy },
+                brush,
+                2.0 * dpi,
+                Some(stroke),
+            );
+            ctx.DrawLine(
+                Vector2 { x: cx, y: cy - arm },
+                Vector2 { x: cx, y: cy + arm },
+                brush,
+                2.0 * dpi,
+                Some(stroke),
+            );
+        }
     }
 }
 
-fn notes_header_rects(inner: D2D_RECT_F, dpi: f32) -> (D2D_RECT_F, D2D_RECT_F) {
-    let right_m = 24.0 * dpi;
-    let new_btn = D2D_RECT_F {
-        left: inner.right - right_m - 62.0 * dpi,
-        top: inner.top,
-        right: inner.right - right_m,
-        bottom: inner.top + 19.0 * dpi,
+fn notes_action_bar_rects(
+    wobj: Option<&Value>,
+    inner: D2D_RECT_F,
+    dpi: f32,
+) -> (D2D_RECT_F, D2D_RECT_F, D2D_RECT_F, f32) {
+    let (_, cat_bottom) = notes_category_rects(wobj, inner, dpi);
+    let y1 = cat_bottom + 2.0 * dpi;
+    let h = 26.0 * dpi;
+    let gap = 6.0 * dpi;
+    let new_w = 78.0 * dpi;
+    let copy_w = 64.0 * dpi;
+    let new_r = D2D_RECT_F {
+        left: inner.left,
+        top: y1,
+        right: (inner.left + new_w).min(inner.right),
+        bottom: y1 + h,
     };
-    let view_btn = D2D_RECT_F {
-        left: new_btn.left - 36.0 * dpi,
-        top: inner.top,
-        right: new_btn.left - 4.0 * dpi,
-        bottom: inner.top + 19.0 * dpi,
+    let copy_r = D2D_RECT_F {
+        left: new_r.right + gap,
+        top: y1,
+        right: (new_r.right + gap + copy_w).min(inner.right),
+        bottom: y1 + h,
     };
-    (view_btn, new_btn)
+    let search_r = D2D_RECT_F {
+        left: copy_r.right + gap,
+        top: y1,
+        right: inner.right,
+        bottom: y1 + h,
+    };
+    (new_r, copy_r, search_r, y1 + h + 8.0 * dpi)
 }
 
 fn notes_category_rects(
@@ -4055,19 +4643,20 @@ fn notes_category_rects(
                 .collect()
         })
         .unwrap_or_default();
-    if cats.is_empty() {
-        return (Vec::new(), inner.top + 24.0 * dpi);
-    }
-    let y1 = inner.top + 23.0 * dpi;
-    let h = 20.0 * dpi;
-    let gap = 5.0 * dpi;
+    let y1 = inner.top + 28.0 * dpi;
+    let h = 24.0 * dpi;
+    let gap = 6.0 * dpi;
     let mut x = inner.left;
     let mut entries = vec!["Todas".to_string()];
-    entries.extend(cats);
+    if cats.is_empty() {
+        entries.push("General".to_string());
+    } else {
+        entries.extend(cats);
+    }
     let mut out = Vec::new();
     for c in entries {
         let w =
-            ((c.chars().count() as f32) * 6.4 * dpi + 14.0 * dpi).clamp(44.0 * dpi, 106.0 * dpi);
+            ((c.chars().count() as f32) * 6.8 * dpi + 18.0 * dpi).clamp(48.0 * dpi, 110.0 * dpi);
         if x + w > inner.right && !out.is_empty() {
             break;
         }
@@ -4130,89 +4719,104 @@ fn draw_notes_widget(
     let view = wobj
         .and_then(|o| o.get("view"))
         .and_then(|v| v.as_str())
-        .unwrap_or("list");
-    let is_grid = view.eq_ignore_ascii_case("grid");
+        .unwrap_or("grid");
     let def_color = wobj
         .and_then(|o| o.get("default_color"))
         .and_then(|v| v.as_str())
-        .unwrap_or("#f59e0b");
-    let note_op = wobj
-        .and_then(|o| o.get("default_note_opacity"))
-        .and_then(|v| v.as_f64())
-        .unwrap_or(0.24)
-        .clamp(0.10, 0.90) as f32;
+        .unwrap_or("#1e3a5f");
     let def_fs = wobj
         .and_then(|o| o.get("default_font_size"))
         .and_then(|v| v.as_f64())
-        .unwrap_or(10.5)
+        .unwrap_or(11.0)
         .clamp(8.5, 16.0) as f32;
     let act_cat = wobj
         .and_then(|o| o.get("active_category"))
         .and_then(|v| v.as_str())
         .unwrap_or("Todas");
+    let sel_id = wobj
+        .and_then(|o| o.get("selected_id"))
+        .and_then(|v| v.as_str())
+        .unwrap_or("");
 
-    let (view_r, new_r) = notes_header_rects(inner, dpi);
+    // Fila 1: Título "Notas" en blanco bold (idéntico a notes_widget.py)
     draw_text(
         ctx,
         gfx,
         brush,
-        if copied {
-            "NOTAS · ¡Copiada!"
-        } else if runtime.note_edit_id.is_some() {
-            "EDITANDO (Esc guarda)"
-        } else {
-            "NOTAS RÁPIDAS"
-        },
-        10.0 * dpi,
+        "Notas",
+        13.5 * dpi,
         true,
         0,
         false,
         D2D_RECT_F {
             left: inner.left,
             top: inner.top,
-            right: view_r.left - 4.0 * dpi,
-            bottom: inner.top + 19.0 * dpi,
+            right: inner.right,
+            bottom: inner.top + 22.0 * dpi,
         },
-        if copied {
-            (52, 211, 153, 245)
-        } else if runtime.note_edit_id.is_some() {
-            (96, 165, 250, 245)
-        } else {
-            (148, 163, 184, 225)
-        },
+        (248, 250, 252, 248),
     );
 
-    set_rgba(brush, 255, 255, 255, 22);
-    unsafe {
-        ctx.FillRoundedRectangle(
-            &D2D1_ROUNDED_RECT {
-                rect: view_r,
-                radiusX: 6.0 * dpi,
-                radiusY: 6.0 * dpi,
-            },
+    // Fila 2: Categorías ("Todas", "General", ...)
+    let (cat_pills, _) = notes_category_rects(wobj, inner, dpi);
+    for (cname, cr) in &cat_pills {
+        let is_act =
+            cname.eq_ignore_ascii_case(act_cat) || (act_cat.trim().is_empty() && cname == "Todas");
+        set_rgba(
             brush,
+            if is_act { 59 } else { 255 },
+            if is_act { 130 } else { 255 },
+            if is_act { 246 } else { 255 },
+            if is_act { 165 } else { 18 },
+        );
+        unsafe {
+            ctx.FillRoundedRectangle(
+                &D2D1_ROUNDED_RECT {
+                    rect: *cr,
+                    radiusX: 7.0 * dpi,
+                    radiusY: 7.0 * dpi,
+                },
+                brush,
+            );
+        }
+        if !is_act {
+            set_rgba(brush, 148, 163, 184, 52);
+            unsafe {
+                ctx.DrawRoundedRectangle(
+                    &D2D1_ROUNDED_RECT {
+                        rect: *cr,
+                        radiusX: 7.0 * dpi,
+                        radiusY: 7.0 * dpi,
+                    },
+                    brush,
+                    1.0 * dpi,
+                    None,
+                );
+            }
+        }
+        draw_text(
+            ctx,
+            gfx,
+            brush,
+            cname,
+            10.0 * dpi,
+            is_act,
+            1,
+            false,
+            *cr,
+            (248, 250, 252, if is_act { 255 } else { 220 }),
         );
     }
-    draw_text(
-        ctx,
-        gfx,
-        brush,
-        if is_grid { "Lista" } else { "Grid" },
-        9.0 * dpi,
-        false,
-        1,
-        false,
-        view_r,
-        (203, 213, 225, 230),
-    );
 
-    set_rgba(brush, 59, 130, 246, 175);
+    // Fila 3: Barra de acciones [+ Nueva] [Copiar] [Buscar notas...]
+    let (new_r, copy_r, search_r, list_top) = notes_action_bar_rects(wobj, inner, dpi);
+    set_rgba(brush, 16, 185, 129, 228);
     unsafe {
         ctx.FillRoundedRectangle(
             &D2D1_ROUNDED_RECT {
                 rect: new_r,
-                radiusX: 6.0 * dpi,
-                radiusY: 6.0 * dpi,
+                radiusX: 7.0 * dpi,
+                radiusY: 7.0 * dpi,
             },
             brush,
         );
@@ -4222,46 +4826,96 @@ fn draw_notes_widget(
         gfx,
         brush,
         "+ Nueva",
-        9.5 * dpi,
+        10.2 * dpi,
         true,
         1,
         false,
         new_r,
-        (255, 255, 255, 250),
+        (255, 255, 255, 252),
     );
 
-    let (cat_pills, list_top) = notes_category_rects(wobj, inner, dpi);
-    for (cname, cr) in &cat_pills {
-        let is_act =
-            cname.eq_ignore_ascii_case(act_cat) || (act_cat.trim().is_empty() && cname == "Todas");
-        set_rgba(
+    set_rgba(brush, 255, 255, 255, 18);
+    unsafe {
+        ctx.FillRoundedRectangle(
+            &D2D1_ROUNDED_RECT {
+                rect: copy_r,
+                radiusX: 7.0 * dpi,
+                radiusY: 7.0 * dpi,
+            },
             brush,
-            if is_act { 96 } else { 255 },
-            if is_act { 165 } else { 255 },
-            if is_act { 250 } else { 255 },
-            if is_act { 165 } else { 20 },
         );
+    }
+    set_rgba(brush, 148, 163, 184, 58);
+    unsafe {
+        ctx.DrawRoundedRectangle(
+            &D2D1_ROUNDED_RECT {
+                rect: copy_r,
+                radiusX: 7.0 * dpi,
+                radiusY: 7.0 * dpi,
+            },
+            brush,
+            1.0 * dpi,
+            None,
+        );
+    }
+    draw_text(
+        ctx,
+        gfx,
+        brush,
+        if copied { "¡Listo!" } else { "Copiar" },
+        10.0 * dpi,
+        true,
+        1,
+        false,
+        copy_r,
+        if copied {
+            (52, 211, 153, 250)
+        } else {
+            (241, 245, 249, 235)
+        },
+    );
+
+    if search_r.right - search_r.left >= 56.0 * dpi {
+        set_rgba(brush, 255, 255, 255, 14);
         unsafe {
             ctx.FillRoundedRectangle(
                 &D2D1_ROUNDED_RECT {
-                    rect: *cr,
-                    radiusX: 8.0 * dpi,
-                    radiusY: 8.0 * dpi,
+                    rect: search_r,
+                    radiusX: 7.0 * dpi,
+                    radiusY: 7.0 * dpi,
                 },
                 brush,
+            );
+        }
+        set_rgba(brush, 148, 163, 184, 48);
+        unsafe {
+            ctx.DrawRoundedRectangle(
+                &D2D1_ROUNDED_RECT {
+                    rect: search_r,
+                    radiusX: 7.0 * dpi,
+                    radiusY: 7.0 * dpi,
+                },
+                brush,
+                1.0 * dpi,
+                None,
             );
         }
         draw_text(
             ctx,
             gfx,
             brush,
-            cname,
-            9.0 * dpi,
-            is_act,
-            1,
+            "Buscar notas...",
+            9.5 * dpi,
             false,
-            *cr,
-            (248, 250, 252, if is_act { 255 } else { 205 }),
+            0,
+            false,
+            D2D_RECT_F {
+                left: search_r.left + 8.0 * dpi,
+                top: search_r.top,
+                right: search_r.right - 6.0 * dpi,
+                bottom: search_r.bottom,
+            },
+            (148, 163, 184, 175),
         );
     }
 
@@ -4271,6 +4925,8 @@ fn draw_notes_widget(
         .map(Vec::as_slice)
         .unwrap_or(&[]);
     let filtered = notes_filtered_indices(wobj);
+    let footer_h = 20.0 * dpi;
+    let body_bottom = (inner.bottom - footer_h - 4.0 * dpi).max(list_top + 60.0 * dpi);
 
     if filtered.is_empty() {
         draw_text(
@@ -4286,155 +4942,230 @@ fn draw_notes_widget(
                 left: inner.left,
                 top: list_top,
                 right: inner.right,
-                bottom: inner.bottom,
+                bottom: body_bottom,
             },
-            (148, 163, 184, 175),
+            (148, 163, 184, 185),
         );
-        return;
-    }
-
-    let avail_w = (inner.right - inner.left).max(80.0);
-    let cols = if is_grid { 2usize } else { 1usize };
-    let gap = 6.0 * dpi;
-    let card_w = (avail_w - gap * ((cols - 1) as f32)) / (cols as f32);
-    let card_h = if is_grid { 72.0 * dpi } else { 52.0 * dpi };
-
-    for (pos, &n_idx) in filtered
-        .iter()
-        .take(if is_grid { 6 } else { 5 })
-        .enumerate()
-    {
-        let col = pos % cols;
-        let row = pos / cols;
-        let x1 = inner.left + (col as f32) * (card_w + gap);
-        let y1 = list_top + (row as f32) * (card_h + gap);
-        let y2 = y1 + card_h;
-        if y2 > inner.bottom + 2.0 {
-            break;
-        }
-        let Some(n) = notes.get(n_idx) else {
-            continue;
+    } else {
+        let avail_w = (inner.right - inner.left).max(80.0);
+        let avail_h = (body_bottom - list_top).max(80.0);
+        let is_grid =
+            view.eq_ignore_ascii_case("grid") && filtered.len() > 1 && avail_w >= 260.0 * dpi;
+        let cols = if is_grid { 2usize } else { 1usize };
+        let gap = 8.0 * dpi;
+        let card_w = (avail_w - gap * ((cols - 1) as f32)) / (cols as f32);
+        let card_h = if filtered.len() == 1 {
+            avail_h.min(240.0 * dpi)
+        } else if is_grid {
+            116.0 * dpi
+        } else {
+            92.0 * dpi
         };
-        let nid = n.get("id").and_then(|v| v.as_str()).unwrap_or("");
-        let title = n.get("title").and_then(|v| v.as_str()).unwrap_or("Nota");
-        let content = n.get("content").and_then(|v| v.as_str()).unwrap_or("");
-        let col_hex = n
-            .get("color")
-            .and_then(|v| v.as_str())
-            .filter(|s| !s.trim().is_empty())
-            .unwrap_or(def_color);
-        let (nr, ng, nb) = parse_hex_rgb(col_hex);
-        let is_editing = runtime.note_edit_id.as_deref() == Some(nid) && !nid.is_empty();
 
-        let card_r = D2D_RECT_F {
-            left: x1,
-            top: y1,
-            right: x1 + card_w,
-            bottom: y2,
-        };
-        let fill_a = ((note_op * 255.0).round() as u8).clamp(26, 210);
-        set_rgba(brush, nr, ng, nb, fill_a);
-        unsafe {
-            ctx.FillRoundedRectangle(
-                &D2D1_ROUNDED_RECT {
-                    rect: card_r,
-                    radiusX: 8.0 * dpi,
-                    radiusY: 8.0 * dpi,
-                },
-                brush,
-            );
-        }
-        if is_editing {
-            set_rgba(brush, 96, 165, 250, 225);
+        for (pos, &n_idx) in filtered
+            .iter()
+            .take(if is_grid { 6 } else { 4 })
+            .enumerate()
+        {
+            let col = pos % cols;
+            let row = pos / cols;
+            let x1 = inner.left + (col as f32) * (card_w + gap);
+            let y1 = list_top + (row as f32) * (card_h + gap);
+            let y2 = (y1 + card_h).min(body_bottom);
+            if y2 - y1 < 36.0 * dpi {
+                break;
+            }
+            let Some(n) = notes.get(n_idx) else {
+                continue;
+            };
+            let nid = n.get("id").and_then(|v| v.as_str()).unwrap_or("");
+            let title = n
+                .get("title")
+                .and_then(|v| v.as_str())
+                .unwrap_or("Nueva nota");
+            let content = n.get("content").and_then(|v| v.as_str()).unwrap_or("");
+            let col_hex = n
+                .get("color")
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or(def_color);
+            let (nr, ng, nb) = parse_hex_rgb(col_hex);
+            let is_editing = runtime.note_edit_id.as_deref() == Some(nid) && !nid.is_empty();
+            let is_selected = is_editing || (!sel_id.is_empty() && sel_id == nid) || pos == 0;
+
+            let card_r = D2D_RECT_F {
+                left: x1,
+                top: y1,
+                right: x1 + card_w,
+                bottom: y2,
+            };
+            // Fondo azul/color oscuro suave estilo sticky-note de notes_widget.py
+            set_rgba(brush, nr, ng, nb, 92);
             unsafe {
-                ctx.DrawRoundedRectangle(
+                ctx.FillRoundedRectangle(
                     &D2D1_ROUNDED_RECT {
                         rect: card_r,
-                        radiusX: 8.0 * dpi,
-                        radiusY: 8.0 * dpi,
+                        radiusX: 10.0 * dpi,
+                        radiusY: 10.0 * dpi,
                     },
                     brush,
-                    1.4 * dpi,
-                    None,
+                );
+            }
+            if is_selected {
+                set_rgba(brush, 226, 232, 240, if is_editing { 245 } else { 195 });
+                unsafe {
+                    ctx.DrawRoundedRectangle(
+                        &D2D1_ROUNDED_RECT {
+                            rect: card_r,
+                            radiusX: 10.0 * dpi,
+                            radiusY: 10.0 * dpi,
+                        },
+                        brush,
+                        1.4 * dpi,
+                        None,
+                    );
+                }
+            }
+
+            // Puntos grip ⋮⋮ arriba izquierda + título + píldora menú/eliminar arriba derecha
+            set_rgba(brush, 203, 213, 225, 165);
+            for gx in 0..2 {
+                for gy in 0..3 {
+                    unsafe {
+                        ctx.FillEllipse(
+                            &D2D1_ELLIPSE {
+                                point: Vector2 {
+                                    x: x1 + 10.0 * dpi + (gx as f32) * 3.8 * dpi,
+                                    y: y1 + 10.0 * dpi + (gy as f32) * 3.8 * dpi,
+                                },
+                                radiusX: 1.1 * dpi,
+                                radiusY: 1.1 * dpi,
+                            },
+                            brush,
+                        );
+                    }
+                }
+            }
+
+            let btn_s = 20.0 * dpi;
+            let del_r = D2D_RECT_F {
+                left: x1 + card_w - btn_s - 6.0 * dpi,
+                top: y1 + 6.0 * dpi,
+                right: x1 + card_w - 6.0 * dpi,
+                bottom: y1 + 6.0 * dpi + btn_s,
+            };
+            set_rgba(brush, 255, 255, 255, 26);
+            unsafe {
+                ctx.FillRoundedRectangle(
+                    &D2D1_ROUNDED_RECT {
+                        rect: del_r,
+                        radiusX: 6.0 * dpi,
+                        radiusY: 6.0 * dpi,
+                    },
+                    brush,
+                );
+            }
+            draw_text(
+                ctx,
+                gfx,
+                brush,
+                "×",
+                11.5 * dpi,
+                true,
+                1,
+                false,
+                del_r,
+                (226, 232, 240, 225),
+            );
+
+            draw_text(
+                ctx,
+                gfx,
+                brush,
+                title,
+                11.5 * dpi * font_scale.min(1.2),
+                true,
+                0,
+                false,
+                D2D_RECT_F {
+                    left: x1 + 22.0 * dpi,
+                    top: y1 + 6.0 * dpi,
+                    right: del_r.left - 6.0 * dpi,
+                    bottom: y1 + 26.0 * dpi,
+                },
+                (248, 250, 252, 250),
+            );
+
+            let disp_body = if is_editing {
+                format!("{}|", runtime.note_edit_buf)
+            } else {
+                content.to_string()
+            };
+            if !disp_body.is_empty() {
+                draw_text(
+                    ctx,
+                    gfx,
+                    brush,
+                    &disp_body,
+                    def_fs * dpi * font_scale.min(1.25),
+                    false,
+                    0,
+                    true,
+                    D2D_RECT_F {
+                        left: x1 + 10.0 * dpi,
+                        top: y1 + 30.0 * dpi,
+                        right: x1 + card_w - 10.0 * dpi,
+                        bottom: y2 - 12.0 * dpi,
+                    },
+                    (226, 232, 240, 235),
+                );
+            }
+
+            // Indicador inferior centrado tipo handle (como notes_widget.py)
+            let h_w = 24.0 * dpi;
+            let h_cx = x1 + card_w * 0.5;
+            set_rgba(brush, 226, 232, 240, 175);
+            unsafe {
+                ctx.FillRoundedRectangle(
+                    &D2D1_ROUNDED_RECT {
+                        rect: D2D_RECT_F {
+                            left: h_cx - h_w * 0.5,
+                            top: y2 - 6.0 * dpi,
+                            right: h_cx + h_w * 0.5,
+                            bottom: y2 - 3.5 * dpi,
+                        },
+                        radiusX: 1.5 * dpi,
+                        radiusY: 1.5 * dpi,
+                    },
+                    brush,
                 );
             }
         }
-        let btn_w = 18.0 * dpi;
-        draw_text(
-            ctx,
-            gfx,
-            brush,
-            title,
-            10.5 * dpi * font_scale.min(1.25),
-            true,
-            0,
-            false,
-            D2D_RECT_F {
-                left: x1 + 8.0 * dpi,
-                top: y1 + 3.0 * dpi,
-                right: x1 + card_w - btn_w * 2.0 - 6.0 * dpi,
-                bottom: y1 + 20.0 * dpi,
-            },
-            (248, 250, 252, 245),
-        );
-        // Botón copiar 📋 y eliminar ×
-        draw_text(
-            ctx,
-            gfx,
-            brush,
-            "⧉",
-            10.0 * dpi,
-            false,
-            1,
-            false,
-            D2D_RECT_F {
-                left: x1 + card_w - btn_w * 2.0 - 2.0 * dpi,
-                top: y1 + 2.0 * dpi,
-                right: x1 + card_w - btn_w - 2.0 * dpi,
-                bottom: y1 + 20.0 * dpi,
-            },
-            (203, 213, 225, 200),
-        );
-        draw_text(
-            ctx,
-            gfx,
-            brush,
-            "×",
-            11.5 * dpi,
-            true,
-            1,
-            false,
-            D2D_RECT_F {
-                left: x1 + card_w - btn_w,
-                top: y1 + 2.0 * dpi,
-                right: x1 + card_w,
-                bottom: y1 + 20.0 * dpi,
-            },
-            (248, 113, 113, 210),
-        );
-        let disp_body = if is_editing {
-            format!("{}|", runtime.note_edit_buf)
-        } else {
-            content.to_string()
-        };
-        draw_text(
-            ctx,
-            gfx,
-            brush,
-            &disp_body,
-            def_fs * dpi * font_scale.min(1.25),
-            false,
-            0,
-            true,
-            D2D_RECT_F {
-                left: x1 + 8.0 * dpi,
-                top: y1 + 20.0 * dpi,
-                right: x1 + card_w - 8.0 * dpi,
-                bottom: y2 - 3.0 * dpi,
-            },
-            (226, 232, 240, 225),
-        );
     }
+
+    // Pie sutil: "1 notas · Clic para escribir"
+    let footer_str = if runtime.note_edit_id.is_some() {
+        "Editando · Pulsa Esc para guardar".to_string()
+    } else {
+        format!("{} notas · Clic para escribir", filtered.len())
+    };
+    draw_text(
+        ctx,
+        gfx,
+        brush,
+        &footer_str,
+        9.4 * dpi,
+        false,
+        0,
+        false,
+        D2D_RECT_F {
+            left: inner.left,
+            top: inner.bottom - footer_h,
+            right: inner.right,
+            bottom: inner.bottom,
+        },
+        (148, 163, 184, 195),
+    );
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -4804,8 +5535,8 @@ pub fn handle_widget_click(
             }
         }
         "todo_list" => {
-            let (clear_r, toggle_r) = todo_header_action_rects(inner, dpi);
-            if pt_in(px, py, clear_r) {
+            let (clear_r, toggle_r) = todo_header_action_rects(cfg, inner, dpi);
+            if clear_r.right > clear_r.left && pt_in(px, py, clear_r) {
                 runtime.todo_input_active = false;
                 let active_nb = cfg
                     .raw_data()
@@ -4885,16 +5616,23 @@ pub fn handle_widget_click(
                 }
             }
 
-            let (inp_r, tag_r) = todo_input_and_tag_rects(cfg, inner, dpi);
-            if pt_in(px, py, tag_r) {
-                runtime.todo_tag_idx = (runtime.todo_tag_idx + 1) % PRIORITY_TAGS.len();
-                return WidgetClickOutcome::Repaint;
+            if runtime.todo_input_active {
+                let (inp_r, tag_r) = todo_input_and_tag_rects(inner, dpi);
+                if pt_in(px, py, tag_r) {
+                    runtime.todo_tag_idx = (runtime.todo_tag_idx + 1) % PRIORITY_TAGS.len();
+                    return WidgetClickOutcome::Repaint;
+                }
+                if pt_in(px, py, inp_r) {
+                    return WidgetClickOutcome::FocusTyping;
+                }
+                runtime.todo_input_active = false;
+            } else {
+                let fab = todo_add_fab_rect(inner, dpi);
+                if pt_in(px, py, fab) {
+                    runtime.todo_input_active = true;
+                    return WidgetClickOutcome::FocusTyping;
+                }
             }
-            if pt_in(px, py, inp_r) {
-                runtime.todo_input_active = true;
-                return WidgetClickOutcome::FocusTyping;
-            }
-            runtime.todo_input_active = false;
 
             let font_scale = cfg
                 .raw_data()
@@ -4950,28 +5688,24 @@ pub fn handle_widget_click(
         }
         "notes" => {
             let wobj = cfg.raw_data().get("widgets").and_then(|w| w.get("notes"));
-            let (view_r, new_r) = notes_header_rects(inner, dpi);
-            if pt_in(px, py, view_r) {
-                let cur = wobj
-                    .and_then(|o| o.get("view"))
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("list");
-                let next = if cur.eq_ignore_ascii_case("grid") {
-                    "list"
-                } else {
-                    "grid"
-                };
-                if Config::mutate_file(config_path, |root| {
-                    root["widgets"]["notes"]["view"] = json!(next);
-                    Ok(())
-                })
-                .is_ok()
-                {
-                    post_reload(dock_hwnd);
-                    return WidgetClickOutcome::ReloadConfig;
+            let (cat_pills, _) = notes_category_rects(wobj, inner, dpi);
+            for (cname, cr) in &cat_pills {
+                if pt_in(px, py, *cr) {
+                    let next_cat = cname.clone();
+                    if Config::mutate_file(config_path, |root| {
+                        root["widgets"]["notes"]["active_category"] = json!(next_cat);
+                        Ok(())
+                    })
+                    .is_ok()
+                    {
+                        post_reload(dock_hwnd);
+                        return WidgetClickOutcome::ReloadConfig;
+                    }
+                    return WidgetClickOutcome::None;
                 }
-                return WidgetClickOutcome::None;
             }
+
+            let (new_r, copy_r, _, list_top) = notes_action_bar_rects(wobj, inner, dpi);
             if pt_in(px, py, new_r) {
                 let ts = std::time::SystemTime::now()
                     .duration_since(std::time::UNIX_EPOCH)
@@ -4981,7 +5715,7 @@ pub fn handle_widget_click(
                 let def_col = wobj
                     .and_then(|o| o.get("default_color"))
                     .and_then(|v| v.as_str())
-                    .unwrap_or("#f59e0b")
+                    .unwrap_or("#1e3a5f")
                     .to_string();
                 let act_cat = wobj
                     .and_then(|o| o.get("active_category"))
@@ -5021,22 +5755,33 @@ pub fn handle_widget_click(
                 }
                 return WidgetClickOutcome::None;
             }
-
-            let (cat_pills, list_top) = notes_category_rects(wobj, inner, dpi);
-            for (cname, cr) in &cat_pills {
-                if pt_in(px, py, *cr) {
-                    let next_cat = cname.clone();
-                    if Config::mutate_file(config_path, |root| {
-                        root["widgets"]["notes"]["active_category"] = json!(next_cat);
-                        Ok(())
+            if pt_in(px, py, copy_r) {
+                let notes = wobj
+                    .and_then(|o| o.get("notes"))
+                    .and_then(|v| v.as_array())
+                    .map(Vec::as_slice)
+                    .unwrap_or(&[]);
+                let sel_id = wobj
+                    .and_then(|o| o.get("selected_id"))
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("");
+                let target = notes
+                    .iter()
+                    .find(|n| {
+                        !sel_id.is_empty() && n.get("id").and_then(|v| v.as_str()) == Some(sel_id)
                     })
-                    .is_ok()
-                    {
-                        post_reload(dock_hwnd);
-                        return WidgetClickOutcome::ReloadConfig;
+                    .or_else(|| notes.first());
+                if let Some(n) = target {
+                    let content = n.get("content").and_then(|v| v.as_str()).unwrap_or("");
+                    let title = n.get("title").and_then(|v| v.as_str()).unwrap_or("");
+                    let txt = if content.is_empty() { title } else { content };
+                    if !txt.is_empty() && copy_text_to_clipboard(txt) {
+                        runtime.note_copied_until =
+                            Some(Instant::now() + Duration::from_millis(1200));
+                        return WidgetClickOutcome::Repaint;
                     }
-                    return WidgetClickOutcome::None;
                 }
+                return WidgetClickOutcome::None;
             }
 
             let notes = wobj
@@ -5045,21 +5790,31 @@ pub fn handle_widget_click(
                 .map(Vec::as_slice)
                 .unwrap_or(&[]);
             let filtered = notes_filtered_indices(wobj);
-            let is_grid = wobj
+            let footer_h = 20.0 * dpi;
+            let body_bottom = (inner.bottom - footer_h - 4.0 * dpi).max(list_top + 60.0 * dpi);
+            let avail_w = (inner.right - inner.left).max(80.0);
+            let avail_h = (body_bottom - list_top).max(80.0);
+            let view = wobj
                 .and_then(|o| o.get("view"))
                 .and_then(|v| v.as_str())
-                .unwrap_or("list")
-                .eq_ignore_ascii_case("grid");
+                .unwrap_or("grid");
+            let is_grid =
+                view.eq_ignore_ascii_case("grid") && filtered.len() > 1 && avail_w >= 260.0 * dpi;
             let cols = if is_grid { 2usize } else { 1usize };
-            let gap = 6.0 * dpi;
-            let avail_w = (inner.right - inner.left).max(80.0);
+            let gap = 8.0 * dpi;
             let card_w = (avail_w - gap * ((cols - 1) as f32)) / (cols as f32);
-            let card_h = if is_grid { 72.0 * dpi } else { 52.0 * dpi };
-            let btn_w = 18.0 * dpi;
+            let card_h = if filtered.len() == 1 {
+                avail_h.min(240.0 * dpi)
+            } else if is_grid {
+                116.0 * dpi
+            } else {
+                92.0 * dpi
+            };
+            let btn_s = 20.0 * dpi;
 
             for (pos, &n_idx) in filtered
                 .iter()
-                .take(if is_grid { 6 } else { 5 })
+                .take(if is_grid { 6 } else { 4 })
                 .enumerate()
             {
                 let col = pos % cols;
@@ -5070,7 +5825,7 @@ pub fn handle_widget_click(
                     left: x1,
                     top: y1,
                     right: x1 + card_w,
-                    bottom: y1 + card_h,
+                    bottom: (y1 + card_h).min(body_bottom),
                 };
                 if pt_in(px, py, card_r) {
                     if let Some(n) = notes.get(n_idx) {
@@ -5080,8 +5835,13 @@ pub fn handle_widget_click(
                             .unwrap_or("")
                             .to_string();
                         let content = n.get("content").and_then(|v| v.as_str()).unwrap_or("");
-                        // Botón eliminar ×
-                        if py <= y1 + 22.0 * dpi && px >= x1 + card_w - btn_w {
+                        let del_r = D2D_RECT_F {
+                            left: x1 + card_w - btn_s - 6.0 * dpi,
+                            top: y1 + 6.0 * dpi,
+                            right: x1 + card_w - 6.0 * dpi,
+                            bottom: y1 + 6.0 * dpi + btn_s,
+                        };
+                        if pt_in(px, py, del_r) {
                             if runtime.note_edit_id.as_deref() == Some(nid.as_str()) {
                                 runtime.note_edit_id = None;
                                 runtime.note_edit_buf.clear();
@@ -5104,16 +5864,6 @@ pub fn handle_widget_click(
                             }
                             return WidgetClickOutcome::None;
                         }
-                        // Botón copiar ⧉
-                        if py <= y1 + 22.0 * dpi && px >= x1 + card_w - btn_w * 2.0 - 4.0 * dpi {
-                            if !content.is_empty() && copy_text_to_clipboard(content) {
-                                runtime.note_copied_until =
-                                    Some(Instant::now() + Duration::from_millis(1200));
-                                return WidgetClickOutcome::Repaint;
-                            }
-                            return WidgetClickOutcome::None;
-                        }
-                        // Clic en el cuerpo: iniciar edición inline
                         if !nid.is_empty() {
                             runtime.note_edit_id = Some(nid);
                             runtime.note_edit_buf = content.to_string();
@@ -5211,40 +5961,48 @@ pub fn handle_widget_click(
         }
         "weather" => {
             let wobj = cfg.raw_data().get("widgets").and_then(|w| w.get("weather"));
-            let ref_r = weather_refresh_rect(inner, dpi);
+            let (unit_r, ref_r, gear_r) = weather_header_rects(inner, dpi);
+            if pt_in(px, py, unit_r) {
+                let cur = wobj
+                    .and_then(|o| o.get("units"))
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("celsius");
+                let next = if cur.eq_ignore_ascii_case("fahrenheit") {
+                    "celsius"
+                } else {
+                    "fahrenheit"
+                };
+                if Config::mutate_file(config_path, |root| {
+                    root["widgets"]["weather"]["units"] = json!(next);
+                    Ok(())
+                })
+                .is_ok()
+                {
+                    post_reload(dock_hwnd);
+                    return WidgetClickOutcome::ReloadConfig;
+                }
+                return WidgetClickOutcome::None;
+            }
             if pt_in(px, py, ref_r) {
-                let (loc_name, lat, lon) = weather_active_location(wobj);
-                runtime.weather.invalidate(&loc_name);
-                runtime
-                    .weather
-                    .request_if_needed(&loc_name, lat, lon, dock_hwnd);
+                for (lname, lat, lon) in weather_locations(wobj).into_iter().take(3) {
+                    runtime.weather.invalidate(&lname);
+                    runtime
+                        .weather
+                        .request_if_needed(&lname, lat, lon, dock_hwnd);
+                }
                 return WidgetClickOutcome::Repaint;
             }
-            let locs = weather_locations(wobj);
-            let (chips, _) = weather_city_chip_rects(wobj, inner, dpi);
-            for (cname, cr) in chips {
-                if pt_in(px, py, cr) {
-                    let save_val = locs
-                        .iter()
-                        .find(|(n, _, _)| n.eq_ignore_ascii_case(&cname))
-                        .and_then(|(_, la, lo)| match (la, lo) {
-                            (Some(a), Some(b)) => Some(format!("{a:.4},{b:.4}")),
-                            _ => None,
-                        })
-                        .unwrap_or(cname);
-                    if Config::mutate_file(config_path, |root| {
-                        root["widgets"]["weather"]["active_location"] = json!(save_val);
-                        Ok(())
-                    })
-                    .is_ok()
-                    {
-                        post_reload(dock_hwnd);
-                        return WidgetClickOutcome::ReloadConfig;
-                    }
-                    return WidgetClickOutcome::None;
-                }
+            if pt_in(px, py, gear_r) {
+                let _ = settings_server::open_settings_ui(
+                    config_path,
+                    dock_hwnd.0 as usize,
+                    Some("widgets"),
+                    None,
+                    None,
+                );
+                return WidgetClickOutcome::None;
             }
-            let _ = shell_exec("open", "bingweather:", "", "Clima", log);
+            return WidgetClickOutcome::None;
         }
         _ => {}
     }

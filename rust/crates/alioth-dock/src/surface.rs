@@ -403,17 +403,17 @@ pub fn paint_surface_d2d(
         }
     }
 
-    // Borde sutil cristalino
+    // Borde sutil cristalino (idéntico al acabado suave de Python)
     let border_alpha = if spec.is_liquid_glass {
-        84
+        56
     } else if spec.wants_blur {
-        64
+        34
     } else {
-        42
+        18
     };
     set_rgba(brush, 255, 255, 255, border_alpha);
     unsafe {
-        ctx.DrawRoundedRectangle(&card, brush, (1.0 * dpi).max(1.0), Some(stroke));
+        ctx.DrawRoundedRectangle(&card, brush, (0.75 * dpi).max(1.0), Some(stroke));
     }
 
     radius
