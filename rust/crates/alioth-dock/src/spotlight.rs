@@ -142,18 +142,22 @@ impl SpotlightController {
     ) {
         self.dismiss();
         self.active.store(true, Ordering::Release);
-        let width = cfg
+        let dpi = crate::surface::system_dpi_scale();
+        let raw_w = cfg
             .get_i64("appearance", "spotlight_width", 660)
-            .clamp(500, 1280) as i32;
-        let item_h = cfg
+            .clamp(500, 1280) as f32;
+        let item_h = (cfg
             .get_i64("appearance", "spotlight_item_height", 56)
-            .clamp(42, 120) as f32;
-        let icon_sz = cfg
+            .clamp(42, 120) as f32)
+            * dpi;
+        let icon_sz = (cfg
             .get_i64("appearance", "spotlight_icon_size", 34)
-            .clamp(22, 88) as f32;
-        let font_sz = cfg
+            .clamp(22, 88) as f32)
+            * dpi;
+        let font_sz = (cfg
             .get_i64("appearance", "spotlight_font_size", 13)
-            .clamp(10, 28) as f32;
+            .clamp(10, 28) as f32)
+            * dpi;
 
         let mut pt = POINT::default();
         let _ = unsafe { GetCursorPos(&mut pt) };
@@ -166,11 +170,12 @@ impl SpotlightController {
         let work = mi.rcWork;
         let mon_w = (work.right - work.left).max(800);
         let mon_h = (work.bottom - work.top).max(600);
+        let width = ((raw_w * dpi).round() as i32).min((mon_w - 48).max(480));
         let x = work.left + (mon_w - width) / 2;
         let y = work.top + ((mon_h as f32) * 0.18).round() as i32 + y_offset;
 
         let initial_rows = build_rows("", 0);
-        let win_h = calc_window_height(initial_rows.len(), item_h);
+        let win_h = calc_window_height(initial_rows.len(), item_h, dpi);
 
         let Ok(popup) = SpotlightPopup::create(
             gfx,
@@ -180,6 +185,7 @@ impl SpotlightController {
             y,
             width,
             win_h,
+            dpi,
             item_h,
             icon_sz,
             font_sz,
@@ -313,11 +319,12 @@ impl SpotlightController {
     }
 }
 
-fn calc_window_height(row_count: usize, item_h: f32) -> i32 {
+fn calc_window_height(row_count: usize, item_h: f32, dpi: f32) -> i32 {
+    let hdr = HEADER_H * dpi;
     if row_count == 0 {
-        HEADER_H.round() as i32
+        hdr.round() as i32
     } else {
-        (HEADER_H + 10.0 + (row_count as f32) * item_h + 10.0).round() as i32
+        (hdr + 10.0 * dpi + (row_count as f32) * item_h + 10.0 * dpi).round() as i32
     }
 }
 
@@ -359,6 +366,7 @@ struct SpotlightPopup {
     badge_fmt: IDWriteTextFormat,
     width: i32,
     height: i32,
+    dpi: f32,
     item_h: f32,
     icon_sz: f32,
     query: String,
@@ -394,6 +402,7 @@ impl SpotlightPopup {
         y: i32,
         width: i32,
         height: i32,
+        dpi: f32,
         item_h: f32,
         icon_sz: f32,
         font_sz: f32,
@@ -435,11 +444,20 @@ impl SpotlightPopup {
         }
         .map_err(|e| format!("CreateSolidColorBrush(spotlight): {e}"))?;
         let stroke = gfx.create_round_stroke_style()?;
-        let query_fmt =
-            gfx.create_text_format("Segoe UI", (font_sz + 4.0).clamp(15.0, 26.0), false, false)?;
+        let query_fmt = gfx.create_text_format(
+            "Segoe UI",
+            (font_sz + 4.0 * dpi).clamp(15.0 * dpi, 32.0 * dpi),
+            false,
+            false,
+        )?;
         let name_fmt = gfx.create_text_format("Segoe UI", font_sz, true, false)?;
-        let sub_fmt = gfx.create_text_format("Segoe UI", (font_sz - 2.0).max(9.0), false, false)?;
-        let badge_fmt = gfx.create_text_format("Segoe UI", font_sz + 3.0, true, false)?;
+        let sub_fmt = gfx.create_text_format(
+            "Segoe UI",
+            (font_sz - 2.0 * dpi).max(9.0 * dpi),
+            false,
+            false,
+        )?;
+        let badge_fmt = gfx.create_text_format("Segoe UI", font_sz + 3.0 * dpi, true, false)?;
         unsafe {
             for fmt in [&query_fmt, &name_fmt, &sub_fmt] {
                 let _ = fmt.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING);
@@ -464,6 +482,7 @@ impl SpotlightPopup {
             badge_fmt,
             width,
             height,
+            dpi,
             item_h,
             icon_sz,
             query: String::new(),
@@ -478,6 +497,8 @@ impl SpotlightPopup {
         });
 
         let ptr = (&mut *popup as *mut Self) as isize;
+        let rad_px = (18.0 * dpi).round() as i32;
+        crate::surface::set_native_blur(hwnd, true, Some((width, height, rad_px)));
         unsafe {
             SetWindowLongPtrW(hwnd, GWLP_USERDATA, ptr);
             let _ = SetTimer(Some(hwnd), TIMER_CARET_ID, 530, None);
@@ -518,7 +539,7 @@ impl SpotlightPopup {
         }
         self.hovered = None;
         self.caret_visible = true;
-        let new_h = calc_window_height(self.rows.len(), self.item_h);
+        let new_h = calc_window_height(self.rows.len(), self.item_h, self.dpi);
         if new_h != self.height {
             self.height = new_h;
             unsafe {
@@ -534,6 +555,12 @@ impl SpotlightPopup {
                 let gfx = &*self.gfx;
                 let _ = gfx.resize_surface(&self.surface, self.width as u32, self.height as u32);
             }
+            let rad_px = (18.0 * self.dpi).round() as i32;
+            crate::surface::set_native_blur(
+                self.hwnd,
+                true,
+                Some((self.width, self.height, rad_px)),
+            );
         }
         if !self.dock_hwnd.0.is_null() {
             unsafe {
@@ -582,20 +609,26 @@ impl SpotlightPopup {
         }
     }
 
+    fn header_h(&self) -> f32 {
+        HEADER_H * self.dpi
+    }
+
     fn clear_rect(&self) -> D2D_RECT_F {
+        let d = self.dpi;
         D2D_RECT_F {
-            left: self.width as f32 - 44.0,
-            top: 16.0,
-            right: self.width as f32 - 16.0,
-            bottom: 44.0,
+            left: self.width as f32 - 44.0 * d,
+            top: 16.0 * d,
+            right: self.width as f32 - 16.0 * d,
+            bottom: 44.0 * d,
         }
     }
 
     fn row_at(&self, x: i32, y: i32) -> Option<usize> {
-        if x < 10 || x > self.width - 10 {
+        let pad_x = (10.0 * self.dpi).round() as i32;
+        if x < pad_x || x > self.width - pad_x {
             return None;
         }
-        let top = HEADER_H + 6.0;
+        let top = self.header_h() + 6.0 * self.dpi;
         let fy = y as f32;
         if fy < top {
             return None;
@@ -672,6 +705,8 @@ impl SpotlightPopup {
         let ctx = &self.surface.d2d_ctx;
         let w = self.width as f32;
         let h = self.height as f32;
+        let d = self.dpi;
+        let hdr_h = self.header_h();
 
         let panel = D2D1_ROUNDED_RECT {
             rect: D2D_RECT_F {
@@ -680,54 +715,58 @@ impl SpotlightPopup {
                 right: w - 1.0,
                 bottom: h - 1.0,
             },
-            radiusX: 18.0,
-            radiusY: 18.0,
+            radiusX: 18.0 * d,
+            radiusY: 18.0 * d,
         };
-        set_rgba(&self.brush, 34, 36, 42, 240);
+        set_rgba(&self.brush, 26, 28, 35, 226);
         unsafe {
             ctx.FillRoundedRectangle(&panel, &self.brush);
         }
-        set_rgba(&self.brush, 255, 255, 255, 42);
+        set_rgba(&self.brush, 255, 255, 255, 48);
         unsafe {
-            ctx.DrawRoundedRectangle(&panel, &self.brush, 1.0, Some(&self.stroke));
+            ctx.DrawRoundedRectangle(&panel, &self.brush, 1.0 * d, Some(&self.stroke));
         }
 
         // Lupa vectorial a la izquierda
-        let cx = 32.0;
-        let cy = HEADER_H * 0.5;
+        let cx = 32.0 * d;
+        let cy = hdr_h * 0.5;
         set_rgba(&self.brush, 148, 163, 184, 230);
         let lens = windows::Win32::Graphics::Direct2D::D2D1_ELLIPSE {
             point: Vector2 {
-                x: cx - 2.0,
-                y: cy - 2.0,
+                x: cx - 2.0 * d,
+                y: cy - 2.0 * d,
             },
-            radiusX: 7.5,
-            radiusY: 7.5,
+            radiusX: 7.5 * d,
+            radiusY: 7.5 * d,
         };
         unsafe {
-            ctx.DrawEllipse(&lens, &self.brush, 2.0, None);
+            ctx.DrawEllipse(&lens, &self.brush, 2.0 * d, None);
             ctx.DrawLine(
                 Vector2 {
-                    x: cx + 3.5,
-                    y: cy + 3.5,
+                    x: cx + 3.5 * d,
+                    y: cy + 3.5 * d,
                 },
                 Vector2 {
-                    x: cx + 9.0,
-                    y: cy + 9.0,
+                    x: cx + 9.0 * d,
+                    y: cy + 9.0 * d,
                 },
                 &self.brush,
-                2.2,
+                2.2 * d,
                 Some(&self.stroke),
             );
         }
 
         // Texto de búsqueda / placeholder
-        let right_pad = if self.query.is_empty() { 20.0 } else { 52.0 };
+        let right_pad = if self.query.is_empty() {
+            20.0 * d
+        } else {
+            52.0 * d
+        };
         let text_rect = D2D_RECT_F {
-            left: 54.0,
-            top: 8.0,
+            left: 54.0 * d,
+            top: 8.0 * d,
             right: w - right_pad,
-            bottom: HEADER_H - 8.0,
+            bottom: hdr_h - 8.0 * d,
         };
         if self.query.is_empty() {
             set_rgba(&self.brush, 148, 163, 184, 155);
@@ -768,8 +807,8 @@ impl SpotlightPopup {
                 set_rgba(&self.brush, 255, 255, 255, 32);
                 let pill = D2D1_ROUNDED_RECT {
                     rect: cr,
-                    radiusX: 14.0,
-                    radiusY: 14.0,
+                    radiusX: 14.0 * d,
+                    radiusY: 14.0 * d,
                 };
                 unsafe {
                     ctx.FillRoundedRectangle(&pill, &self.brush);
@@ -794,15 +833,15 @@ impl SpotlightPopup {
             unsafe {
                 ctx.DrawLine(
                     Vector2 {
-                        x: 16.0,
-                        y: HEADER_H,
+                        x: 16.0 * d,
+                        y: hdr_h,
                     },
                     Vector2 {
-                        x: w - 16.0,
-                        y: HEADER_H,
+                        x: w - 16.0 * d,
+                        y: hdr_h,
                     },
                     &self.brush,
-                    1.0,
+                    1.0 * d,
                     None,
                 );
             }
@@ -814,7 +853,7 @@ impl SpotlightPopup {
             .unwrap_or(false);
 
         for (idx, row) in self.rows.iter().enumerate() {
-            let y1 = HEADER_H + 6.0 + (idx as f32) * self.item_h;
+            let y1 = hdr_h + 6.0 * d + (idx as f32) * self.item_h;
             let y2 = y1 + self.item_h;
             let is_sel = idx == self.selected;
             let is_hov = self.hovered == Some(idx);
@@ -822,13 +861,13 @@ impl SpotlightPopup {
             if is_sel || is_hov {
                 let rr = D2D1_ROUNDED_RECT {
                     rect: D2D_RECT_F {
-                        left: 10.0,
-                        top: y1 + 2.0,
-                        right: w - 10.0,
-                        bottom: y2 - 2.0,
+                        left: 10.0 * d,
+                        top: y1 + 2.0 * d,
+                        right: w - 10.0 * d,
+                        bottom: y2 - 2.0 * d,
                     },
-                    radiusX: 11.0,
-                    radiusY: 11.0,
+                    radiusX: 11.0 * d,
+                    radiusY: 11.0 * d,
                 };
                 if is_sel {
                     set_rgba(&self.brush, 59, 130, 246, 56);
@@ -841,12 +880,12 @@ impl SpotlightPopup {
                 if is_sel {
                     set_rgba(&self.brush, 96, 165, 250, 120);
                     unsafe {
-                        ctx.DrawRoundedRectangle(&rr, &self.brush, 1.0, None);
+                        ctx.DrawRoundedRectangle(&rr, &self.brush, 1.0 * d, None);
                     }
                 }
             }
 
-            let icon_left = 20.0;
+            let icon_left = 20.0 * d;
             let icon_top = y1 + (self.item_h - self.icon_sz) * 0.5;
             let icon_rect = D2D_RECT_F {
                 left: icon_left,
@@ -859,8 +898,8 @@ impl SpotlightPopup {
                 SpotlightRow::Calc { result, expr } => {
                     let badge = D2D1_ROUNDED_RECT {
                         rect: icon_rect,
-                        radiusX: 9.0,
-                        radiusY: 9.0,
+                        radiusX: 9.0 * d,
+                        radiusY: 9.0 * d,
                     };
                     set_rgba(&self.brush, 59, 130, 246, 210);
                     unsafe {
@@ -901,8 +940,8 @@ impl SpotlightPopup {
                     } else {
                         let badge = D2D1_ROUNDED_RECT {
                             rect: icon_rect,
-                            radiusX: 8.0,
-                            radiusY: 8.0,
+                            radiusX: 8.0 * d,
+                            radiusY: 8.0 * d,
                         };
                         set_rgba(&self.brush, 71, 85, 105, 180);
                         unsafe {
@@ -932,18 +971,18 @@ impl SpotlightPopup {
                 }
             };
 
-            let tx_left = icon_left + self.icon_sz + 14.0;
+            let tx_left = icon_left + self.icon_sz + 14.0 * d;
             let title_rect = D2D_RECT_F {
                 left: tx_left,
-                top: y1 + 4.0,
-                right: w - 24.0,
+                top: y1 + 4.0 * d,
+                right: w - 24.0 * d,
                 bottom: y1 + self.item_h * 0.56,
             };
             let sub_rect = D2D_RECT_F {
                 left: tx_left,
                 top: y1 + self.item_h * 0.48,
-                right: w - 24.0,
-                bottom: y2 - 4.0,
+                right: w - 24.0 * d,
+                bottom: y2 - 4.0 * d,
             };
 
             set_rgba(&self.brush, 248, 250, 252, 245);

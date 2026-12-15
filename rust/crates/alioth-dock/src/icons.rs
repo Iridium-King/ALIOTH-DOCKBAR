@@ -1146,11 +1146,21 @@ pub fn draw_group_fallback_icon(
     if s < 8.0 {
         return;
     }
+    let style_raw = cfg
+        .get_str("appearance", "folder_group_style", "classic")
+        .trim()
+        .to_ascii_lowercase();
     let hex = cfg.get_str("appearance", "folder_group_color", "#202736");
     let (r, g, b) = parse_hex_rgb(hex);
+    let default_op = match style_raw.as_str() {
+        "outline" => 0.04,
+        "glass" => 0.25,
+        "acrylic" => 0.65,
+        _ => 0.91,
+    };
     let opacity = cfg
-        .get_f64("appearance", "folder_group_opacity", 0.90)
-        .clamp(0.15, 1.0);
+        .get_f64("appearance", "folder_group_opacity", default_op)
+        .clamp(0.02, 1.0);
     let outline_on = cfg.get_bool("appearance", "folder_group_outline_enabled", true);
     let outline_hex = cfg.get_str("appearance", "folder_group_outline_color", "#ffffff");
     let (or, og, ob) = parse_hex_rgb(outline_hex);
@@ -1159,7 +1169,11 @@ pub fn draw_group_fallback_icon(
         .clamp(0.5, 4.0) as f32;
 
     let pad = (s * 0.04).max(2.0);
-    let rad = s * 0.24;
+    let rad = if style_raw == "circle" {
+        (s - pad * 2.0) * 0.5
+    } else {
+        s * 0.24
+    };
     let card = D2D1_ROUNDED_RECT {
         rect: D2D_RECT_F {
             left: rect.left + pad,
@@ -1174,8 +1188,26 @@ pub fn draw_group_fallback_icon(
     unsafe {
         ctx.FillRoundedRectangle(&card, brush);
     }
-    if outline_on {
-        set_rgba(brush, or, og, ob, 145);
+    if matches!(style_raw.as_str(), "glass" | "acrylic") {
+        let sheen = D2D1_ROUNDED_RECT {
+            rect: D2D_RECT_F {
+                left: card.rect.left + 1.5,
+                top: card.rect.top + 1.5,
+                right: card.rect.right - 1.5,
+                bottom: card.rect.top + (card.rect.bottom - card.rect.top) * 0.48,
+            },
+            radiusX: (rad - 1.5).max(2.0),
+            radiusY: (rad - 1.5).max(2.0),
+        };
+        let sheen_a = if style_raw == "glass" { 48 } else { 28 };
+        set_rgba(brush, 255, 255, 255, sheen_a);
+        unsafe {
+            ctx.FillRoundedRectangle(&sheen, brush);
+        }
+    }
+    if outline_on || style_raw == "outline" {
+        let oa = if style_raw == "outline" { 215 } else { 145 };
+        set_rgba(brush, or, og, ob, oa);
         unsafe {
             ctx.DrawRoundedRectangle(&card, brush, outline_w, None);
         }

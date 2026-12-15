@@ -474,6 +474,19 @@ impl GroupFlyout {
         };
 
         flyout.render_frame()?;
+        if flyout.style.liquid_glass && flyout.style.bg_opacity > 0.02 {
+            crate::surface::set_native_blur_box(
+                hwnd,
+                true,
+                Some((
+                    SHADOW_M,
+                    SHADOW_M,
+                    flyout.grid.win_w - SHADOW_M,
+                    flyout.grid.win_h - SHADOW_M,
+                    20,
+                )),
+            );
+        }
         unsafe {
             let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
             let _ = SetWindowPos(

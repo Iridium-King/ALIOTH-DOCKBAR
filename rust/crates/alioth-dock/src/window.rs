@@ -155,6 +155,7 @@ struct GeneralPolicy {
     locked: bool,
     show_open_windows: bool,
     open_windows_position: String,
+    show_widgets_on_dock_hover: bool,
 }
 
 impl GeneralPolicy {
@@ -180,6 +181,7 @@ impl GeneralPolicy {
             locked: cfg.get_bool("general", "locked", false),
             show_open_windows: cfg.get_bool("general", "show_open_windows", false),
             open_windows_position,
+            show_widgets_on_dock_hover: cfg.get_bool("general", "show_widgets_on_dock_hover", true),
         }
     }
 }
@@ -876,6 +878,7 @@ pub fn run_dock(
     let mut animating = false;
     let mut busy = false;
     let mut last_tick = Instant::now();
+    let mut last_widget_lift = false;
 
     loop {
         if busy {
@@ -1434,6 +1437,13 @@ pub fn run_dock(
                 input.mouse_inside = false;
                 input.dirty = true;
             }
+        }
+
+        let want_widget_lift =
+            policy.show_widgets_on_dock_hover && autohide.enabled && autohide.is_revealed;
+        if want_widget_lift != last_widget_lift {
+            last_widget_lift = want_widget_lift;
+            desktop_widgets.set_dock_lift(want_widget_lift, hwnd);
         }
 
         if let Some((cx, cy)) = input.pending_click.take() {

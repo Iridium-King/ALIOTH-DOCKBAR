@@ -1,13 +1,12 @@
 use crate::app_catalog::copy_text_to_clipboard;
-use crate::clock::{draw_clock_in_ctx, normalize_clock_style, ClockStyleSpec};
 use crate::effects::set_rgba;
 use crate::gfx::{parse_hex_rgb, GfxContext, WindowSurface};
 use crate::icon_extract;
 use crate::icons::load_png_bitmap;
 use crate::launch::shell_exec;
-use crate::layout::RectF;
 use crate::menu::{show_context_menu, MenuEntry};
 use crate::settings_server::{self, WM_APP_RELOAD_CONFIG};
+use crate::surface::{paint_surface_d2d, set_native_blur, surface_style_spec, system_dpi_scale};
 use alioth_core::config::Config;
 use alioth_core::paths::data_dir;
 use alioth_core::todo_store::{self, AddTaskOpts};
@@ -21,7 +20,7 @@ use windows::Win32::Foundation::{FILETIME, HWND, LPARAM, POINT, WPARAM};
 use windows::Win32::Graphics::Direct2D::Common::D2D_RECT_F;
 use windows::Win32::Graphics::Direct2D::{
     ID2D1Bitmap1, ID2D1DeviceContext, ID2D1SolidColorBrush, ID2D1StrokeStyle,
-    D2D1_ANTIALIAS_MODE_PER_PRIMITIVE, D2D1_DRAW_TEXT_OPTIONS_CLIP,
+    D2D1_ANTIALIAS_MODE_PER_PRIMITIVE, D2D1_DRAW_TEXT_OPTIONS_CLIP, D2D1_ELLIPSE,
     D2D1_INTERPOLATION_MODE_MULTI_SAMPLE_LINEAR, D2D1_ROUNDED_RECT,
 };
 use windows::Win32::Graphics::DirectWrite::{
@@ -43,12 +42,22 @@ use windows::Win32::System::Threading::GetSystemTimes;
 use windows::Win32::UI::Shell::{DragAcceptFiles, DragFinish, DragQueryFileW, HDROP};
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, GetCursorPos, GetWindowLongPtrW, KillTimer,
-    LoadCursorW, PostMessageW, RegisterClassExW, SetForegroundWindow, SetTimer, SetWindowLongPtrW,
-    SetWindowPos, ShowWindow, CS_HREDRAW, CS_VREDRAW, GWLP_USERDATA, HICON, HWND_BOTTOM,
-    HWND_NOTOPMOST, IDC_ARROW, SWP_NOACTIVATE, SWP_NOSIZE, SW_SHOWNOACTIVATE, WM_CHAR,
-    WM_DROPFILES, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_PAINT, WM_RBUTTONUP,
-    WM_TIMER, WNDCLASSEXW, WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_POPUP,
+    LoadCursorW, PostMessageW, RegisterClassExW, SetCursor, SetForegroundWindow, SetTimer,
+    SetWindowLongPtrW, SetWindowPos, ShowWindow, CS_HREDRAW, CS_VREDRAW, GWLP_USERDATA, HICON,
+    HWND_BOTTOM, HWND_NOTOPMOST, IDC_ARROW, IDC_SIZENS, IDC_SIZENWSE, IDC_SIZEWE, SWP_NOACTIVATE,
+    SWP_NOMOVE, SWP_NOSIZE, SW_SHOWNOACTIVATE, WM_CHAR, WM_DROPFILES, WM_KEYDOWN, WM_LBUTTONDOWN,
+    WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_PAINT, WM_RBUTTONUP, WM_SETCURSOR, WM_TIMER,
+    WNDCLASSEXW, WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_POPUP,
 };
+use windows_numerics::Vector2;
+
+const PRIORITY_TAGS: [(&str, &str, (u8, u8, u8)); 5] = [
+    ("normal", "Normal", (59, 130, 246)),
+    ("urgente", "Urgente", (239, 68, 68)),
+    ("importante", "Importante", (245, 158, 11)),
+    ("enfoque", "Enfoque", (168, 85, 247)),
+    ("rapida", "Rápida", (16, 185, 129)),
+];
 
 const WIDGET_CLASS: PCWSTR = w!("AliothWidgetWnd");
 const TIMER_WIDGET_ID: usize = 91;
@@ -300,12 +309,15 @@ pub struct SharedWidgetRuntime {
     pub todo_input: String,
     pub todo_input_active: bool,
     pub todo_scroll: usize,
+    pub todo_tag_idx: usize,
     pub note_copied_until: Option<Instant>,
     pub stats_sampler: SystemStatsSampler,
     pub stats: SystemStats,
     pub last_stats_at: Option<Instant>,
     pub icon_bitmaps: HashMap<String, ID2D1Bitmap1>,
     pub icon_failed: HashSet<String>,
+    pub bg_bitmaps: HashMap<String, ID2D1Bitmap1>,
+    pub bg_failed: HashSet<String>,
 }
 
 impl Default for SharedWidgetRuntime {
@@ -326,12 +338,15 @@ impl SharedWidgetRuntime {
             todo_input: String::new(),
             todo_input_active: false,
             todo_scroll: 0,
+            todo_tag_idx: 0,
             note_copied_until: None,
             stats_sampler: sampler,
             stats,
             last_stats_at: None,
             icon_bitmaps: HashMap::new(),
             icon_failed: HashSet::new(),
+            bg_bitmaps: HashMap::new(),
+            bg_failed: HashSet::new(),
         }
     }
 
@@ -400,9 +415,40 @@ impl SharedWidgetRuntime {
         self.icon_failed.insert(key);
         None
     }
+
+    pub fn get_or_load_bg_image(
+        &mut self,
+        gfx: &GfxContext,
+        path: &str,
+        log: &mut dyn FnMut(&str),
+    ) -> Option<ID2D1Bitmap1> {
+        let trimmed = path.trim();
+        if trimmed.is_empty() {
+            return None;
+        }
+        let key = trimmed.to_ascii_lowercase();
+        if let Some(bmp) = self.bg_bitmaps.get(&key) {
+            return Some(bmp.clone());
+        }
+        if self.bg_failed.contains(&key) {
+            return None;
+        }
+        let wic: Option<IWICImagingFactory> =
+            unsafe { CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER) }.ok();
+        if let Some(factory) = wic.as_ref() {
+            let (bmp, _) = load_png_bitmap(factory, &gfx.d2d_ctx, trimmed, 1024, log);
+            if let Some(b) = bmp {
+                self.bg_bitmaps.insert(key, b.clone());
+                return Some(b);
+            }
+        }
+        self.bg_failed.insert(key);
+        None
+    }
 }
 
 pub fn widget_natural_size(cfg: &Config, id: &str, panel_inner_w: Option<f32>) -> (f32, f32) {
+    let dpi = system_dpi_scale();
     let root = cfg.raw_data();
     let wobj = root.get("widgets").and_then(|w| w.get(id));
     let get_f = |k: &str, def: f64| -> f32 {
@@ -410,51 +456,129 @@ pub fn widget_natural_size(cfg: &Config, id: &str, panel_inner_w: Option<f32>) -
             .and_then(|v| v.as_f64())
             .unwrap_or(def) as f32
     };
+    let get_b = |k: &str, def: bool| -> bool {
+        wobj.and_then(|o| o.get(k))
+            .and_then(|v| v.as_bool())
+            .unwrap_or(def)
+    };
+    let size_scale = get_f("size_scale", 1.0).clamp(0.65, 2.0);
+    let minimized = get_b("minimized", false);
+    let cw = get_f("custom_w", 0.0);
+    let ch = get_f("custom_h", 0.0);
+    let has_custom = panel_inner_w.is_none() && cw >= 120.0 && ch >= 64.0;
 
     let (nat_w, nat_h) = match id {
         "clock" => {
-            let scale = get_f("size_scale", 1.0).clamp(0.5, 2.2);
-            let cw = get_f("custom_w", 0.0);
-            let ch = get_f("custom_h", 0.0);
-            if panel_inner_w.is_none() && cw >= 120.0 && ch >= 80.0 {
-                (cw.clamp(140.0, 900.0), ch.clamp(90.0, 520.0))
+            if has_custom {
+                (cw.clamp(140.0, 1200.0), ch.clamp(76.0, 720.0))
             } else {
+                let preset = wobj
+                    .and_then(|o| o.get("aspect_preset"))
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("auto")
+                    .trim()
+                    .to_ascii_lowercase();
+                let (bw, bh) = match preset.as_str() {
+                    "wide" => (330.0f32, 114.0f32),
+                    "card" => (224.0, 168.0),
+                    "square" => (196.0, 196.0),
+                    _ => (274.0, 122.0),
+                };
                 (
-                    (320.0 * scale).clamp(200.0, 520.0),
-                    (144.0 * scale).clamp(110.0, 260.0),
+                    (bw * size_scale * dpi).clamp(160.0 * dpi, 640.0 * dpi),
+                    (bh * size_scale * dpi).clamp(96.0 * dpi, 380.0 * dpi),
                 )
             }
         }
-        "battery" => (240.0, 96.0),
-        "system_monitor" => (260.0, 128.0),
+        "battery" => {
+            let bstyle = wobj
+                .and_then(|o| o.get("battery_style"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("anillo")
+                .trim()
+                .to_ascii_lowercase();
+            let (bw, bh) = match bstyle.as_str() {
+                "pildora" => (210.0, 68.0),
+                "vertical" => (190.0, 148.0),
+                "arco" | "anillo" => (240.0, 118.0),
+                "tarjeta" => (256.0, 122.0),
+                _ => (240.0, 102.0),
+            };
+            if has_custom {
+                (cw.clamp(140.0, 800.0), ch.clamp(68.0, 500.0))
+            } else {
+                (bw * size_scale * dpi, bh * size_scale * dpi)
+            }
+        }
+        "system_monitor" => {
+            if has_custom {
+                (cw.clamp(180.0, 800.0), ch.clamp(96.0, 500.0))
+            } else {
+                (260.0 * size_scale * dpi, 134.0 * size_scale * dpi)
+            }
+        }
         "world_clock" => {
             let cnt = wobj
                 .and_then(|o| o.get("cities"))
                 .and_then(|v| v.as_array())
-                .map(|a| a.len().clamp(1, 5))
+                .map(|a| a.len().clamp(1, 6))
                 .unwrap_or(3);
-            (280.0, 44.0 + (cnt as f32) * 34.0)
-        }
-        "stopwatch" => (256.0, 136.0),
-        "weather" => {
-            let compact = wobj
-                .and_then(|o| o.get("compact"))
-                .and_then(|v| v.as_bool())
-                .unwrap_or(false);
-            (272.0, if compact { 96.0 } else { 150.0 })
-        }
-        "todo_list" => {
-            let cw = get_f("custom_w", 320.0).clamp(240.0, 560.0);
-            let ch = get_f("custom_h", 340.0).clamp(210.0, 620.0);
-            let tasks = todo_filtered_indices(cfg).len();
-            let auto_h = (118.0 + (tasks.clamp(2, 9) as f32) * 30.0).clamp(190.0, 400.0);
-            if panel_inner_w.is_some() {
-                (cw, auto_h)
+            if has_custom {
+                (cw.clamp(180.0, 800.0), ch.clamp(96.0, 640.0))
             } else {
-                (cw, ch)
+                (
+                    280.0 * size_scale * dpi,
+                    (46.0 + (cnt as f32) * 36.0) * size_scale * dpi,
+                )
             }
         }
-        "notes" => (296.0, 240.0),
+        "stopwatch" => {
+            if has_custom {
+                (cw.clamp(180.0, 800.0), ch.clamp(100.0, 500.0))
+            } else {
+                (258.0 * size_scale * dpi, 142.0 * size_scale * dpi)
+            }
+        }
+        "weather" => {
+            let compact = get_b("compact", false);
+            if has_custom {
+                (cw.clamp(180.0, 860.0), ch.clamp(84.0, 560.0))
+            } else {
+                (
+                    276.0 * size_scale * dpi,
+                    (if compact { 104.0 } else { 164.0 }) * size_scale * dpi,
+                )
+            }
+        }
+        "todo_list" => {
+            let tasks = todo_filtered_indices(cfg).len();
+            let has_tabs = todo_notebooks_list(cfg).len() > 1;
+            let base_h = if has_tabs { 136.0 } else { 108.0 };
+            let auto_h = (base_h + (tasks.clamp(2, 10) as f32) * 32.0) * dpi;
+            let auto_grow = get_b("auto_grow", false);
+            if panel_inner_w.is_some() {
+                (320.0 * dpi, auto_h.clamp(200.0 * dpi, 460.0 * dpi))
+            } else if has_custom {
+                let h = if auto_grow {
+                    ch.max(auto_h).clamp(200.0, 860.0)
+                } else {
+                    ch.clamp(200.0, 860.0)
+                };
+                (cw.clamp(220.0, 860.0), h)
+            } else {
+                (
+                    320.0 * size_scale * dpi,
+                    auto_h.clamp(240.0 * dpi, 460.0 * dpi),
+                )
+            }
+        }
+        "notes" => {
+            if has_custom {
+                (cw.clamp(200.0, 860.0), ch.clamp(140.0, 720.0))
+            } else {
+                (304.0 * size_scale * dpi, 250.0 * size_scale * dpi)
+            }
+        }
         "quick_access" => {
             let cnt = wobj
                 .and_then(|o| o.get("items"))
@@ -462,7 +586,14 @@ pub fn widget_natural_size(cfg: &Config, id: &str, panel_inner_w: Option<f32>) -
                 .map(|a| a.len().max(1))
                 .unwrap_or(2);
             let rows = cnt.div_ceil(4).clamp(1, 3);
-            (280.0, 48.0 + (rows as f32) * 60.0)
+            if has_custom {
+                (cw.clamp(180.0, 860.0), ch.clamp(96.0, 560.0))
+            } else {
+                (
+                    284.0 * size_scale * dpi,
+                    (50.0 + (rows as f32) * 62.0) * size_scale * dpi,
+                )
+            }
         }
         "pwa_apps" => {
             let cnt = wobj
@@ -471,14 +602,29 @@ pub fn widget_natural_size(cfg: &Config, id: &str, panel_inner_w: Option<f32>) -
                 .map(|a| a.len().max(1))
                 .unwrap_or(3);
             let rows = cnt.div_ceil(3).clamp(1, 3);
-            (276.0, 48.0 + (rows as f32) * 56.0)
+            if has_custom {
+                (cw.clamp(180.0, 860.0), ch.clamp(96.0, 560.0))
+            } else {
+                (
+                    280.0 * size_scale * dpi,
+                    (50.0 + (rows as f32) * 58.0) * size_scale * dpi,
+                )
+            }
         }
-        "desktop_minidock" => (320.0, 74.0),
-        _ => (260.0, 120.0),
+        "desktop_minidock" => {
+            if has_custom {
+                (cw.clamp(200.0, 960.0), ch.clamp(60.0, 200.0))
+            } else {
+                (330.0 * size_scale * dpi, 76.0 * size_scale * dpi)
+            }
+        }
+        _ => (260.0 * dpi, 120.0 * dpi),
     };
 
     if let Some(pw) = panel_inner_w {
-        (pw.max(200.0), nat_h)
+        (pw.max(200.0 * dpi), nat_h)
+    } else if minimized {
+        (nat_w.max(180.0 * dpi), (40.0 * dpi).round())
     } else {
         (nat_w, nat_h)
     }
@@ -501,6 +647,17 @@ pub fn widget_display_title(id: &str) -> &'static str {
     }
 }
 
+fn minimize_btn_rect(rect: D2D_RECT_F, dpi: f32) -> D2D_RECT_F {
+    let sz = 18.0 * dpi;
+    let m = 8.0 * dpi;
+    D2D_RECT_F {
+        left: rect.right - m - sz,
+        top: rect.top + m,
+        right: rect.right - m,
+        bottom: rect.top + m + sz,
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn draw_widget_card(
     ctx: &ID2D1DeviceContext,
@@ -514,36 +671,119 @@ pub fn draw_widget_card(
     opacity_override: Option<f32>,
     log: &mut dyn FnMut(&str),
 ) {
+    let dpi = system_dpi_scale();
     let root = cfg.raw_data();
     let wobj = root.get("widgets").and_then(|w| w.get(id));
+    let style_name = wobj
+        .and_then(|o| o.get("widget_style"))
+        .and_then(|v| v.as_str())
+        .unwrap_or("cristal");
     let op = opacity_override
         .unwrap_or_else(|| {
             wobj.and_then(|o| o.get("opacity"))
                 .and_then(|v| v.as_f64())
                 .unwrap_or(0.88) as f32
         })
-        .clamp(0.25, 1.0);
-    let alpha = (op * 238.0).round() as u8;
+        .clamp(0.12, 1.0);
+    let bg_color = wobj
+        .and_then(|o| o.get("bg_color"))
+        .and_then(|v| v.as_str())
+        .unwrap_or("");
+    let bg_image_path = wobj
+        .and_then(|o| o.get("bg_image"))
+        .and_then(|v| v.as_str())
+        .unwrap_or("");
+    let bg_image_dim = wobj
+        .and_then(|o| o.get("bg_image_dim"))
+        .and_then(|v| v.as_f64())
+        .unwrap_or(0.42) as f32;
+    let bg_bmp = runtime.get_or_load_bg_image(gfx, bg_image_path, log);
 
-    let card = D2D1_ROUNDED_RECT {
+    paint_surface_d2d(
+        ctx,
+        brush,
+        stroke,
         rect,
-        radiusX: 16.0,
-        radiusY: 16.0,
-    };
-    set_rgba(brush, 20, 24, 34, alpha);
-    unsafe {
-        ctx.FillRoundedRectangle(&card, brush);
-    }
-    set_rgba(brush, 255, 255, 255, 38);
-    unsafe {
-        ctx.DrawRoundedRectangle(&card, brush, 1.0, Some(stroke));
-    }
+        style_name,
+        op,
+        bg_color,
+        bg_bmp.as_ref(),
+        bg_image_dim,
+        false,
+        dpi,
+    );
+
+    let is_standalone = opacity_override.is_none();
+    let minimized = is_standalone
+        && wobj
+            .and_then(|o| o.get("minimized"))
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
 
     unsafe {
         ctx.PushAxisAlignedClip(&rect, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
     }
 
-    let pad = 12.0;
+    if minimized {
+        let mbtn = minimize_btn_rect(rect, dpi);
+        draw_text(
+            ctx,
+            gfx,
+            brush,
+            widget_display_title(id),
+            11.5 * dpi,
+            true,
+            0,
+            false,
+            D2D_RECT_F {
+                left: rect.left + 12.0 * dpi,
+                top: rect.top,
+                right: mbtn.left - 6.0 * dpi,
+                bottom: rect.bottom,
+            },
+            (241, 245, 249, 235),
+        );
+        set_rgba(brush, 255, 255, 255, 26);
+        unsafe {
+            ctx.FillRoundedRectangle(
+                &D2D1_ROUNDED_RECT {
+                    rect: mbtn,
+                    radiusX: 5.0 * dpi,
+                    radiusY: 5.0 * dpi,
+                },
+                brush,
+            );
+        }
+        draw_text(
+            ctx,
+            gfx,
+            brush,
+            "+",
+            12.0 * dpi,
+            true,
+            1,
+            false,
+            mbtn,
+            (248, 250, 252, 235),
+        );
+        unsafe {
+            ctx.PopAxisAlignedClip();
+        }
+        return;
+    }
+
+    let font_scale = wobj
+        .and_then(|o| o.get("font_scale"))
+        .and_then(|v| v.as_f64())
+        .unwrap_or(1.0)
+        .clamp(0.60, 1.85) as f32;
+    let item_spacing = wobj
+        .and_then(|o| o.get("item_spacing"))
+        .and_then(|v| v.as_f64())
+        .unwrap_or(1.0)
+        .clamp(0.55, 2.5) as f32;
+
+    let pad = 12.0 * dpi;
     let inner = D2D_RECT_F {
         left: rect.left + pad,
         top: rect.top + pad,
@@ -552,21 +792,60 @@ pub fn draw_widget_card(
     };
 
     match id {
-        "clock" => draw_clock_widget(ctx, gfx, brush, stroke, wobj, inner),
-        "battery" => draw_battery_widget(ctx, gfx, brush, stroke, wobj, inner),
+        "clock" => draw_clock_widget(ctx, gfx, brush, stroke, wobj, inner, dpi, font_scale),
+        "battery" => draw_battery_widget(ctx, gfx, brush, stroke, wobj, inner, dpi, font_scale),
         "system_monitor" => {
             runtime.refresh_stats_if_needed(1200);
-            draw_system_monitor_widget(ctx, gfx, brush, runtime.stats, inner);
+            draw_system_monitor_widget(ctx, gfx, brush, runtime.stats, inner, dpi, font_scale);
         }
-        "world_clock" => draw_world_clock_widget(ctx, gfx, brush, wobj, inner),
-        "stopwatch" => draw_stopwatch_widget(ctx, gfx, brush, runtime, inner),
-        "weather" => draw_weather_widget(ctx, gfx, brush, wobj, inner),
-        "todo_list" => draw_todo_widget(ctx, gfx, brush, cfg, runtime, inner),
-        "notes" => draw_notes_widget(ctx, gfx, brush, wobj, runtime, inner),
-        "quick_access" => draw_quick_access_widget(ctx, gfx, brush, wobj, runtime, inner, log),
-        "pwa_apps" => draw_pwa_widget(ctx, gfx, brush, wobj, inner),
-        "desktop_minidock" => draw_minidock_widget(ctx, gfx, brush, cfg, runtime, inner, log),
+        "world_clock" => {
+            draw_world_clock_widget(ctx, gfx, brush, wobj, inner, dpi, font_scale, item_spacing)
+        }
+        "stopwatch" => draw_stopwatch_widget(ctx, gfx, brush, runtime, inner, dpi, font_scale),
+        "weather" => draw_weather_widget(ctx, gfx, brush, wobj, inner, dpi, font_scale),
+        "todo_list" => draw_todo_widget(
+            ctx,
+            gfx,
+            brush,
+            cfg,
+            runtime,
+            inner,
+            dpi,
+            font_scale,
+            item_spacing,
+        ),
+        "notes" => draw_notes_widget(ctx, gfx, brush, wobj, runtime, inner, dpi, font_scale),
+        "quick_access" => draw_quick_access_widget(ctx, gfx, brush, wobj, runtime, inner, dpi, log),
+        "pwa_apps" => draw_pwa_widget(ctx, gfx, brush, wobj, inner, dpi),
+        "desktop_minidock" => draw_minidock_widget(ctx, gfx, brush, cfg, runtime, inner, dpi, log),
         _ => {}
+    }
+
+    if is_standalone {
+        let mbtn = minimize_btn_rect(rect, dpi);
+        set_rgba(brush, 255, 255, 255, 18);
+        unsafe {
+            ctx.FillRoundedRectangle(
+                &D2D1_ROUNDED_RECT {
+                    rect: mbtn,
+                    radiusX: 5.0 * dpi,
+                    radiusY: 5.0 * dpi,
+                },
+                brush,
+            );
+        }
+        draw_text(
+            ctx,
+            gfx,
+            brush,
+            "−",
+            11.0 * dpi,
+            true,
+            1,
+            false,
+            mbtn,
+            (226, 232, 240, 195),
+        );
     }
 
     unsafe {
@@ -575,19 +854,21 @@ pub fn draw_widget_card(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn draw_text(
+fn draw_text_styled(
     ctx: &ID2D1DeviceContext,
     gfx: &GfxContext,
     brush: &ID2D1SolidColorBrush,
+    family: &str,
     text: &str,
     size: f32,
     bold: bool,
+    italic: bool,
     align: i32,
     wrap: bool,
     rect: D2D_RECT_F,
     rgba: (u8, u8, u8, u8),
 ) {
-    let Ok(fmt) = gfx.create_text_format("Segoe UI", size, bold, false) else {
+    let Ok(fmt) = gfx.create_text_format(family, size.max(6.0), bold, italic) else {
         return;
     };
     unsafe {
@@ -616,6 +897,79 @@ fn draw_text(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
+fn draw_text(
+    ctx: &ID2D1DeviceContext,
+    gfx: &GfxContext,
+    brush: &ID2D1SolidColorBrush,
+    text: &str,
+    size: f32,
+    bold: bool,
+    align: i32,
+    wrap: bool,
+    rect: D2D_RECT_F,
+    rgba: (u8, u8, u8, u8),
+) {
+    draw_text_styled(
+        ctx, gfx, brush, "Segoe UI", text, size, bold, false, align, wrap, rect, rgba,
+    );
+}
+
+fn format_local_spanish_date(st: &windows::Win32::Foundation::SYSTEMTIME) -> String {
+    const DAYS: [&str; 7] = [
+        "Domingo",
+        "Lunes",
+        "Martes",
+        "Miércoles",
+        "Jueves",
+        "Viernes",
+        "Sábado",
+    ];
+    const MONTHS: [&str; 12] = [
+        "ene", "feb", "mar", "abr", "may", "jun", "jul", "ago", "sep", "oct", "nov", "dic",
+    ];
+    let d_name = DAYS.get(usize::from(st.wDayOfWeek)).copied().unwrap_or("");
+    let m_idx = usize::from(st.wMonth).saturating_sub(1);
+    let m_name = MONTHS.get(m_idx).copied().unwrap_or("");
+    format!("{d_name}, {} {m_name}", st.wDay)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_arc_segments(
+    ctx: &ID2D1DeviceContext,
+    brush: &ID2D1SolidColorBrush,
+    stroke: &ID2D1StrokeStyle,
+    cx: f32,
+    cy: f32,
+    radius: f32,
+    start_deg: f32,
+    sweep_deg: f32,
+    thickness: f32,
+    rgba: (u8, u8, u8, u8),
+) {
+    if sweep_deg.abs() < 0.5 || radius <= 1.0 {
+        return;
+    }
+    let steps = ((sweep_deg.abs() / 5.0).ceil() as usize).clamp(4, 96);
+    set_rgba(brush, rgba.0, rgba.1, rgba.2, rgba.3);
+    let mut prev: Option<Vector2> = None;
+    for i in 0..=steps {
+        let t = (i as f32) / (steps as f32);
+        let rad = (start_deg + sweep_deg * t).to_radians();
+        let pt = Vector2 {
+            x: cx + radius * rad.cos(),
+            y: cy + radius * rad.sin(),
+        };
+        if let Some(p0) = prev {
+            unsafe {
+                ctx.DrawLine(p0, pt, brush, thickness, Some(stroke));
+            }
+        }
+        prev = Some(pt);
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn draw_clock_widget(
     ctx: &ID2D1DeviceContext,
     gfx: &GfxContext,
@@ -623,11 +977,15 @@ fn draw_clock_widget(
     stroke: &ID2D1StrokeStyle,
     wobj: Option<&Value>,
     inner: D2D_RECT_F,
+    dpi: f32,
+    font_scale: f32,
 ) {
     let style_raw = wobj
         .and_then(|o| o.get("clock_style"))
         .and_then(|v| v.as_str())
-        .unwrap_or("cristal");
+        .unwrap_or("moderno")
+        .trim()
+        .to_ascii_lowercase();
     let clock_24h = wobj
         .and_then(|o| o.get("format_24h"))
         .and_then(|v| v.as_bool())
@@ -636,44 +994,627 @@ fn draw_clock_widget(
         .and_then(|o| o.get("show_seconds"))
         .and_then(|v| v.as_bool())
         .unwrap_or(false);
+    let show_date = wobj
+        .and_then(|o| o.get("show_date"))
+        .and_then(|v| v.as_bool())
+        .unwrap_or(true);
     let font_bold = wobj
         .and_then(|o| o.get("font_bold"))
         .and_then(|v| v.as_bool())
         .unwrap_or(true);
-    let font_scale = wobj
-        .and_then(|o| o.get("font_scale"))
-        .and_then(|v| v.as_f64())
-        .unwrap_or(1.5) as f32;
-    let time_hex = wobj
-        .and_then(|o| o.get("time_color"))
+    let font_family = wobj
+        .and_then(|o| o.get("font_family"))
         .and_then(|v| v.as_str())
-        .unwrap_or("#f8fafc");
-    let rgb = parse_hex_rgb(time_hex);
-    let st_norm = match style_raw.trim().to_ascii_lowercase().as_str() {
-        "moderno" | "modern" => "minimal",
-        other => normalize_clock_style(other),
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or("Segoe UI");
+    let alignment = match wobj
+        .and_then(|o| o.get("alignment"))
+        .and_then(|v| v.as_str())
+        .unwrap_or("center")
+        .trim()
+        .to_ascii_lowercase()
+        .as_str()
+    {
+        "left" | "izquierda" => 0,
+        "right" | "derecha" => 2,
+        _ => 1,
     };
-    let spec = ClockStyleSpec {
-        style_name: st_norm,
-        clock_24h,
-        show_seconds,
-        show_date: true,
-        color_rgb: rgb,
-        font_family: "Segoe UI",
-        font_scale: font_scale.clamp(0.8, 2.2),
-        font_bold,
-        font_italic: false,
+    let time_rgb = parse_hex_rgb(
+        wobj.and_then(|o| o.get("time_color"))
+            .and_then(|v| v.as_str())
+            .unwrap_or("#f8fafc"),
+    );
+    let date_rgb = parse_hex_rgb(
+        wobj.and_then(|o| o.get("date_color"))
+            .and_then(|v| v.as_str())
+            .unwrap_or("#cbd5e1"),
+    );
+
+    let st = unsafe { GetLocalTime() };
+    let hh24 = i32::from(st.wHour);
+    let mm = i32::from(st.wMinute);
+    let ss = i32::from(st.wSecond);
+    let (hh_disp, ampm) = if clock_24h {
+        (hh24, "")
+    } else {
+        let h12 = match hh24 % 12 {
+            0 => 12,
+            v => v,
+        };
+        (h12, if hh24 >= 12 { " PM" } else { " AM" })
     };
-    let rf = RectF {
-        x1: f64::from(inner.left),
-        y1: f64::from(inner.top),
-        x2: f64::from(inner.left.max(inner.right.max(inner.left + 40.0))),
-        y2: f64::from(inner.top.max(inner.bottom.max(inner.top + 40.0))),
+    let time_str = if show_seconds {
+        format!("{hh_disp:02}:{mm:02}:{ss:02}{ampm}")
+    } else {
+        format!("{hh_disp:02}:{mm:02}{ampm}")
     };
-    let mut cache = HashMap::new();
-    draw_clock_in_ctx(ctx, gfx, brush, stroke, &mut cache, &spec, rf);
+    let date_str = format_local_spanish_date(&st);
+
+    let w = (inner.right - inner.left).max(40.0);
+    let h = (inner.bottom - inner.top).max(30.0);
+
+    // 4 estilos analógicos: analogico, analogico_suizo, analogico_clasico, analogico_neon
+    if style_raw.starts_with("analogico") || style_raw == "analog" {
+        let is_swiss = style_raw == "analogico_suizo";
+        let is_classic = style_raw == "analogico_clasico";
+        let is_neon = style_raw == "analogico_neon";
+        let side_by_side = w > h * 1.45 && show_date;
+        let dial_h = if side_by_side {
+            h
+        } else if show_date {
+            (h - 22.0 * dpi).max(36.0)
+        } else {
+            h
+        };
+        let r = (dial_h.min(if side_by_side { w * 0.48 } else { w }) * 0.46).max(16.0);
+        let cx = if side_by_side {
+            inner.left + r + 8.0 * dpi
+        } else {
+            (inner.left + inner.right) * 0.5
+        };
+        let cy = inner.top + dial_h * 0.5;
+
+        let dial = D2D1_ELLIPSE {
+            point: Vector2 { x: cx, y: cy },
+            radiusX: r,
+            radiusY: r,
+        };
+        if is_neon {
+            set_rgba(brush, time_rgb.0, time_rgb.1, time_rgb.2, 42);
+            unsafe {
+                ctx.DrawEllipse(&dial, brush, 5.0 * dpi, None);
+            }
+            set_rgba(brush, time_rgb.0, time_rgb.1, time_rgb.2, 235);
+            unsafe {
+                ctx.DrawEllipse(&dial, brush, 1.8 * dpi, None);
+            }
+        } else if is_swiss {
+            set_rgba(brush, 248, 250, 252, 235);
+            unsafe {
+                ctx.FillEllipse(&dial, brush);
+            }
+            set_rgba(brush, 30, 41, 59, 180);
+            unsafe {
+                ctx.DrawEllipse(&dial, brush, 1.6 * dpi, None);
+            }
+        } else if is_classic {
+            set_rgba(brush, 24, 20, 16, 150);
+            unsafe {
+                ctx.FillEllipse(&dial, brush);
+            }
+            set_rgba(brush, 212, 175, 95, 215);
+            unsafe {
+                ctx.DrawEllipse(&dial, brush, 1.8 * dpi, None);
+            }
+        } else {
+            set_rgba(brush, 255, 255, 255, 16);
+            unsafe {
+                ctx.FillEllipse(&dial, brush);
+            }
+            set_rgba(brush, 255, 255, 255, 80);
+            unsafe {
+                ctx.DrawEllipse(&dial, brush, 1.3 * dpi, None);
+            }
+        }
+
+        // 12 marcas horarias
+        for i in 0..12 {
+            let ang = ((i as f32) * 30.0 - 90.0).to_radians();
+            let major = i % 3 == 0;
+            let len = if major { r * 0.18 } else { r * 0.10 };
+            let p1 = Vector2 {
+                x: cx + (r - len - 2.0 * dpi) * ang.cos(),
+                y: cy + (r - len - 2.0 * dpi) * ang.sin(),
+            };
+            let p2 = Vector2 {
+                x: cx + (r - 2.5 * dpi) * ang.cos(),
+                y: cy + (r - 2.5 * dpi) * ang.sin(),
+            };
+            if is_swiss {
+                set_rgba(brush, 15, 23, 42, 230);
+            } else if is_classic {
+                set_rgba(brush, 212, 175, 95, if major { 235 } else { 155 });
+            } else if is_neon {
+                set_rgba(
+                    brush,
+                    time_rgb.0,
+                    time_rgb.1,
+                    time_rgb.2,
+                    if major { 240 } else { 150 },
+                );
+            } else {
+                set_rgba(brush, 241, 245, 249, if major { 220 } else { 125 });
+            }
+            unsafe {
+                ctx.DrawLine(
+                    p1,
+                    p2,
+                    brush,
+                    if major { 2.2 * dpi } else { 1.1 * dpi },
+                    Some(stroke),
+                );
+            }
+        }
+
+        let hr_ang = ((((hh24 % 12) as f32) + (mm as f32) / 60.0) * 30.0 - 90.0).to_radians();
+        let min_ang = (((mm as f32) + (ss as f32) / 60.0) * 6.0 - 90.0).to_radians();
+        let sec_ang = ((ss as f32) * 6.0 - 90.0).to_radians();
+
+        let hand_rgb = if is_swiss {
+            (15, 23, 42)
+        } else if is_classic {
+            (245, 222, 179)
+        } else {
+            time_rgb
+        };
+        set_rgba(brush, hand_rgb.0, hand_rgb.1, hand_rgb.2, 245);
+        unsafe {
+            ctx.DrawLine(
+                Vector2 { x: cx, y: cy },
+                Vector2 {
+                    x: cx + r * 0.52 * hr_ang.cos(),
+                    y: cy + r * 0.52 * hr_ang.sin(),
+                },
+                brush,
+                3.0 * dpi,
+                Some(stroke),
+            );
+            ctx.DrawLine(
+                Vector2 { x: cx, y: cy },
+                Vector2 {
+                    x: cx + r * 0.74 * min_ang.cos(),
+                    y: cy + r * 0.74 * min_ang.sin(),
+                },
+                brush,
+                2.0 * dpi,
+                Some(stroke),
+            );
+        }
+        if show_seconds || is_swiss {
+            let s_rgb = if is_swiss {
+                (220, 38, 38)
+            } else if is_neon {
+                (244, 114, 182)
+            } else {
+                (239, 68, 68)
+            };
+            set_rgba(brush, s_rgb.0, s_rgb.1, s_rgb.2, 240);
+            let tip = Vector2 {
+                x: cx + r * 0.78 * sec_ang.cos(),
+                y: cy + r * 0.78 * sec_ang.sin(),
+            };
+            unsafe {
+                ctx.DrawLine(
+                    Vector2 { x: cx, y: cy },
+                    tip,
+                    brush,
+                    1.3 * dpi,
+                    Some(stroke),
+                );
+                if is_swiss {
+                    ctx.FillEllipse(
+                        &D2D1_ELLIPSE {
+                            point: Vector2 {
+                                x: cx + r * 0.64 * sec_ang.cos(),
+                                y: cy + r * 0.64 * sec_ang.sin(),
+                            },
+                            radiusX: 3.2 * dpi,
+                            radiusY: 3.2 * dpi,
+                        },
+                        brush,
+                    );
+                }
+            }
+        }
+        set_rgba(brush, hand_rgb.0, hand_rgb.1, hand_rgb.2, 255);
+        unsafe {
+            ctx.FillEllipse(
+                &D2D1_ELLIPSE {
+                    point: Vector2 { x: cx, y: cy },
+                    radiusX: 2.8 * dpi,
+                    radiusY: 2.8 * dpi,
+                },
+                brush,
+            );
+        }
+
+        if show_date {
+            if side_by_side {
+                let tx = cx + r + 14.0 * dpi;
+                draw_text_styled(
+                    ctx,
+                    gfx,
+                    brush,
+                    font_family,
+                    &time_str,
+                    (18.0 * dpi * font_scale).clamp(12.0 * dpi, 34.0 * dpi),
+                    font_bold,
+                    false,
+                    0,
+                    false,
+                    D2D_RECT_F {
+                        left: tx,
+                        top: inner.top + h * 0.16,
+                        right: inner.right,
+                        bottom: inner.top + h * 0.56,
+                    },
+                    (time_rgb.0, time_rgb.1, time_rgb.2, 245),
+                );
+                draw_text_styled(
+                    ctx,
+                    gfx,
+                    brush,
+                    font_family,
+                    &date_str,
+                    (11.5 * dpi * font_scale).clamp(9.0 * dpi, 20.0 * dpi),
+                    false,
+                    false,
+                    0,
+                    false,
+                    D2D_RECT_F {
+                        left: tx,
+                        top: inner.top + h * 0.56,
+                        right: inner.right,
+                        bottom: inner.bottom,
+                    },
+                    (date_rgb.0, date_rgb.1, date_rgb.2, 215),
+                );
+            } else {
+                draw_text_styled(
+                    ctx,
+                    gfx,
+                    brush,
+                    font_family,
+                    &date_str,
+                    (11.0 * dpi * font_scale).clamp(9.0 * dpi, 18.0 * dpi),
+                    false,
+                    false,
+                    1,
+                    false,
+                    D2D_RECT_F {
+                        left: inner.left,
+                        top: inner.bottom - 20.0 * dpi,
+                        right: inner.right,
+                        bottom: inner.bottom,
+                    },
+                    (date_rgb.0, date_rgb.1, date_rgb.2, 220),
+                );
+            }
+        }
+        return;
+    }
+
+    // Estilo FLIP (tarjetas mecánicas partidas con bisagra central)
+    if style_raw == "flip" {
+        let mut pairs = vec![format!("{hh_disp:02}"), format!("{mm:02}")];
+        if show_seconds {
+            pairs.push(format!("{ss:02}"));
+        }
+        let date_h = if show_date { 22.0 * dpi } else { 0.0 };
+        let cards_h = (h - date_h - 6.0 * dpi).max(34.0);
+        let gap = 8.0 * dpi;
+        let card_w = ((w - gap * ((pairs.len() - 1) as f32)) / (pairs.len() as f32))
+            .min(cards_h * 1.15)
+            .max(36.0 * dpi);
+        let total_w = card_w * (pairs.len() as f32) + gap * ((pairs.len() - 1) as f32);
+        let ox = match alignment {
+            0 => inner.left,
+            2 => (inner.right - total_w).max(inner.left),
+            _ => inner.left + ((w - total_w) * 0.5).max(0.0),
+        };
+        let top = inner.top + 2.0 * dpi;
+        let digit_sz = (cards_h * 0.62 * font_scale).clamp(18.0 * dpi, cards_h * 0.78);
+        for (i, pair) in pairs.iter().enumerate() {
+            let x1 = ox + (i as f32) * (card_w + gap);
+            let cr = D2D_RECT_F {
+                left: x1,
+                top,
+                right: x1 + card_w,
+                bottom: top + cards_h,
+            };
+            let rr = D2D1_ROUNDED_RECT {
+                rect: cr,
+                radiusX: 10.0 * dpi,
+                radiusY: 10.0 * dpi,
+            };
+            set_rgba(brush, 15, 20, 30, 220);
+            unsafe {
+                ctx.FillRoundedRectangle(&rr, brush);
+            }
+            set_rgba(brush, 255, 255, 255, 36);
+            unsafe {
+                ctx.DrawRoundedRectangle(&rr, brush, 1.0 * dpi, None);
+            }
+            draw_text_styled(
+                ctx,
+                gfx,
+                brush,
+                "Segoe UI",
+                pair,
+                digit_sz,
+                true,
+                false,
+                1,
+                false,
+                cr,
+                (time_rgb.0, time_rgb.1, time_rgb.2, 250),
+            );
+            // Bisagra horizontal central
+            let mid_y = (cr.top + cr.bottom) * 0.5;
+            set_rgba(brush, 0, 0, 0, 155);
+            unsafe {
+                ctx.DrawLine(
+                    Vector2 {
+                        x: cr.left + 2.0,
+                        y: mid_y,
+                    },
+                    Vector2 {
+                        x: cr.right - 2.0,
+                        y: mid_y,
+                    },
+                    brush,
+                    1.6 * dpi,
+                    None,
+                );
+            }
+        }
+        if show_date {
+            draw_text_styled(
+                ctx,
+                gfx,
+                brush,
+                font_family,
+                &date_str,
+                (11.5 * dpi * font_scale).clamp(9.0 * dpi, 18.0 * dpi),
+                false,
+                false,
+                alignment,
+                false,
+                D2D_RECT_F {
+                    left: inner.left,
+                    top: inner.bottom - date_h,
+                    right: inner.right,
+                    bottom: inner.bottom,
+                },
+                (date_rgb.0, date_rgb.1, date_rgb.2, 215),
+            );
+        }
+        return;
+    }
+
+    // Estilos digitales: moderno, minimal, neon, clasico, led
+    let date_h = if show_date {
+        (22.0 * dpi * font_scale.min(1.35)).min(h * 0.30)
+    } else {
+        0.0
+    };
+    let time_rect = D2D_RECT_F {
+        left: inner.left,
+        top: inner.top,
+        right: inner.right,
+        bottom: inner.bottom - date_h,
+    };
+    let time_h = (time_rect.bottom - time_rect.top).max(24.0);
+    let chars = time_str.chars().count().max(4) as f32;
+    let base_sz = (time_h * 0.68).min((w / chars) * 1.48);
+    let font_sz = (base_sz * font_scale.clamp(0.65, 1.85)).clamp(16.0 * dpi, time_h * 0.94);
+
+    match style_raw.as_str() {
+        "led" => {
+            let ghost = if show_seconds { "88:88:88" } else { "88:88" };
+            draw_text_styled(
+                ctx,
+                gfx,
+                brush,
+                "Consolas",
+                ghost,
+                font_sz * 0.92,
+                true,
+                false,
+                alignment,
+                false,
+                time_rect,
+                (time_rgb.0, time_rgb.1, time_rgb.2, 34),
+            );
+            draw_text_styled(
+                ctx,
+                gfx,
+                brush,
+                "Consolas",
+                &time_str,
+                font_sz * 0.92,
+                true,
+                false,
+                alignment,
+                false,
+                time_rect,
+                (time_rgb.0, time_rgb.1, time_rgb.2, 252),
+            );
+        }
+        "neon" => {
+            let glow_rect = D2D_RECT_F {
+                left: time_rect.left + 1.5 * dpi,
+                top: time_rect.top + 1.5 * dpi,
+                right: time_rect.right + 1.5 * dpi,
+                bottom: time_rect.bottom + 1.5 * dpi,
+            };
+            draw_text_styled(
+                ctx,
+                gfx,
+                brush,
+                font_family,
+                &time_str,
+                font_sz,
+                true,
+                false,
+                alignment,
+                false,
+                glow_rect,
+                (time_rgb.0, time_rgb.1, time_rgb.2, 82),
+            );
+            draw_text_styled(
+                ctx,
+                gfx,
+                brush,
+                font_family,
+                &time_str,
+                font_sz,
+                true,
+                false,
+                alignment,
+                false,
+                time_rect,
+                (
+                    time_rgb.0.saturating_add(35),
+                    time_rgb.1.saturating_add(35),
+                    time_rgb.2.saturating_add(35),
+                    255,
+                ),
+            );
+        }
+        "clasico" | "clásico" | "editorial" => {
+            draw_text_styled(
+                ctx,
+                gfx,
+                brush,
+                "Georgia",
+                &time_str,
+                font_sz * 0.94,
+                font_bold,
+                false,
+                alignment,
+                false,
+                time_rect,
+                (time_rgb.0, time_rgb.1, time_rgb.2, 248),
+            );
+            if show_date {
+                set_rgba(brush, 212, 175, 95, 130);
+                let line_y = time_rect.bottom;
+                unsafe {
+                    ctx.DrawLine(
+                        Vector2 {
+                            x: inner.left + w * 0.08,
+                            y: line_y,
+                        },
+                        Vector2 {
+                            x: inner.right - w * 0.08,
+                            y: line_y,
+                        },
+                        brush,
+                        1.0 * dpi,
+                        None,
+                    );
+                }
+            }
+        }
+        "minimal" => {
+            draw_text_styled(
+                ctx,
+                gfx,
+                brush,
+                "Segoe UI Light",
+                &time_str,
+                font_sz,
+                false,
+                false,
+                alignment,
+                false,
+                time_rect,
+                (time_rgb.0, time_rgb.1, time_rgb.2, 246),
+            );
+        }
+        _ => {
+            // "moderno" y fallback
+            draw_text_styled(
+                ctx,
+                gfx,
+                brush,
+                font_family,
+                &time_str,
+                font_sz,
+                font_bold,
+                false,
+                alignment,
+                false,
+                time_rect,
+                (time_rgb.0, time_rgb.1, time_rgb.2, 250),
+            );
+        }
+    }
+
+    if show_date {
+        let d_sz = (12.0 * dpi * font_scale.clamp(0.75, 1.45)).clamp(9.5 * dpi, date_h * 0.85);
+        draw_text_styled(
+            ctx,
+            gfx,
+            brush,
+            if style_raw == "clasico" || style_raw == "clásico" {
+                "Georgia"
+            } else {
+                font_family
+            },
+            &date_str,
+            d_sz,
+            false,
+            style_raw == "clasico" || style_raw == "clásico",
+            alignment,
+            false,
+            D2D_RECT_F {
+                left: inner.left,
+                top: time_rect.bottom + 2.0 * dpi,
+                right: inner.right,
+                bottom: inner.bottom,
+            },
+            (date_rgb.0, date_rgb.1, date_rgb.2, 220),
+        );
+    }
 }
 
+fn format_battery_remaining(
+    st: &SYSTEM_POWER_STATUS,
+    ok: bool,
+    charging: bool,
+    ac_missing: bool,
+) -> String {
+    if ac_missing {
+        return "Corriente AC".to_string();
+    }
+    if charging {
+        return "Cargando".to_string();
+    }
+    if ok && st.BatteryLifeTime != u32::MAX && st.BatteryLifeTime > 60 {
+        let mins = st.BatteryLifeTime / 60;
+        let hrs = mins / 60;
+        let rem = mins % 60;
+        if hrs > 0 {
+            return format!("{hrs}h {rem:02}m rest.");
+        }
+        return format!("{rem} min rest.");
+    }
+    "En batería".to_string()
+}
+
+#[allow(clippy::too_many_arguments)]
 fn draw_battery_widget(
     ctx: &ID2D1DeviceContext,
     gfx: &GfxContext,
@@ -681,6 +1622,8 @@ fn draw_battery_widget(
     stroke: &ID2D1StrokeStyle,
     wobj: Option<&Value>,
     inner: D2D_RECT_F,
+    dpi: f32,
+    font_scale: f32,
 ) {
     let mut st = SYSTEM_POWER_STATUS::default();
     let ok = unsafe { GetSystemPowerStatus(&mut st) }.is_ok();
@@ -695,6 +1638,12 @@ fn draw_battery_widget(
         .and_then(|o| o.get("accent_color"))
         .and_then(|v| v.as_str())
         .unwrap_or("#38bdf8");
+    let bstyle = wobj
+        .and_then(|o| o.get("battery_style"))
+        .and_then(|v| v.as_str())
+        .unwrap_or("anillo")
+        .trim()
+        .to_ascii_lowercase();
     let (ar, ag, ab) = if charging {
         (52, 211, 153)
     } else if pct <= 20 && !ac_missing {
@@ -702,86 +1651,568 @@ fn draw_battery_widget(
     } else {
         parse_hex_rgb(accent)
     };
-
-    draw_text(
-        ctx,
-        gfx,
-        brush,
-        "BATERÍA",
-        10.0,
-        true,
-        0,
-        false,
-        D2D_RECT_F {
-            left: inner.left,
-            top: inner.top,
-            right: inner.right,
-            bottom: inner.top + 18.0,
-        },
-        (148, 163, 184, 220),
-    );
-
-    let big = if ac_missing {
-        "AC Conectado".to_string()
-    } else if charging {
-        format!("{pct}% ⚡")
+    let ratio = f32::from(pct.min(100)) / 100.0;
+    let status_txt = format_battery_remaining(&st, ok, charging, ac_missing);
+    let pct_txt = if ac_missing {
+        "AC".to_string()
     } else {
         format!("{pct}%")
     };
-    draw_text(
-        ctx,
-        gfx,
-        brush,
-        &big,
-        22.0,
-        true,
-        0,
-        false,
-        D2D_RECT_F {
-            left: inner.left,
-            top: inner.top + 18.0,
-            right: inner.right,
-            bottom: inner.top + 48.0,
-        },
-        (248, 250, 252, 245),
-    );
+    let w = (inner.right - inner.left).max(40.0);
+    let h = (inner.bottom - inner.top).max(30.0);
 
-    let bar_bg = D2D_RECT_F {
-        left: inner.left,
-        top: inner.bottom - 16.0,
-        right: inner.right,
-        bottom: inner.bottom - 6.0,
-    };
-    set_rgba(brush, 255, 255, 255, 32);
-    unsafe {
-        ctx.FillRoundedRectangle(
-            &D2D1_ROUNDED_RECT {
-                rect: bar_bg,
-                radiusX: 5.0,
-                radiusY: 5.0,
-            },
-            brush,
-        );
-    }
-    let ratio = f32::from(pct.min(100)) / 100.0;
-    let fill_w = (bar_bg.right - bar_bg.left) * ratio.max(0.03);
-    set_rgba(brush, ar, ag, ab, 235);
-    unsafe {
-        ctx.FillRoundedRectangle(
-            &D2D1_ROUNDED_RECT {
-                rect: D2D_RECT_F {
-                    left: bar_bg.left,
-                    top: bar_bg.top,
-                    right: bar_bg.left + fill_w,
-                    bottom: bar_bg.bottom,
+    match bstyle.as_str() {
+        "anillo" | "ring" => {
+            let r = (h * 0.42).min(w * 0.28).max(16.0 * dpi);
+            let cx = inner.left + r + 6.0 * dpi;
+            let cy = (inner.top + inner.bottom) * 0.5;
+            let thick = (5.5 * dpi).max(3.0);
+            draw_arc_segments(
+                ctx,
+                brush,
+                stroke,
+                cx,
+                cy,
+                r,
+                -90.0,
+                360.0,
+                thick,
+                (255, 255, 255, 32),
+            );
+            draw_arc_segments(
+                ctx,
+                brush,
+                stroke,
+                cx,
+                cy,
+                r,
+                -90.0,
+                360.0 * ratio.max(0.02),
+                thick,
+                (ar, ag, ab, 245),
+            );
+            draw_text(
+                ctx,
+                gfx,
+                brush,
+                if charging { "⚡" } else { &pct_txt },
+                (12.5 * dpi * font_scale).clamp(10.0 * dpi, r * 0.85),
+                true,
+                1,
+                false,
+                D2D_RECT_F {
+                    left: cx - r,
+                    top: cy - r * 0.5,
+                    right: cx + r,
+                    bottom: cy + r * 0.5,
                 },
-                radiusX: 5.0,
-                radiusY: 5.0,
-            },
-            brush,
-        );
+                (248, 250, 252, 248),
+            );
+            let tx = cx + r + 14.0 * dpi;
+            draw_text(
+                ctx,
+                gfx,
+                brush,
+                "BATERÍA",
+                9.5 * dpi * font_scale.min(1.25),
+                true,
+                0,
+                false,
+                D2D_RECT_F {
+                    left: tx,
+                    top: inner.top + 4.0 * dpi,
+                    right: inner.right - 22.0 * dpi,
+                    bottom: inner.top + 20.0 * dpi,
+                },
+                (148, 163, 184, 220),
+            );
+            draw_text(
+                ctx,
+                gfx,
+                brush,
+                &pct_txt,
+                (22.0 * dpi * font_scale).clamp(14.0 * dpi, 36.0 * dpi),
+                true,
+                0,
+                false,
+                D2D_RECT_F {
+                    left: tx,
+                    top: inner.top + 20.0 * dpi,
+                    right: inner.right,
+                    bottom: inner.top + 54.0 * dpi,
+                },
+                (248, 250, 252, 250),
+            );
+            draw_text(
+                ctx,
+                gfx,
+                brush,
+                &status_txt,
+                10.5 * dpi * font_scale.min(1.25),
+                false,
+                0,
+                false,
+                D2D_RECT_F {
+                    left: tx,
+                    top: inner.bottom - 22.0 * dpi,
+                    right: inner.right,
+                    bottom: inner.bottom,
+                },
+                (ar, ag, ab, 225),
+            );
+        }
+        "arco" => {
+            let r = (h * 0.44).min(w * 0.34).max(18.0 * dpi);
+            let cx = (inner.left + inner.right) * 0.5;
+            let cy = inner.top + r + 8.0 * dpi;
+            let thick = (6.0 * dpi).max(3.5);
+            draw_arc_segments(
+                ctx,
+                brush,
+                stroke,
+                cx,
+                cy,
+                r,
+                150.0,
+                240.0,
+                thick,
+                (255, 255, 255, 32),
+            );
+            draw_arc_segments(
+                ctx,
+                brush,
+                stroke,
+                cx,
+                cy,
+                r,
+                150.0,
+                240.0 * ratio.max(0.02),
+                thick,
+                (ar, ag, ab, 245),
+            );
+            draw_text(
+                ctx,
+                gfx,
+                brush,
+                &pct_txt,
+                (19.0 * dpi * font_scale).clamp(13.0 * dpi, 32.0 * dpi),
+                true,
+                1,
+                false,
+                D2D_RECT_F {
+                    left: cx - r,
+                    top: cy - 14.0 * dpi,
+                    right: cx + r,
+                    bottom: cy + 14.0 * dpi,
+                },
+                (248, 250, 252, 250),
+            );
+            draw_text(
+                ctx,
+                gfx,
+                brush,
+                &status_txt,
+                10.0 * dpi * font_scale.min(1.25),
+                false,
+                1,
+                false,
+                D2D_RECT_F {
+                    left: inner.left,
+                    top: inner.bottom - 18.0 * dpi,
+                    right: inner.right,
+                    bottom: inner.bottom,
+                },
+                (148, 163, 184, 225),
+            );
+        }
+        "segmentado" => {
+            draw_text(
+                ctx,
+                gfx,
+                brush,
+                "BATERÍA",
+                9.5 * dpi,
+                true,
+                0,
+                false,
+                D2D_RECT_F {
+                    left: inner.left,
+                    top: inner.top,
+                    right: inner.right - 22.0 * dpi,
+                    bottom: inner.top + 16.0 * dpi,
+                },
+                (148, 163, 184, 220),
+            );
+            let seg_big = if charging {
+                format!("{pct_txt} ⚡")
+            } else {
+                pct_txt.clone()
+            };
+            draw_text(
+                ctx,
+                gfx,
+                brush,
+                &seg_big,
+                20.0 * dpi * font_scale,
+                true,
+                0,
+                false,
+                D2D_RECT_F {
+                    left: inner.left,
+                    top: inner.top + 16.0 * dpi,
+                    right: inner.left + w * 0.52,
+                    bottom: inner.top + 46.0 * dpi,
+                },
+                (248, 250, 252, 250),
+            );
+            draw_text(
+                ctx,
+                gfx,
+                brush,
+                &status_txt,
+                10.0 * dpi,
+                false,
+                2,
+                false,
+                D2D_RECT_F {
+                    left: inner.left + w * 0.45,
+                    top: inner.top + 22.0 * dpi,
+                    right: inner.right,
+                    bottom: inner.top + 44.0 * dpi,
+                },
+                (148, 163, 184, 215),
+            );
+            let segs = 10usize;
+            let gap = 4.0 * dpi;
+            let sw = ((w - gap * ((segs - 1) as f32)) / (segs as f32)).max(4.0);
+            let filled = ((ratio * (segs as f32)).round() as usize).clamp(1, segs);
+            let top = inner.bottom - 18.0 * dpi;
+            let bot = inner.bottom - 4.0 * dpi;
+            for i in 0..segs {
+                let sx = inner.left + (i as f32) * (sw + gap);
+                if i < filled {
+                    set_rgba(brush, ar, ag, ab, 238);
+                } else {
+                    set_rgba(brush, 255, 255, 255, 28);
+                }
+                unsafe {
+                    ctx.FillRoundedRectangle(
+                        &D2D1_ROUNDED_RECT {
+                            rect: D2D_RECT_F {
+                                left: sx,
+                                top,
+                                right: sx + sw,
+                                bottom: bot,
+                            },
+                            radiusX: 3.0 * dpi,
+                            radiusY: 3.0 * dpi,
+                        },
+                        brush,
+                    );
+                }
+            }
+        }
+        "vertical" => {
+            let bw = (38.0 * dpi).min(w * 0.34);
+            let cap_h = 5.0 * dpi;
+            let bx = inner.left + 6.0 * dpi;
+            let body = D2D_RECT_F {
+                left: bx,
+                top: inner.top + cap_h + 2.0 * dpi,
+                right: bx + bw,
+                bottom: inner.bottom - 4.0 * dpi,
+            };
+            let cap = D2D_RECT_F {
+                left: bx + bw * 0.28,
+                top: inner.top,
+                right: bx + bw * 0.72,
+                bottom: inner.top + cap_h + 2.0 * dpi,
+            };
+            set_rgba(brush, 255, 255, 255, 95);
+            unsafe {
+                ctx.FillRoundedRectangle(
+                    &D2D1_ROUNDED_RECT {
+                        rect: cap,
+                        radiusX: 2.0 * dpi,
+                        radiusY: 2.0 * dpi,
+                    },
+                    brush,
+                );
+                ctx.DrawRoundedRectangle(
+                    &D2D1_ROUNDED_RECT {
+                        rect: body,
+                        radiusX: 7.0 * dpi,
+                        radiusY: 7.0 * dpi,
+                    },
+                    brush,
+                    1.6 * dpi,
+                    None,
+                );
+            }
+            let pad_in = 3.0 * dpi;
+            let fill_max_h = (body.bottom - body.top - pad_in * 2.0).max(4.0);
+            let fill_h = (fill_max_h * ratio).max(4.0);
+            set_rgba(brush, ar, ag, ab, 235);
+            unsafe {
+                ctx.FillRoundedRectangle(
+                    &D2D1_ROUNDED_RECT {
+                        rect: D2D_RECT_F {
+                            left: body.left + pad_in,
+                            top: body.bottom - pad_in - fill_h,
+                            right: body.right - pad_in,
+                            bottom: body.bottom - pad_in,
+                        },
+                        radiusX: 4.5 * dpi,
+                        radiusY: 4.5 * dpi,
+                    },
+                    brush,
+                );
+            }
+            let tx = body.right + 14.0 * dpi;
+            draw_text(
+                ctx,
+                gfx,
+                brush,
+                &pct_txt,
+                22.0 * dpi * font_scale,
+                true,
+                0,
+                false,
+                D2D_RECT_F {
+                    left: tx,
+                    top: inner.top + h * 0.16,
+                    right: inner.right,
+                    bottom: inner.top + h * 0.58,
+                },
+                (248, 250, 252, 250),
+            );
+            draw_text(
+                ctx,
+                gfx,
+                brush,
+                &status_txt,
+                10.5 * dpi,
+                false,
+                0,
+                false,
+                D2D_RECT_F {
+                    left: tx,
+                    top: inner.top + h * 0.58,
+                    right: inner.right,
+                    bottom: inner.bottom,
+                },
+                (ar, ag, ab, 225),
+            );
+        }
+        "pildora" | "pill" => {
+            let cy = (inner.top + inner.bottom) * 0.5;
+            let bh = 14.0 * dpi;
+            let pill_big = if charging {
+                format!("⚡ {pct_txt}")
+            } else {
+                pct_txt.clone()
+            };
+            draw_text(
+                ctx,
+                gfx,
+                brush,
+                &pill_big,
+                16.0 * dpi * font_scale,
+                true,
+                0,
+                false,
+                D2D_RECT_F {
+                    left: inner.left,
+                    top: inner.top,
+                    right: inner.left + w * 0.46,
+                    bottom: inner.bottom,
+                },
+                (248, 250, 252, 250),
+            );
+            let bar = D2D_RECT_F {
+                left: inner.left + w * 0.44,
+                top: cy - bh * 0.5,
+                right: inner.right - 22.0 * dpi,
+                bottom: cy + bh * 0.5,
+            };
+            set_rgba(brush, 255, 255, 255, 32);
+            unsafe {
+                ctx.FillRoundedRectangle(
+                    &D2D1_ROUNDED_RECT {
+                        rect: bar,
+                        radiusX: bh * 0.5,
+                        radiusY: bh * 0.5,
+                    },
+                    brush,
+                );
+            }
+            let fw = (bar.right - bar.left) * ratio.max(0.06);
+            set_rgba(brush, ar, ag, ab, 240);
+            unsafe {
+                ctx.FillRoundedRectangle(
+                    &D2D1_ROUNDED_RECT {
+                        rect: D2D_RECT_F {
+                            left: bar.left,
+                            top: bar.top,
+                            right: bar.left + fw,
+                            bottom: bar.bottom,
+                        },
+                        radiusX: bh * 0.5,
+                        radiusY: bh * 0.5,
+                    },
+                    brush,
+                );
+            }
+        }
+        _ => {
+            // "neon", "tarjeta", "barra" y fallback
+            let is_neon = bstyle == "neon";
+            let is_card = bstyle == "tarjeta";
+            draw_text(
+                ctx,
+                gfx,
+                brush,
+                "BATERÍA",
+                9.5 * dpi,
+                true,
+                0,
+                false,
+                D2D_RECT_F {
+                    left: inner.left,
+                    top: inner.top,
+                    right: inner.right - 24.0 * dpi,
+                    bottom: inner.top + 16.0 * dpi,
+                },
+                (148, 163, 184, 220),
+            );
+            let big = if charging && !ac_missing {
+                format!("{pct_txt} ⚡")
+            } else {
+                pct_txt
+            };
+            draw_text(
+                ctx,
+                gfx,
+                brush,
+                &big,
+                22.0 * dpi * font_scale,
+                true,
+                0,
+                false,
+                D2D_RECT_F {
+                    left: inner.left,
+                    top: inner.top + 16.0 * dpi,
+                    right: inner.left + w * 0.56,
+                    bottom: inner.top + 50.0 * dpi,
+                },
+                if is_neon {
+                    (ar, ag, ab, 255)
+                } else {
+                    (248, 250, 252, 248)
+                },
+            );
+            if is_card {
+                let badge = D2D_RECT_F {
+                    left: inner.right - 88.0 * dpi,
+                    top: inner.top + 22.0 * dpi,
+                    right: inner.right,
+                    bottom: inner.top + 44.0 * dpi,
+                };
+                set_rgba(brush, ar, ag, ab, 48);
+                unsafe {
+                    ctx.FillRoundedRectangle(
+                        &D2D1_ROUNDED_RECT {
+                            rect: badge,
+                            radiusX: 10.0 * dpi,
+                            radiusY: 10.0 * dpi,
+                        },
+                        brush,
+                    );
+                }
+                draw_text(
+                    ctx,
+                    gfx,
+                    brush,
+                    &status_txt,
+                    9.5 * dpi,
+                    true,
+                    1,
+                    false,
+                    badge,
+                    (ar, ag, ab, 245),
+                );
+            } else {
+                draw_text(
+                    ctx,
+                    gfx,
+                    brush,
+                    &status_txt,
+                    10.5 * dpi,
+                    false,
+                    2,
+                    false,
+                    D2D_RECT_F {
+                        left: inner.left + w * 0.48,
+                        top: inner.top + 22.0 * dpi,
+                        right: inner.right,
+                        bottom: inner.top + 46.0 * dpi,
+                    },
+                    (148, 163, 184, 220),
+                );
+            }
+            let bar_h = 10.0 * dpi;
+            let bar_bg = D2D_RECT_F {
+                left: inner.left,
+                top: inner.bottom - bar_h - 4.0 * dpi,
+                right: inner.right,
+                bottom: inner.bottom - 4.0 * dpi,
+            };
+            set_rgba(brush, 255, 255, 255, 32);
+            unsafe {
+                ctx.FillRoundedRectangle(
+                    &D2D1_ROUNDED_RECT {
+                        rect: bar_bg,
+                        radiusX: bar_h * 0.5,
+                        radiusY: bar_h * 0.5,
+                    },
+                    brush,
+                );
+            }
+            let fill_w = (bar_bg.right - bar_bg.left) * ratio.max(0.03);
+            let fill_r = D2D_RECT_F {
+                left: bar_bg.left,
+                top: bar_bg.top,
+                right: bar_bg.left + fill_w,
+                bottom: bar_bg.bottom,
+            };
+            if is_neon {
+                set_rgba(brush, ar, ag, ab, 75);
+                unsafe {
+                    ctx.DrawRoundedRectangle(
+                        &D2D1_ROUNDED_RECT {
+                            rect: fill_r,
+                            radiusX: bar_h * 0.5,
+                            radiusY: bar_h * 0.5,
+                        },
+                        brush,
+                        4.0 * dpi,
+                        None,
+                    );
+                }
+            }
+            set_rgba(brush, ar, ag, ab, 242);
+            unsafe {
+                ctx.FillRoundedRectangle(
+                    &D2D1_ROUNDED_RECT {
+                        rect: fill_r,
+                        radiusX: bar_h * 0.5,
+                        radiusY: bar_h * 0.5,
+                    },
+                    brush,
+                );
+            }
+        }
     }
-    let _ = stroke;
 }
 
 fn draw_system_monitor_widget(
@@ -790,21 +2221,23 @@ fn draw_system_monitor_widget(
     brush: &ID2D1SolidColorBrush,
     stats: SystemStats,
     inner: D2D_RECT_F,
+    dpi: f32,
+    font_scale: f32,
 ) {
     draw_text(
         ctx,
         gfx,
         brush,
         "MONITOR DEL SISTEMA",
-        10.0,
+        10.0 * dpi * font_scale.min(1.25),
         true,
         0,
         false,
         D2D_RECT_F {
             left: inner.left,
             top: inner.top,
-            right: inner.right,
-            bottom: inner.top + 18.0,
+            right: inner.right - 22.0 * dpi,
+            bottom: inner.top + 18.0 * dpi,
         },
         (148, 163, 184, 220),
     );
@@ -827,21 +2260,21 @@ fn draw_system_monitor_widget(
         ),
     ];
     for (i, (label, pct, txt, rgb)) in rows.iter().enumerate() {
-        let y = inner.top + 24.0 + (i as f32) * 42.0;
+        let y = inner.top + (24.0 + (i as f32) * 44.0) * dpi;
         draw_text(
             ctx,
             gfx,
             brush,
             label,
-            12.0,
+            12.0 * dpi * font_scale,
             true,
             0,
             false,
             D2D_RECT_F {
                 left: inner.left,
                 top: y,
-                right: inner.left + 60.0,
-                bottom: y + 18.0,
+                right: inner.left + 60.0 * dpi,
+                bottom: y + 18.0 * dpi,
             },
             (226, 232, 240, 235),
         );
@@ -850,31 +2283,31 @@ fn draw_system_monitor_widget(
             gfx,
             brush,
             txt,
-            11.5,
+            11.5 * dpi * font_scale,
             false,
             2,
             false,
             D2D_RECT_F {
-                left: inner.left + 60.0,
+                left: inner.left + 60.0 * dpi,
                 top: y,
                 right: inner.right,
-                bottom: y + 18.0,
+                bottom: y + 18.0 * dpi,
             },
             (203, 213, 225, 230),
         );
         let bg = D2D_RECT_F {
             left: inner.left,
-            top: y + 21.0,
+            top: y + 22.0 * dpi,
             right: inner.right,
-            bottom: y + 29.0,
+            bottom: y + 30.0 * dpi,
         };
         set_rgba(brush, 255, 255, 255, 28);
         unsafe {
             ctx.FillRoundedRectangle(
                 &D2D1_ROUNDED_RECT {
                     rect: bg,
-                    radiusX: 4.0,
-                    radiusY: 4.0,
+                    radiusX: 4.0 * dpi,
+                    radiusY: 4.0 * dpi,
                 },
                 brush,
             );
@@ -890,8 +2323,8 @@ fn draw_system_monitor_widget(
                         right: bg.left + fill_w,
                         bottom: bg.bottom,
                     },
-                    radiusX: 4.0,
-                    radiusY: 4.0,
+                    radiusX: 4.0 * dpi,
+                    radiusY: 4.0 * dpi,
                 },
                 brush,
             );
@@ -899,27 +2332,31 @@ fn draw_system_monitor_widget(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn draw_world_clock_widget(
     ctx: &ID2D1DeviceContext,
     gfx: &GfxContext,
     brush: &ID2D1SolidColorBrush,
     wobj: Option<&Value>,
     inner: D2D_RECT_F,
+    dpi: f32,
+    font_scale: f32,
+    item_spacing: f32,
 ) {
     draw_text(
         ctx,
         gfx,
         brush,
         "RELOJ MUNDIAL",
-        10.0,
+        10.0 * dpi * font_scale.min(1.25),
         true,
         0,
         false,
         D2D_RECT_F {
             left: inner.left,
             top: inner.top,
-            right: inner.right,
-            bottom: inner.top + 18.0,
+            right: inner.right - 22.0 * dpi,
+            bottom: inner.top + 18.0 * dpi,
         },
         (148, 163, 184, 220),
     );
@@ -937,28 +2374,32 @@ fn draw_world_clock_widget(
         .map(Vec::as_slice)
         .unwrap_or(&[]);
 
-    for (i, city) in cities.iter().take(5).enumerate() {
+    let row_step = (35.0 * item_spacing).clamp(26.0, 56.0) * dpi;
+    for (i, city) in cities.iter().take(6).enumerate() {
         let name = city
             .get("name")
             .and_then(|v| v.as_str())
             .unwrap_or("Ciudad");
         let zone = city.get("zone").and_then(|v| v.as_str()).unwrap_or("");
         let (tm, tag) = world_clock_time(zone, f24, sec);
-        let y = inner.top + 22.0 + (i as f32) * 34.0;
+        let y = inner.top + 22.0 * dpi + (i as f32) * row_step;
+        if y + 26.0 * dpi > inner.bottom {
+            break;
+        }
         draw_text(
             ctx,
             gfx,
             brush,
             name,
-            12.0,
+            12.0 * dpi * font_scale,
             true,
             0,
             false,
             D2D_RECT_F {
                 left: inner.left,
                 top: y,
-                right: inner.right - 92.0,
-                bottom: y + 18.0,
+                right: inner.right - 96.0 * dpi,
+                bottom: y + 18.0 * dpi,
             },
             (241, 245, 249, 240),
         );
@@ -967,15 +2408,15 @@ fn draw_world_clock_widget(
             gfx,
             brush,
             &tag,
-            9.5,
+            9.5 * dpi * font_scale.min(1.25),
             false,
             0,
             false,
             D2D_RECT_F {
                 left: inner.left,
-                top: y + 16.0,
-                right: inner.right - 92.0,
-                bottom: y + 30.0,
+                top: y + 16.0 * dpi,
+                right: inner.right - 96.0 * dpi,
+                bottom: y + 30.0 * dpi,
             },
             (148, 163, 184, 200),
         );
@@ -984,25 +2425,26 @@ fn draw_world_clock_widget(
             gfx,
             brush,
             &tm,
-            14.5,
+            14.5 * dpi * font_scale,
             true,
             2,
             false,
             D2D_RECT_F {
-                left: inner.right - 96.0,
-                top: y + 2.0,
+                left: inner.right - 104.0 * dpi,
+                top: y + 2.0 * dpi,
                 right: inner.right,
-                bottom: y + 28.0,
+                bottom: y + 28.0 * dpi,
             },
             (96, 165, 250, 245),
         );
     }
 }
 
-fn stopwatch_button_rects(inner: D2D_RECT_F) -> (D2D_RECT_F, D2D_RECT_F, D2D_RECT_F) {
-    let bw = ((inner.right - inner.left) - 16.0) / 3.0;
-    let top = inner.bottom - 32.0;
-    let bot = inner.bottom - 2.0;
+fn stopwatch_button_rects(inner: D2D_RECT_F, dpi: f32) -> (D2D_RECT_F, D2D_RECT_F, D2D_RECT_F) {
+    let gap = 8.0 * dpi;
+    let bw = ((inner.right - inner.left) - gap * 2.0) / 3.0;
+    let top = inner.bottom - 32.0 * dpi;
+    let bot = inner.bottom - 2.0 * dpi;
     (
         D2D_RECT_F {
             left: inner.left,
@@ -1011,13 +2453,13 @@ fn stopwatch_button_rects(inner: D2D_RECT_F) -> (D2D_RECT_F, D2D_RECT_F, D2D_REC
             bottom: bot,
         },
         D2D_RECT_F {
-            left: inner.left + bw + 8.0,
+            left: inner.left + bw + gap,
             top,
-            right: inner.left + bw * 2.0 + 8.0,
+            right: inner.left + bw * 2.0 + gap,
             bottom: bot,
         },
         D2D_RECT_F {
-            left: inner.left + bw * 2.0 + 16.0,
+            left: inner.left + bw * 2.0 + gap * 2.0,
             top,
             right: inner.right,
             bottom: bot,
@@ -1031,21 +2473,23 @@ fn draw_stopwatch_widget(
     brush: &ID2D1SolidColorBrush,
     runtime: &SharedWidgetRuntime,
     inner: D2D_RECT_F,
+    dpi: f32,
+    font_scale: f32,
 ) {
     draw_text(
         ctx,
         gfx,
         brush,
         "CRONÓMETRO",
-        10.0,
+        10.0 * dpi,
         true,
         0,
         false,
         D2D_RECT_F {
             left: inner.left,
             top: inner.top,
-            right: inner.right,
-            bottom: inner.top + 16.0,
+            right: inner.right - 22.0 * dpi,
+            bottom: inner.top + 16.0 * dpi,
         },
         (148, 163, 184, 220),
     );
@@ -1055,15 +2499,15 @@ fn draw_stopwatch_widget(
         gfx,
         brush,
         &disp,
-        28.0,
+        28.0 * dpi * font_scale,
         true,
         1,
         false,
         D2D_RECT_F {
             left: inner.left,
-            top: inner.top + 18.0,
+            top: inner.top + 18.0 * dpi,
             right: inner.right,
-            bottom: inner.top + 56.0,
+            bottom: inner.top + 58.0 * dpi,
         },
         (248, 250, 252, 250),
     );
@@ -1077,21 +2521,21 @@ fn draw_stopwatch_widget(
                 runtime.sw_laps.len(),
                 format_stopwatch_ms(*last_lap)
             ),
-            10.5,
+            10.5 * dpi,
             false,
             1,
             false,
             D2D_RECT_F {
                 left: inner.left,
-                top: inner.top + 54.0,
+                top: inner.top + 56.0 * dpi,
                 right: inner.right,
-                bottom: inner.top + 72.0,
+                bottom: inner.top + 74.0 * dpi,
             },
             (148, 163, 184, 220),
         );
     }
 
-    let (b1, b2, b3) = stopwatch_button_rects(inner);
+    let (b1, b2, b3) = stopwatch_button_rects(inner, dpi);
     let btns = [
         (
             b1,
@@ -1115,8 +2559,8 @@ fn draw_stopwatch_widget(
             ctx.FillRoundedRectangle(
                 &D2D1_ROUNDED_RECT {
                     rect: r,
-                    radiusX: 8.0,
-                    radiusY: 8.0,
+                    radiusX: 8.0 * dpi,
+                    radiusY: 8.0 * dpi,
                 },
                 brush,
             );
@@ -1126,7 +2570,7 @@ fn draw_stopwatch_widget(
             gfx,
             brush,
             lbl,
-            11.0,
+            11.0 * dpi,
             true,
             1,
             false,
@@ -1142,21 +2586,23 @@ fn draw_weather_widget(
     brush: &ID2D1SolidColorBrush,
     wobj: Option<&Value>,
     inner: D2D_RECT_F,
+    dpi: f32,
+    font_scale: f32,
 ) {
     draw_text(
         ctx,
         gfx,
         brush,
         "CLIMA",
-        10.0,
+        10.0 * dpi,
         true,
         0,
         false,
         D2D_RECT_F {
             left: inner.left,
             top: inner.top,
-            right: inner.right,
-            bottom: inner.top + 18.0,
+            right: inner.right - 22.0 * dpi,
+            bottom: inner.top + 18.0 * dpi,
         },
         (148, 163, 184, 220),
     );
@@ -1187,15 +2633,15 @@ fn draw_weather_widget(
         gfx,
         brush,
         active_loc,
-        14.0,
+        14.0 * dpi * font_scale,
         true,
         0,
         false,
         D2D_RECT_F {
             left: inner.left,
-            top: inner.top + 22.0,
+            top: inner.top + 22.0 * dpi,
             right: inner.right,
-            bottom: inner.top + 46.0,
+            bottom: inner.top + 46.0 * dpi,
         },
         (248, 250, 252, 245),
     );
@@ -1204,18 +2650,104 @@ fn draw_weather_widget(
         gfx,
         brush,
         &format!("☀  --{unit_sym}  (Haz clic para abrir Clima)"),
-        11.5,
+        11.5 * dpi * font_scale,
         false,
         0,
         true,
         D2D_RECT_F {
             left: inner.left,
-            top: inner.top + 50.0,
+            top: inner.top + 50.0 * dpi,
             right: inner.right,
             bottom: inner.bottom,
         },
         (148, 163, 184, 220),
     );
+}
+
+#[derive(Clone)]
+struct TodoNotebookTab {
+    id: String,
+    name: String,
+    color_rgb: (u8, u8, u8),
+}
+
+fn todo_notebooks_list(cfg: &Config) -> Vec<TodoNotebookTab> {
+    let mut out = Vec::new();
+    let Some(nbs) = cfg
+        .raw_data()
+        .pointer("/widgets/todo_list/notebooks")
+        .and_then(|v| v.as_array())
+    else {
+        return out;
+    };
+    for nb in nbs {
+        let id = nb
+            .get("id")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .trim()
+            .to_string();
+        let name = nb
+            .get("name")
+            .and_then(|v| v.as_str())
+            .unwrap_or("General")
+            .trim()
+            .to_string();
+        let color_hex = nb
+            .get("color")
+            .and_then(|v| v.as_str())
+            .unwrap_or("#60a5fa");
+        if !id.is_empty() {
+            out.push(TodoNotebookTab {
+                id,
+                name,
+                color_rgb: parse_hex_rgb(color_hex),
+            });
+        }
+    }
+    out
+}
+
+fn todo_notebook_rects(
+    cfg: &Config,
+    inner: D2D_RECT_F,
+    dpi: f32,
+) -> (Vec<(TodoNotebookTab, D2D_RECT_F)>, Option<D2D_RECT_F>, f32) {
+    let nbs = todo_notebooks_list(cfg);
+    if nbs.is_empty() {
+        return (Vec::new(), None, inner.top + 24.0 * dpi);
+    }
+    let y1 = inner.top + 24.0 * dpi;
+    let h = 22.0 * dpi;
+    let gap = 5.0 * dpi;
+    let plus_w = 24.0 * dpi;
+    let max_x = inner.right - plus_w - gap;
+    let mut x = inner.left;
+    let mut pills = Vec::new();
+    for nb in nbs {
+        let w = ((nb.name.chars().count() as f32) * 6.8 * dpi + 16.0 * dpi)
+            .clamp(48.0 * dpi, 128.0 * dpi);
+        if x + w > max_x && !pills.is_empty() {
+            break;
+        }
+        pills.push((
+            nb,
+            D2D_RECT_F {
+                left: x,
+                top: y1,
+                right: (x + w).min(max_x),
+                bottom: y1 + h,
+            },
+        ));
+        x += w + gap;
+    }
+    let plus_rect = D2D_RECT_F {
+        left: x.min(inner.right - plus_w),
+        top: y1,
+        right: (x.min(inner.right - plus_w)) + plus_w,
+        bottom: y1 + h,
+    };
+    (pills, Some(plus_rect), y1 + h + 6.0 * dpi)
 }
 
 fn todo_filtered_indices(cfg: &Config) -> Vec<usize> {
@@ -1256,15 +2788,48 @@ fn todo_filtered_indices(cfg: &Config) -> Vec<usize> {
         .collect()
 }
 
-fn todo_input_rect(inner: D2D_RECT_F) -> D2D_RECT_F {
-    D2D_RECT_F {
+fn todo_input_and_tag_rects(cfg: &Config, inner: D2D_RECT_F, dpi: f32) -> (D2D_RECT_F, D2D_RECT_F) {
+    let (_, _, top) = todo_notebook_rects(cfg, inner, dpi);
+    let tag_w = 68.0 * dpi;
+    let gap = 6.0 * dpi;
+    let h = 28.0 * dpi;
+    let inp = D2D_RECT_F {
         left: inner.left,
-        top: inner.top + 24.0,
+        top,
+        right: (inner.right - tag_w - gap).max(inner.left + 80.0 * dpi),
+        bottom: top + h,
+    };
+    let tag = D2D_RECT_F {
+        left: inp.right + gap,
+        top,
         right: inner.right,
-        bottom: inner.top + 52.0,
-    }
+        bottom: top + h,
+    };
+    (inp, tag)
 }
 
+fn todo_header_action_rects(inner: D2D_RECT_F, dpi: f32) -> (D2D_RECT_F, D2D_RECT_F) {
+    let right_margin = 24.0 * dpi;
+    let toggle = D2D_RECT_F {
+        left: inner.right - right_margin - 84.0 * dpi,
+        top: inner.top,
+        right: inner.right - right_margin,
+        bottom: inner.top + 20.0 * dpi,
+    };
+    let clear = D2D_RECT_F {
+        left: toggle.left - 56.0 * dpi,
+        top: inner.top,
+        right: toggle.left - 4.0 * dpi,
+        bottom: inner.top + 20.0 * dpi,
+    };
+    (clear, toggle)
+}
+
+fn todo_row_height(dpi: f32, item_spacing: f32) -> f32 {
+    (30.0 * item_spacing).clamp(24.0, 48.0) * dpi
+}
+
+#[allow(clippy::too_many_arguments)]
 fn draw_todo_widget(
     ctx: &ID2D1DeviceContext,
     gfx: &GfxContext,
@@ -1272,40 +2837,65 @@ fn draw_todo_widget(
     cfg: &Config,
     runtime: &SharedWidgetRuntime,
     inner: D2D_RECT_F,
+    dpi: f32,
+    font_scale: f32,
+    item_spacing: f32,
 ) {
     let indices = todo_filtered_indices(cfg);
-    let show_completed = cfg
+    let todo_obj = cfg
         .raw_data()
         .get("widgets")
-        .and_then(|w| w.get("todo_list"))
+        .and_then(|w| w.get("todo_list"));
+    let show_completed = todo_obj
         .and_then(|o| o.get("show_completed"))
         .and_then(|v| v.as_bool())
         .unwrap_or(false);
+    let active_nb = todo_obj
+        .and_then(|o| o.get("active_notebook_id"))
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .trim();
+    let tasks = todo_obj
+        .and_then(|o| o.get("tasks"))
+        .and_then(|v| v.as_array())
+        .map(Vec::as_slice)
+        .unwrap_or(&[]);
+    let has_done = tasks
+        .iter()
+        .any(|t| t.get("done").and_then(|v| v.as_bool()).unwrap_or(false));
 
+    let (clear_r, toggle_r) = todo_header_action_rects(inner, dpi);
     draw_text(
         ctx,
         gfx,
         brush,
         &format!("TAREAS ({})", indices.len()),
-        10.5,
+        10.5 * dpi,
         true,
         0,
         false,
         D2D_RECT_F {
             left: inner.left,
             top: inner.top,
-            right: inner.right - 90.0,
-            bottom: inner.top + 20.0,
+            right: clear_r.left - 4.0 * dpi,
+            bottom: inner.top + 20.0 * dpi,
         },
         (148, 163, 184, 225),
     );
-
-    let toggle_rect = D2D_RECT_F {
-        left: inner.right - 92.0,
-        top: inner.top,
-        right: inner.right,
-        bottom: inner.top + 20.0,
-    };
+    if has_done {
+        draw_text(
+            ctx,
+            gfx,
+            brush,
+            "Limpiar",
+            9.5 * dpi,
+            false,
+            2,
+            false,
+            clear_r,
+            (248, 113, 113, 225),
+        );
+    }
     draw_text(
         ctx,
         gfx,
@@ -1315,16 +2905,73 @@ fn draw_todo_widget(
         } else {
             "Ver hechas"
         },
-        9.5,
+        9.5 * dpi,
         false,
         2,
         false,
-        toggle_rect,
+        toggle_r,
         (96, 165, 250, 230),
     );
 
-    // Campo rápido "+ Nueva tarea..."
-    let inp_r = todo_input_rect(inner);
+    // Barra de cuadernos (notebooks) + botón '+'
+    let (nb_pills, plus_opt, _) = todo_notebook_rects(cfg, inner, dpi);
+    for (nb, r) in &nb_pills {
+        let is_active = nb.id == active_nb
+            || (active_nb.is_empty()
+                && nb_pills.first().map(|x| x.0.id.as_str()) == Some(nb.id.as_str()));
+        let (cr, cg, cb) = nb.color_rgb;
+        set_rgba(brush, cr, cg, cb, if is_active { 185 } else { 42 });
+        unsafe {
+            ctx.FillRoundedRectangle(
+                &D2D1_ROUNDED_RECT {
+                    rect: *r,
+                    radiusX: 10.0 * dpi,
+                    radiusY: 10.0 * dpi,
+                },
+                brush,
+            );
+        }
+        draw_text(
+            ctx,
+            gfx,
+            brush,
+            &nb.name,
+            9.5 * dpi,
+            is_active,
+            1,
+            false,
+            *r,
+            (248, 250, 252, if is_active { 255 } else { 205 }),
+        );
+    }
+    if let Some(pr) = plus_opt {
+        set_rgba(brush, 255, 255, 255, 24);
+        unsafe {
+            ctx.FillRoundedRectangle(
+                &D2D1_ROUNDED_RECT {
+                    rect: pr,
+                    radiusX: 10.0 * dpi,
+                    radiusY: 10.0 * dpi,
+                },
+                brush,
+            );
+        }
+        draw_text(
+            ctx,
+            gfx,
+            brush,
+            "+",
+            11.0 * dpi,
+            true,
+            1,
+            false,
+            pr,
+            (226, 232, 240, 225),
+        );
+    }
+
+    // Campo rápido "+ Nueva tarea..." + selector de etiqueta de prioridad
+    let (inp_r, tag_r) = todo_input_and_tag_rects(cfg, inner, dpi);
     set_rgba(
         brush,
         255,
@@ -1336,8 +2983,8 @@ fn draw_todo_widget(
         ctx.FillRoundedRectangle(
             &D2D1_ROUNDED_RECT {
                 rect: inp_r,
-                radiusX: 8.0,
-                radiusY: 8.0,
+                radiusX: 8.0 * dpi,
+                radiusY: 8.0 * dpi,
             },
             brush,
         );
@@ -1348,18 +2995,18 @@ fn draw_todo_widget(
             ctx.DrawRoundedRectangle(
                 &D2D1_ROUNDED_RECT {
                     rect: inp_r,
-                    radiusX: 8.0,
-                    radiusY: 8.0,
+                    radiusX: 8.0 * dpi,
+                    radiusY: 8.0 * dpi,
                 },
                 brush,
-                1.0,
+                1.0 * dpi,
                 None,
             );
         }
     }
     let inp_text = if runtime.todo_input.is_empty() {
         if runtime.todo_input_active {
-            "Escribe tarea y pulsa Enter|"
+            "Escribe y pulsa Enter|"
         } else {
             "+ Nueva tarea..."
         }
@@ -1371,14 +3018,14 @@ fn draw_todo_widget(
         gfx,
         brush,
         inp_text,
-        11.0,
+        11.0 * dpi * font_scale.min(1.25),
         false,
         0,
         false,
         D2D_RECT_F {
-            left: inp_r.left + 8.0,
+            left: inp_r.left + 8.0 * dpi,
             top: inp_r.top,
-            right: inp_r.right - 8.0,
+            right: inp_r.right - 8.0 * dpi,
             bottom: inp_r.bottom,
         },
         if runtime.todo_input.is_empty() {
@@ -1388,20 +3035,37 @@ fn draw_todo_widget(
         },
     );
 
-    let tasks = cfg
-        .raw_data()
-        .get("widgets")
-        .and_then(|w| w.get("todo_list"))
-        .and_then(|o| o.get("tasks"))
-        .and_then(|v| v.as_array())
-        .map(Vec::as_slice)
-        .unwrap_or(&[]);
+    let (_, tag_lbl, (tr, tg, tb)) = PRIORITY_TAGS[runtime.todo_tag_idx % PRIORITY_TAGS.len()];
+    set_rgba(brush, tr, tg, tb, 175);
+    unsafe {
+        ctx.FillRoundedRectangle(
+            &D2D1_ROUNDED_RECT {
+                rect: tag_r,
+                radiusX: 8.0 * dpi,
+                radiusY: 8.0 * dpi,
+            },
+            brush,
+        );
+    }
+    draw_text(
+        ctx,
+        gfx,
+        brush,
+        tag_lbl,
+        9.5 * dpi,
+        true,
+        1,
+        false,
+        tag_r,
+        (255, 255, 255, 250),
+    );
 
-    let list_top = inp_r.bottom + 8.0;
-    let row_h = 28.0;
+    let list_top = inp_r.bottom + 8.0 * dpi;
+    let row_h = todo_row_height(dpi, item_spacing);
+    let del_w = 20.0 * dpi;
     for (row_i, &task_idx) in indices.iter().skip(runtime.todo_scroll).enumerate() {
         let y1 = list_top + (row_i as f32) * row_h;
-        let y2 = y1 + row_h - 2.0;
+        let y2 = y1 + row_h - 2.0 * dpi;
         if y2 > inner.bottom {
             break;
         }
@@ -1410,11 +3074,19 @@ fn draw_todo_widget(
         };
         let text = task.get("text").and_then(|v| v.as_str()).unwrap_or("");
         let done = task.get("done").and_then(|v| v.as_bool()).unwrap_or(false);
+        let tag_color_hex = task
+            .get("tag_color")
+            .and_then(|v| v.as_str())
+            .unwrap_or("#3b82f6");
+        let (pr, pg, pb) = parse_hex_rgb(tag_color_hex);
+
+        let chk_sz = 15.0 * dpi;
+        let chk_top = y1 + (row_h - chk_sz) * 0.5;
         let chk = D2D_RECT_F {
-            left: inner.left + 2.0,
-            top: y1 + 5.0,
-            right: inner.left + 17.0,
-            bottom: y1 + 20.0,
+            left: inner.left + 2.0 * dpi,
+            top: chk_top,
+            right: inner.left + 2.0 * dpi + chk_sz,
+            bottom: chk_top + chk_sz,
         };
         if done {
             set_rgba(brush, 16, 185, 129, 220);
@@ -1422,8 +3094,8 @@ fn draw_todo_widget(
                 ctx.FillRoundedRectangle(
                     &D2D1_ROUNDED_RECT {
                         rect: chk,
-                        radiusX: 4.0,
-                        radiusY: 4.0,
+                        radiusX: 4.0 * dpi,
+                        radiusY: 4.0 * dpi,
                     },
                     brush,
                 );
@@ -1433,7 +3105,7 @@ fn draw_todo_widget(
                 gfx,
                 brush,
                 "✓",
-                10.0,
+                10.0 * dpi,
                 true,
                 1,
                 false,
@@ -1441,44 +3113,82 @@ fn draw_todo_widget(
                 (255, 255, 255, 250),
             );
         } else {
-            set_rgba(brush, 148, 163, 184, 190);
+            set_rgba(brush, pr, pg, pb, 215);
             unsafe {
                 ctx.DrawRoundedRectangle(
                     &D2D1_ROUNDED_RECT {
                         rect: chk,
-                        radiusX: 4.0,
-                        radiusY: 4.0,
+                        radiusX: 4.0 * dpi,
+                        radiusY: 4.0 * dpi,
                     },
                     brush,
-                    1.2,
+                    1.4 * dpi,
                     None,
                 );
             }
         }
+        // Punto de color de prioridad
+        let dot_r = 3.0 * dpi;
+        let dot_cx = chk.right + 7.0 * dpi;
+        let dot_cy = (y1 + y2) * 0.5;
+        set_rgba(brush, pr, pg, pb, if done { 110 } else { 230 });
+        unsafe {
+            ctx.FillEllipse(
+                &D2D1_ELLIPSE {
+                    point: Vector2 {
+                        x: dot_cx,
+                        y: dot_cy,
+                    },
+                    radiusX: dot_r,
+                    radiusY: dot_r,
+                },
+                brush,
+            );
+        }
+
         draw_text(
             ctx,
             gfx,
             brush,
             text,
-            11.0,
+            11.0 * dpi * font_scale,
             false,
             0,
             false,
             D2D_RECT_F {
-                left: chk.right + 8.0,
+                left: dot_cx + 7.0 * dpi,
                 top: y1,
-                right: inner.right,
+                right: inner.right - del_w - 4.0 * dpi,
                 bottom: y2,
             },
             if done {
                 (148, 163, 184, 170)
             } else {
-                (241, 245, 249, 240)
+                (241, 245, 249, 242)
             },
+        );
+        // Botón eliminar ×
+        draw_text(
+            ctx,
+            gfx,
+            brush,
+            "×",
+            12.5 * dpi,
+            false,
+            1,
+            false,
+            D2D_RECT_F {
+                left: inner.right - del_w,
+                top: y1,
+                right: inner.right,
+                bottom: y2,
+            },
+            (148, 163, 184, 175),
         );
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn draw_notes_widget(
     ctx: &ID2D1DeviceContext,
     gfx: &GfxContext,
@@ -1486,6 +3196,8 @@ fn draw_notes_widget(
     wobj: Option<&Value>,
     runtime: &SharedWidgetRuntime,
     inner: D2D_RECT_F,
+    dpi: f32,
+    font_scale: f32,
 ) {
     let copied = runtime
         .note_copied_until
@@ -1500,15 +3212,15 @@ fn draw_notes_widget(
         } else {
             "NOTAS RÁPIDAS"
         },
-        10.5,
+        10.5 * dpi,
         true,
         0,
         false,
         D2D_RECT_F {
             left: inner.left,
             top: inner.top,
-            right: inner.right,
-            bottom: inner.top + 18.0,
+            right: inner.right - 22.0 * dpi,
+            bottom: inner.top + 18.0 * dpi,
         },
         if copied {
             (52, 211, 153, 245)
@@ -1529,7 +3241,7 @@ fn draw_notes_widget(
             gfx,
             brush,
             "Sin notas guardadas.",
-            11.5,
+            11.5 * dpi,
             false,
             1,
             false,
@@ -1539,10 +3251,10 @@ fn draw_notes_widget(
         return;
     }
 
-    let row_h = 46.0;
-    for (i, n) in notes.iter().take(4).enumerate() {
-        let y1 = inner.top + 24.0 + (i as f32) * row_h;
-        let y2 = y1 + row_h - 6.0;
+    let row_h = 46.0 * dpi;
+    for (i, n) in notes.iter().take(6).enumerate() {
+        let y1 = inner.top + 24.0 * dpi + (i as f32) * row_h;
+        let y2 = y1 + row_h - 6.0 * dpi;
         if y2 > inner.bottom {
             break;
         }
@@ -1558,8 +3270,8 @@ fn draw_notes_widget(
                         right: inner.right,
                         bottom: y2,
                     },
-                    radiusX: 8.0,
-                    radiusY: 8.0,
+                    radiusX: 8.0 * dpi,
+                    radiusY: 8.0 * dpi,
                 },
                 brush,
             );
@@ -1569,15 +3281,15 @@ fn draw_notes_widget(
             gfx,
             brush,
             title,
-            11.0,
+            11.0 * dpi * font_scale,
             true,
             0,
             false,
             D2D_RECT_F {
-                left: inner.left + 8.0,
-                top: y1 + 2.0,
-                right: inner.right - 8.0,
-                bottom: y1 + 20.0,
+                left: inner.left + 8.0 * dpi,
+                top: y1 + 2.0 * dpi,
+                right: inner.right - 8.0 * dpi,
+                bottom: y1 + 20.0 * dpi,
             },
             (248, 250, 252, 240),
         );
@@ -1586,21 +3298,22 @@ fn draw_notes_widget(
             gfx,
             brush,
             content.lines().next().unwrap_or(""),
-            10.0,
+            10.0 * dpi * font_scale,
             false,
             0,
             false,
             D2D_RECT_F {
-                left: inner.left + 8.0,
-                top: y1 + 20.0,
-                right: inner.right - 8.0,
-                bottom: y2 - 2.0,
+                left: inner.left + 8.0 * dpi,
+                top: y1 + 20.0 * dpi,
+                right: inner.right - 8.0 * dpi,
+                bottom: y2 - 2.0 * dpi,
             },
             (148, 163, 184, 210),
         );
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn draw_quick_access_widget(
     ctx: &ID2D1DeviceContext,
     gfx: &GfxContext,
@@ -1608,6 +3321,7 @@ fn draw_quick_access_widget(
     wobj: Option<&Value>,
     runtime: &mut SharedWidgetRuntime,
     inner: D2D_RECT_F,
+    dpi: f32,
     log: &mut dyn FnMut(&str),
 ) {
     draw_text(
@@ -1615,15 +3329,15 @@ fn draw_quick_access_widget(
         gfx,
         brush,
         "ACCESO RÁPIDO",
-        10.0,
+        10.0 * dpi,
         true,
         0,
         false,
         D2D_RECT_F {
             left: inner.left,
             top: inner.top,
-            right: inner.right,
-            bottom: inner.top + 18.0,
+            right: inner.right - 22.0 * dpi,
+            bottom: inner.top + 18.0 * dpi,
         },
         (148, 163, 184, 220),
     );
@@ -1634,22 +3348,26 @@ fn draw_quick_access_widget(
         .unwrap_or(&[]);
     let cols = 4usize;
     let cw = (inner.right - inner.left) / (cols as f32);
+    let icon_sz = 32.0 * dpi;
+    let row_h = 58.0 * dpi;
     for (i, it) in items.iter().take(12).enumerate() {
         let col = i % cols;
         let row = i / cols;
         let x1 = inner.left + (col as f32) * cw;
-        let y1 = inner.top + 22.0 + (row as f32) * 58.0;
+        let y1 = inner.top + 22.0 * dpi + (row as f32) * row_h;
         let name = it.get("name").and_then(|v| v.as_str()).unwrap_or("App");
         let target = it.get("target").and_then(|v| v.as_str()).unwrap_or("");
         let args = it.get("args").and_then(|v| v.as_str()).unwrap_or("");
         let icon_p = it.get("icon_path").and_then(|v| v.as_str()).unwrap_or("");
         let icon_r = D2D_RECT_F {
-            left: x1 + (cw - 32.0) * 0.5,
-            top: y1 + 2.0,
-            right: x1 + (cw + 32.0) * 0.5,
-            bottom: y1 + 34.0,
+            left: x1 + (cw - icon_sz) * 0.5,
+            top: y1 + 2.0 * dpi,
+            right: x1 + (cw + icon_sz) * 0.5,
+            bottom: y1 + 2.0 * dpi + icon_sz,
         };
-        if let Some(bmp) = runtime.get_or_load_icon(gfx, target, args, icon_p, 64, log) {
+        if let Some(bmp) =
+            runtime.get_or_load_icon(gfx, target, args, icon_p, (64.0 * dpi) as u32, log)
+        {
             unsafe {
                 ctx.DrawBitmap(
                     &bmp,
@@ -1666,8 +3384,8 @@ fn draw_quick_access_widget(
                 ctx.FillRoundedRectangle(
                     &D2D1_ROUNDED_RECT {
                         rect: icon_r,
-                        radiusX: 8.0,
-                        radiusY: 8.0,
+                        radiusX: 8.0 * dpi,
+                        radiusY: 8.0 * dpi,
                     },
                     brush,
                 );
@@ -1678,15 +3396,15 @@ fn draw_quick_access_widget(
             gfx,
             brush,
             name,
-            9.5,
+            9.5 * dpi,
             false,
             1,
             false,
             D2D_RECT_F {
-                left: x1 + 2.0,
-                top: y1 + 36.0,
-                right: x1 + cw - 2.0,
-                bottom: y1 + 54.0,
+                left: x1 + 2.0 * dpi,
+                top: icon_r.bottom + 2.0 * dpi,
+                right: x1 + cw - 2.0 * dpi,
+                bottom: y1 + row_h - 2.0 * dpi,
             },
             (226, 232, 240, 235),
         );
@@ -1699,21 +3417,22 @@ fn draw_pwa_widget(
     brush: &ID2D1SolidColorBrush,
     wobj: Option<&Value>,
     inner: D2D_RECT_F,
+    dpi: f32,
 ) {
     draw_text(
         ctx,
         gfx,
         brush,
         "WEB APPS (PWA)",
-        10.0,
+        10.0 * dpi,
         true,
         0,
         false,
         D2D_RECT_F {
             left: inner.left,
             top: inner.top,
-            right: inner.right,
-            bottom: inner.top + 18.0,
+            right: inner.right - 22.0 * dpi,
+            bottom: inner.top + 18.0 * dpi,
         },
         (148, 163, 184, 220),
     );
@@ -1724,6 +3443,7 @@ fn draw_pwa_widget(
         .unwrap_or(&[]);
     let cols = 3usize;
     let cw = (inner.right - inner.left) / (cols as f32);
+    let row_h = 54.0 * dpi;
     let palette = [
         (16, 185, 129),
         (59, 130, 246),
@@ -1734,13 +3454,13 @@ fn draw_pwa_widget(
         let col = i % cols;
         let row = i / cols;
         let x1 = inner.left + (col as f32) * cw;
-        let y1 = inner.top + 22.0 + (row as f32) * 54.0;
+        let y1 = inner.top + 22.0 * dpi + (row as f32) * row_h;
         let name = app.get("name").and_then(|v| v.as_str()).unwrap_or("Web");
         let tile = D2D_RECT_F {
-            left: x1 + 4.0,
-            top: y1 + 2.0,
-            right: x1 + cw - 4.0,
-            bottom: y1 + 48.0,
+            left: x1 + 4.0 * dpi,
+            top: y1 + 2.0 * dpi,
+            right: x1 + cw - 4.0 * dpi,
+            bottom: y1 + row_h - 6.0 * dpi,
         };
         let c = palette[i % palette.len()];
         set_rgba(brush, c.0, c.1, c.2, 165);
@@ -1748,8 +3468,8 @@ fn draw_pwa_widget(
             ctx.FillRoundedRectangle(
                 &D2D1_ROUNDED_RECT {
                     rect: tile,
-                    radiusX: 10.0,
-                    radiusY: 10.0,
+                    radiusX: 10.0 * dpi,
+                    radiusY: 10.0 * dpi,
                 },
                 brush,
             );
@@ -1759,7 +3479,7 @@ fn draw_pwa_widget(
             gfx,
             brush,
             name,
-            10.5,
+            10.5 * dpi,
             true,
             1,
             false,
@@ -1769,6 +3489,7 @@ fn draw_pwa_widget(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn draw_minidock_widget(
     ctx: &ID2D1DeviceContext,
     gfx: &GfxContext,
@@ -1776,6 +3497,7 @@ fn draw_minidock_widget(
     cfg: &Config,
     runtime: &mut SharedWidgetRuntime,
     inner: D2D_RECT_F,
+    dpi: f32,
     log: &mut dyn FnMut(&str),
 ) {
     let items: Vec<&Value> = cfg
@@ -1790,11 +3512,11 @@ fn draw_minidock_widget(
         })
         .unwrap_or_default();
     let count = items.len().max(1) as f32;
-    let slot = ((inner.right - inner.left) / count).clamp(28.0, 44.0);
+    let slot = ((inner.right - inner.left) / count).clamp(28.0 * dpi, 46.0 * dpi);
     let total = slot * (items.len() as f32);
     let ox = inner.left + ((inner.right - inner.left) - total) * 0.5;
     let cy = (inner.top + inner.bottom) * 0.5;
-    let isz = (slot - 8.0).clamp(24.0, 38.0);
+    let isz = (slot - 8.0 * dpi).clamp(24.0 * dpi, 40.0 * dpi);
     for (i, it) in items.iter().enumerate() {
         let r = D2D_RECT_F {
             left: ox + (i as f32) * slot + (slot - isz) * 0.5,
@@ -1805,7 +3527,9 @@ fn draw_minidock_widget(
         let target = it.get("target").and_then(|v| v.as_str()).unwrap_or("");
         let args = it.get("args").and_then(|v| v.as_str()).unwrap_or("");
         let icon_p = it.get("icon_path").and_then(|v| v.as_str()).unwrap_or("");
-        if let Some(bmp) = runtime.get_or_load_icon(gfx, target, args, icon_p, 64, log) {
+        if let Some(bmp) =
+            runtime.get_or_load_icon(gfx, target, args, icon_p, (64.0 * dpi) as u32, log)
+        {
             unsafe {
                 ctx.DrawBitmap(
                     &bmp,
@@ -1844,16 +3568,28 @@ pub fn handle_widget_click(
     dock_hwnd: HWND,
     log: &mut dyn FnMut(&str),
 ) -> WidgetClickOutcome {
+    let dpi = system_dpi_scale();
+    let pad = 12.0 * dpi;
     let inner = D2D_RECT_F {
-        left: rect.left + 12.0,
-        top: rect.top + 12.0,
-        right: rect.right - 12.0,
-        bottom: rect.bottom - 12.0,
+        left: rect.left + pad,
+        top: rect.top + pad,
+        right: rect.right - pad,
+        bottom: rect.bottom - pad,
     };
 
     match id {
+        "battery" => {
+            let _ = shell_exec(
+                "open",
+                "ms-settings:powersleep",
+                "",
+                "Energía y batería",
+                log,
+            );
+            return WidgetClickOutcome::None;
+        }
         "stopwatch" => {
-            let (b1, b2, b3) = stopwatch_button_rects(inner);
+            let (b1, b2, b3) = stopwatch_button_rects(inner, dpi);
             if pt_in(px, py, b1) {
                 if runtime.sw_running {
                     runtime.sw_acc_ms = runtime.current_stopwatch_ms();
@@ -1879,13 +3615,20 @@ pub fn handle_widget_click(
             }
         }
         "todo_list" => {
-            let toggle_rect = D2D_RECT_F {
-                left: inner.right - 92.0,
-                top: inner.top,
-                right: inner.right,
-                bottom: inner.top + 20.0,
-            };
-            if pt_in(px, py, toggle_rect) {
+            let (clear_r, toggle_r) = todo_header_action_rects(inner, dpi);
+            if pt_in(px, py, clear_r) {
+                runtime.todo_input_active = false;
+                let active_nb = cfg
+                    .raw_data()
+                    .pointer("/widgets/todo_list/active_notebook_id")
+                    .and_then(|v| v.as_str());
+                if todo_store::clear_completed(config_path, active_nb).is_ok() {
+                    post_reload(dock_hwnd);
+                    return WidgetClickOutcome::ReloadConfig;
+                }
+                return WidgetClickOutcome::None;
+            }
+            if pt_in(px, py, toggle_r) {
                 runtime.todo_input_active = false;
                 let cur = cfg
                     .raw_data()
@@ -1906,17 +3649,76 @@ pub fn handle_widget_click(
                 return WidgetClickOutcome::None;
             }
 
-            let inp_r = todo_input_rect(inner);
+            // Click en pestañas de cuadernos o botón '+'
+            let (nb_pills, plus_opt, _) = todo_notebook_rects(cfg, inner, dpi);
+            for (nb, r) in &nb_pills {
+                if pt_in(px, py, *r) {
+                    runtime.todo_input_active = false;
+                    runtime.todo_scroll = 0;
+                    let nb_name = nb.name.clone();
+                    if todo_store::manage_notebook(
+                        config_path,
+                        "select",
+                        &nb_name,
+                        None,
+                        None,
+                        true,
+                    )
+                    .is_ok()
+                    {
+                        post_reload(dock_hwnd);
+                        return WidgetClickOutcome::ReloadConfig;
+                    }
+                    return WidgetClickOutcome::None;
+                }
+            }
+            if let Some(pr) = plus_opt {
+                if pt_in(px, py, pr) {
+                    runtime.todo_input_active = false;
+                    let next_num = nb_pills.len() + 1;
+                    let colors = ["#60a5fa", "#a855f7", "#10b981", "#f59e0b", "#ec4899"];
+                    let col = colors[next_num % colors.len()];
+                    let new_name = format!("Lista {next_num}");
+                    if todo_store::manage_notebook(
+                        config_path,
+                        "create",
+                        &new_name,
+                        None,
+                        Some(col),
+                        true,
+                    )
+                    .is_ok()
+                    {
+                        post_reload(dock_hwnd);
+                        return WidgetClickOutcome::ReloadConfig;
+                    }
+                    return WidgetClickOutcome::None;
+                }
+            }
+
+            let (inp_r, tag_r) = todo_input_and_tag_rects(cfg, inner, dpi);
+            if pt_in(px, py, tag_r) {
+                runtime.todo_tag_idx = (runtime.todo_tag_idx + 1) % PRIORITY_TAGS.len();
+                return WidgetClickOutcome::Repaint;
+            }
             if pt_in(px, py, inp_r) {
                 runtime.todo_input_active = true;
                 return WidgetClickOutcome::FocusTyping;
             }
             runtime.todo_input_active = false;
 
+            let item_spacing = cfg
+                .raw_data()
+                .pointer("/widgets/todo_list/item_spacing")
+                .and_then(|v| v.as_f64())
+                .unwrap_or(1.0)
+                .clamp(0.55, 2.5) as f32;
+            let row_h = todo_row_height(dpi, item_spacing);
+            let del_w = 20.0 * dpi;
             let indices = todo_filtered_indices(cfg);
-            let list_top = inp_r.bottom + 8.0;
+            let list_top = inp_r.bottom + 8.0 * dpi;
             if py >= list_top && py <= inner.bottom {
-                let row_i = ((py - list_top) / 28.0).floor() as usize;
+                let row_i = ((py - list_top) / row_h).floor() as usize;
                 if let Some(&task_idx) = indices.get(runtime.todo_scroll + row_i) {
                     if let Some(task_obj) = cfg
                         .raw_data()
@@ -1931,12 +3733,23 @@ pub fn handle_widget_click(
                             .raw_data()
                             .pointer("/widgets/todo_list/active_notebook_id")
                             .and_then(|v| v.as_str());
-                        if !tid.is_empty()
-                            && todo_store::set_task_done(config_path, tid, !cur_done, active_nb)
-                                .is_ok()
-                        {
-                            post_reload(dock_hwnd);
-                            return WidgetClickOutcome::ReloadConfig;
+                        if !tid.is_empty() {
+                            if px >= inner.right - del_w {
+                                if todo_store::delete_task(config_path, tid, active_nb).is_ok() {
+                                    post_reload(dock_hwnd);
+                                    return WidgetClickOutcome::ReloadConfig;
+                                }
+                            } else if todo_store::set_task_done(
+                                config_path,
+                                tid,
+                                !cur_done,
+                                active_nb,
+                            )
+                            .is_ok()
+                            {
+                                post_reload(dock_hwnd);
+                                return WidgetClickOutcome::ReloadConfig;
+                            }
                         }
                     }
                 }
@@ -1952,8 +3765,8 @@ pub fn handle_widget_click(
                 .and_then(|v| v.as_array())
                 .map(Vec::as_slice)
                 .unwrap_or(&[]);
-            if py >= inner.top + 24.0 {
-                let row_i = ((py - (inner.top + 24.0)) / 46.0).floor() as usize;
+            if py >= inner.top + 24.0 * dpi {
+                let row_i = ((py - (inner.top + 24.0 * dpi)) / (46.0 * dpi)).floor() as usize;
                 if let Some(n) = notes.get(row_i) {
                     let content = n.get("content").and_then(|v| v.as_str()).unwrap_or("");
                     if !content.is_empty() && copy_text_to_clipboard(content) {
@@ -1975,9 +3788,9 @@ pub fn handle_widget_click(
                 .unwrap_or(&[]);
             let cols = 4usize;
             let cw = (inner.right - inner.left) / (cols as f32);
-            if py >= inner.top + 22.0 {
+            if py >= inner.top + 22.0 * dpi {
                 let col = ((px - inner.left) / cw).floor() as isize;
-                let row = ((py - (inner.top + 22.0)) / 58.0).floor() as isize;
+                let row = ((py - (inner.top + 22.0 * dpi)) / (58.0 * dpi)).floor() as isize;
                 if col >= 0 && col < cols as isize && row >= 0 {
                     let idx = (row as usize) * cols + (col as usize);
                     if let Some(it) = items.get(idx) {
@@ -2002,9 +3815,9 @@ pub fn handle_widget_click(
                 .unwrap_or(&[]);
             let cols = 3usize;
             let cw = (inner.right - inner.left) / (cols as f32);
-            if py >= inner.top + 22.0 {
+            if py >= inner.top + 22.0 * dpi {
                 let col = ((px - inner.left) / cw).floor() as isize;
-                let row = ((py - (inner.top + 22.0)) / 54.0).floor() as isize;
+                let row = ((py - (inner.top + 22.0 * dpi)) / (54.0 * dpi)).floor() as isize;
                 if col >= 0 && col < cols as isize && row >= 0 {
                     let idx = (row as usize) * cols + (col as usize);
                     if let Some(app) = apps.get(idx) {
@@ -2033,7 +3846,8 @@ pub fn handle_widget_click(
                 })
                 .unwrap_or_default();
             if !items.is_empty() {
-                let slot = ((inner.right - inner.left) / (items.len() as f32)).clamp(28.0, 44.0);
+                let slot = ((inner.right - inner.left) / (items.len() as f32))
+                    .clamp(28.0 * dpi, 46.0 * dpi);
                 let total = slot * (items.len() as f32);
                 let ox = inner.left + ((inner.right - inner.left) - total) * 0.5;
                 if px >= ox && px <= ox + total {
@@ -2055,6 +3869,26 @@ pub fn handle_widget_click(
         _ => {}
     }
     WidgetClickOutcome::None
+}
+
+pub fn handle_todo_wheel(
+    cfg: &Config,
+    delta_lines: i32,
+    runtime: &mut SharedWidgetRuntime,
+) -> bool {
+    let total = todo_filtered_indices(cfg).len();
+    let max_scroll = total.saturating_sub(2);
+    let next = if delta_lines < 0 {
+        (runtime.todo_scroll + (-delta_lines) as usize).min(max_scroll)
+    } else {
+        runtime.todo_scroll.saturating_sub(delta_lines as usize)
+    };
+    if next != runtime.todo_scroll {
+        runtime.todo_scroll = next;
+        true
+    } else {
+        false
+    }
 }
 
 pub fn handle_todo_typing(
@@ -2090,11 +3924,15 @@ pub fn handle_todo_typing(
                             .map(str::to_string)
                     })
                     .unwrap_or_else(|| "General".to_string());
+                let tag_id = PRIORITY_TAGS[runtime.todo_tag_idx % PRIORITY_TAGS.len()]
+                    .0
+                    .to_string();
                 let ok = todo_store::add_task(
                     config_path,
                     &AddTaskOpts {
                         text,
                         notebook: active_nb,
+                        tag: tag_id,
                         source: "widget".into(),
                         deduplicate: true,
                         ..Default::default()
@@ -2146,6 +3984,33 @@ impl DesktopWidgetsController {
 
     pub fn dismiss_all(&mut self) {
         self.windows.clear();
+    }
+
+    /// Eleva temporalmente los widgets fijados al escritorio justo debajo de la Dockbar
+    /// cuando ésta se revela (si `general.show_widgets_on_dock_hover == true`) y los devuelve
+    /// al fondo (`HWND_BOTTOM`) al ocultarse.
+    pub fn set_dock_lift(&mut self, active: bool, dock_hwnd: HWND) {
+        for win in self.windows.values() {
+            if !win.pinned_to_desktop || win.hwnd.0.is_null() {
+                continue;
+            }
+            let z = if active && !dock_hwnd.0.is_null() {
+                dock_hwnd
+            } else {
+                HWND_BOTTOM
+            };
+            unsafe {
+                let _ = SetWindowPos(
+                    win.hwnd,
+                    Some(z),
+                    0,
+                    0,
+                    0,
+                    0,
+                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+                );
+            }
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2244,6 +4109,14 @@ fn clamp_widget_pos(raw_x: i32, raw_y: i32, w: i32, h: i32, y_offset: i32) -> (i
     (x, y)
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ResizeEdge {
+    None,
+    Right,
+    Bottom,
+    BottomRight,
+}
+
 struct StandaloneWidgetWindow {
     hwnd: HWND,
     dock_hwnd: HWND,
@@ -2263,8 +4136,11 @@ struct StandaloneWidgetWindow {
     pinned_to_desktop: bool,
     y_offset: i32,
     dragging: bool,
+    resizing: ResizeEdge,
+    hover_edge: ResizeEdge,
     drag_start_cursor: POINT,
     drag_start_win: (i32, i32),
+    resize_start_size: (i32, i32),
     timer_ms: u32,
 }
 
@@ -2361,8 +4237,11 @@ impl StandaloneWidgetWindow {
             pinned_to_desktop,
             y_offset,
             dragging: false,
+            resizing: ResizeEdge::None,
+            hover_edge: ResizeEdge::None,
             drag_start_cursor: POINT::default(),
             drag_start_win: (x, y),
+            resize_start_size: (w, h),
             timer_ms: 0,
         });
         let ptr = (&mut *win as *mut Self) as isize;
@@ -2376,9 +4255,58 @@ impl StandaloneWidgetWindow {
             let _ = SetWindowPos(hwnd, Some(z), x, y, w, h, SWP_NOACTIVATE);
             let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
         }
+        win.apply_blur();
         win.refresh_timer();
         win.render(log);
         Ok(win)
+    }
+
+    fn apply_blur(&self) {
+        let dpi = system_dpi_scale();
+        let wobj = self
+            .cfg
+            .raw_data()
+            .get("widgets")
+            .and_then(|w| w.get(&self.id));
+        let style = wobj
+            .and_then(|o| o.get("widget_style"))
+            .and_then(|v| v.as_str())
+            .unwrap_or("cristal");
+        let op = wobj
+            .and_then(|o| o.get("opacity"))
+            .and_then(|v| v.as_f64())
+            .unwrap_or(0.88) as f32;
+        let spec = surface_style_spec(style, false);
+        let enable = spec.wants_blur && op > 0.02;
+        let rad = (spec.radius * dpi).round() as i32;
+        set_native_blur(self.hwnd, enable, Some((self.w, self.h, rad)));
+    }
+
+    fn is_minimized(&self) -> bool {
+        self.cfg
+            .raw_data()
+            .get("widgets")
+            .and_then(|w| w.get(&self.id))
+            .and_then(|o| o.get("minimized"))
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false)
+    }
+
+    fn hit_resize_edge(&self, x: f32, y: f32) -> ResizeEdge {
+        if self.locked || self.is_minimized() {
+            return ResizeEdge::None;
+        }
+        let m = 10.0 * system_dpi_scale();
+        let wf = self.w as f32;
+        let hf = self.h as f32;
+        let on_r = x >= wf - m && x <= wf;
+        let on_b = y >= hf - m && y <= hf;
+        match (on_r, on_b) {
+            (true, true) => ResizeEdge::BottomRight,
+            (true, false) => ResizeEdge::Right,
+            (false, true) => ResizeEdge::Bottom,
+            _ => ResizeEdge::None,
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2416,6 +4344,7 @@ impl StandaloneWidgetWindow {
         if size_changed {
             let _ = gfx.resize_surface(&self.surface, w as u32, h as u32);
         }
+        self.apply_blur();
         self.refresh_timer();
         self.render(log);
     }
@@ -2615,43 +4544,97 @@ unsafe extern "system" fn widget_wndproc(
             }
             windows::Win32::Foundation::LRESULT(0)
         }
+        WM_SETCURSOR => {
+            let cursor_id = match st.hover_edge {
+                ResizeEdge::Right => IDC_SIZEWE,
+                ResizeEdge::Bottom => IDC_SIZENS,
+                ResizeEdge::BottomRight => IDC_SIZENWSE,
+                ResizeEdge::None => IDC_ARROW,
+            };
+            if let Ok(cur) = unsafe { LoadCursorW(None, cursor_id) } {
+                unsafe {
+                    SetCursor(Some(cur));
+                }
+                return windows::Win32::Foundation::LRESULT(1);
+            }
+            unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+        }
+        WM_MOUSEWHEEL => {
+            if st.id == "todo_list" {
+                let delta = ((wparam.0 >> 16) as u16) as i16;
+                let lines = i32::from(delta) / 120;
+                if lines != 0 && unsafe { handle_todo_wheel(&st.cfg, lines, &mut *st.runtime) } {
+                    st.render(&mut noop);
+                }
+            }
+            windows::Win32::Foundation::LRESULT(0)
+        }
         WM_LBUTTONDOWN => {
             let x = (lparam.0 & 0xFFFF) as i16 as f32;
             let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as f32;
+            let dpi = system_dpi_scale();
             let rect = D2D_RECT_F {
                 left: 1.0,
                 top: 1.0,
                 right: (st.w as f32) - 1.0,
                 bottom: (st.h as f32) - 1.0,
             };
-            let outcome = unsafe {
-                handle_widget_click(
-                    &st.cfg,
-                    &st.config_path,
-                    &st.id,
-                    rect,
-                    x,
-                    y,
-                    &mut *st.runtime,
-                    st.dock_hwnd,
-                    &mut noop,
-                )
-            };
-            match outcome {
-                WidgetClickOutcome::FocusTyping => {
-                    unsafe {
-                        let _ = SetForegroundWindow(hwnd);
+            // Botón minimizar/restaurar en esquina superior derecha
+            if pt_in(x, y, minimize_btn_rect(rect, dpi)) {
+                let next_min = !st.is_minimized();
+                let id = st.id.clone();
+                if Config::mutate_file(&st.config_path, |root| {
+                    root["widgets"][&id]["minimized"] = json!(next_min);
+                    Ok(())
+                })
+                .is_ok()
+                {
+                    post_reload(st.dock_hwnd);
+                }
+                return windows::Win32::Foundation::LRESULT(0);
+            }
+            // Redimensionado por borde derecho / inferior / esquina SE
+            let edge = st.hit_resize_edge(x, y);
+            if edge != ResizeEdge::None {
+                let mut cur = POINT::default();
+                let _ = unsafe { GetCursorPos(&mut cur) };
+                st.resizing = edge;
+                st.drag_start_cursor = cur;
+                st.resize_start_size = (st.w, st.h);
+                return windows::Win32::Foundation::LRESULT(0);
+            }
+            if !st.is_minimized() {
+                let outcome = unsafe {
+                    handle_widget_click(
+                        &st.cfg,
+                        &st.config_path,
+                        &st.id,
+                        rect,
+                        x,
+                        y,
+                        &mut *st.runtime,
+                        st.dock_hwnd,
+                        &mut noop,
+                    )
+                };
+                match outcome {
+                    WidgetClickOutcome::FocusTyping => {
+                        unsafe {
+                            let _ = SetForegroundWindow(hwnd);
+                        }
+                        st.render(&mut noop);
+                        return windows::Win32::Foundation::LRESULT(0);
                     }
-                    st.render(&mut noop);
-                    return windows::Win32::Foundation::LRESULT(0);
+                    WidgetClickOutcome::Repaint => {
+                        st.refresh_timer();
+                        st.render(&mut noop);
+                        return windows::Win32::Foundation::LRESULT(0);
+                    }
+                    WidgetClickOutcome::ReloadConfig => {
+                        return windows::Win32::Foundation::LRESULT(0);
+                    }
+                    WidgetClickOutcome::None => {}
                 }
-                WidgetClickOutcome::Repaint => {
-                    st.refresh_timer();
-                    st.render(&mut noop);
-                    return windows::Win32::Foundation::LRESULT(0);
-                }
-                WidgetClickOutcome::ReloadConfig => return windows::Win32::Foundation::LRESULT(0),
-                WidgetClickOutcome::None => {}
             }
             if !st.locked {
                 let mut cur = POINT::default();
@@ -2663,7 +4646,38 @@ unsafe extern "system" fn widget_wndproc(
             windows::Win32::Foundation::LRESULT(0)
         }
         WM_MOUSEMOVE => {
-            if st.dragging {
+            if st.resizing != ResizeEdge::None {
+                let mut cur = POINT::default();
+                let _ = unsafe { GetCursorPos(&mut cur) };
+                let dx = cur.x - st.drag_start_cursor.x;
+                let dy = cur.y - st.drag_start_cursor.y;
+                let dpi = system_dpi_scale();
+                let min_w = (150.0 * dpi).round() as i32;
+                let min_h = (76.0 * dpi).round() as i32;
+                let nw = match st.resizing {
+                    ResizeEdge::Right | ResizeEdge::BottomRight => {
+                        (st.resize_start_size.0 + dx).clamp(min_w, 1200)
+                    }
+                    _ => st.w,
+                };
+                let nh = match st.resizing {
+                    ResizeEdge::Bottom | ResizeEdge::BottomRight => {
+                        (st.resize_start_size.1 + dy).clamp(min_h, 900)
+                    }
+                    _ => st.h,
+                };
+                if nw != st.w || nh != st.h {
+                    st.w = nw;
+                    st.h = nh;
+                    unsafe {
+                        let _ = SetWindowPos(hwnd, None, 0, 0, nw, nh, SWP_NOMOVE | SWP_NOACTIVATE);
+                        let gfx = &*st.gfx;
+                        let _ = gfx.resize_surface(&st.surface, nw as u32, nh as u32);
+                    }
+                    st.apply_blur();
+                    st.render(&mut noop);
+                }
+            } else if st.dragging {
                 let mut cur = POINT::default();
                 let _ = unsafe { GetCursorPos(&mut cur) };
                 let nx = st.drag_start_win.0 + (cur.x - st.drag_start_cursor.x);
@@ -2673,11 +4687,29 @@ unsafe extern "system" fn widget_wndproc(
                 unsafe {
                     let _ = SetWindowPos(hwnd, None, nx, ny, 0, 0, SWP_NOSIZE | SWP_NOACTIVATE);
                 }
+            } else {
+                let x = (lparam.0 & 0xFFFF) as i16 as f32;
+                let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as f32;
+                st.hover_edge = st.hit_resize_edge(x, y);
             }
             windows::Win32::Foundation::LRESULT(0)
         }
         WM_LBUTTONUP => {
-            if st.dragging {
+            if st.resizing != ResizeEdge::None {
+                st.resizing = ResizeEdge::None;
+                let id = st.id.clone();
+                let sw = st.w;
+                let sh = st.h;
+                if Config::mutate_file(&st.config_path, |root| {
+                    root["widgets"][&id]["custom_w"] = json!(sw);
+                    root["widgets"][&id]["custom_h"] = json!(sh);
+                    Ok(())
+                })
+                .is_ok()
+                {
+                    post_reload(st.dock_hwnd);
+                }
+            } else if st.dragging {
                 st.dragging = false;
                 let save_y = if st.y_offset >= 1500 {
                     st.y - st.y_offset

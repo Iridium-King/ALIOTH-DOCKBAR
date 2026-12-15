@@ -21,6 +21,7 @@ mod running_windows;
 mod settings_server;
 mod side_panels;
 mod spotlight;
+mod surface;
 mod wallpaper_layer;
 mod window;
 

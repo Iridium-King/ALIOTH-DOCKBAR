@@ -36,7 +36,7 @@ use windows::Win32::System::Com::{CoCreateInstance, CLSCTX_INPROC_SERVER};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetKeyState, SetFocus, TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT, VK_BACK, VK_CONTROL,
-    VK_DELETE, VK_ESCAPE, VK_RETURN, VK_V,
+    VK_DELETE, VK_DOWN, VK_ESCAPE, VK_LEFT, VK_RETURN, VK_RIGHT, VK_UP, VK_V,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, GetCursorPos, GetWindowLongPtrW, KillTimer,
@@ -146,17 +146,20 @@ impl LaunchpadController {
     ) {
         self.dismiss();
         self.active.store(true, Ordering::Release);
+        let dpi = crate::surface::system_dpi_scale();
         let all_apps = load_installed_apps(false);
         let categories = load_launchpad_categories(cfg);
         let opacity = cfg
             .get_f64("appearance", "launchpad_opacity", 0.88)
             .clamp(0.40, 1.0) as f32;
-        let icon_sz = cfg
+        let icon_sz = (cfg
             .get_i64("appearance", "launchpad_icon_size", 72)
-            .clamp(48, 110) as f32;
-        let label_sz = cfg
+            .clamp(48, 110) as f32)
+            * dpi;
+        let label_sz = (cfg
             .get_i64("appearance", "launchpad_label_size", 11)
-            .clamp(9, 18) as f32;
+            .clamp(9, 18) as f32)
+            * dpi;
         let label_rgb =
             parse_hex_rgb(cfg.get_str("appearance", "launchpad_label_color", "#f1f5f9"));
 
@@ -176,17 +179,35 @@ impl LaunchpadController {
         let mon_w = (mon.right - mon.left).max(800);
         let mon_h = (mon.bottom - mon.top).max(600);
 
+        let dock_pos = cfg
+            .get_str("general", "position", "bottom")
+            .trim()
+            .to_ascii_lowercase();
         let (x, y, w, h) = match mode {
             LaunchpadMode::Fullscreen => (mon.left, mon.top + y_offset, mon_w, mon_h),
             LaunchpadMode::Drawer => {
-                let dw = (mon_w - 80).clamp(640, 980);
-                let dh = (mon_h - 100).clamp(480, 700);
-                (
-                    mon.left + (mon_w - dw) / 2,
-                    mon.top + (mon_h - dh) / 2 + y_offset,
-                    dw,
-                    dh,
-                )
+                let dw = ((920.0 * dpi).round() as i32).min(mon_w - 80).max(520);
+                let dh = ((640.0 * dpi).round() as i32).min(mon_h - 100).max(420);
+                let margin = (108.0 * dpi).round() as i32;
+                let (dx, dy) = match dock_pos.as_str() {
+                    "top" => (
+                        mon.left + (mon_w - dw) / 2,
+                        (mon.top + margin).min(mon.bottom - dh - 16),
+                    ),
+                    "left" => (
+                        (mon.left + margin).min(mon.right - dw - 16),
+                        mon.top + (mon_h - dh) / 2,
+                    ),
+                    "right" => (
+                        (mon.right - dw - margin).max(mon.left + 16),
+                        mon.top + (mon_h - dh) / 2,
+                    ),
+                    _ => (
+                        mon.left + (mon_w - dw) / 2,
+                        (mon.bottom - dh - margin).max(mon.top + 16),
+                    ),
+                };
+                (dx, dy + y_offset, dw, dh)
             }
         };
 
@@ -199,6 +220,7 @@ impl LaunchpadController {
             y,
             w,
             h,
+            dpi,
             opacity,
             icon_sz,
             label_sz,
@@ -358,6 +380,7 @@ struct LaunchpadPopup {
     index_fmt: IDWriteTextFormat,
     width: i32,
     height: i32,
+    dpi: f32,
     opacity: f32,
     icon_sz: f32,
     label_sz: f32,
@@ -368,6 +391,7 @@ struct LaunchpadPopup {
     filtered: Vec<CatalogApp>,
     query: String,
     scroll_y: f32,
+    selected_card: Option<usize>,
     hovered_card: Option<usize>,
     hovered_chip: Option<usize>,
     hover_close: bool,
@@ -400,6 +424,7 @@ impl LaunchpadPopup {
         y: i32,
         width: i32,
         height: i32,
+        dpi: f32,
         opacity: f32,
         icon_sz: f32,
         label_sz: f32,
@@ -443,12 +468,16 @@ impl LaunchpadPopup {
         }
         .map_err(|e| format!("CreateSolidColorBrush(launchpad): {e}"))?;
         let stroke = gfx.create_round_stroke_style()?;
-        let search_fmt = gfx.create_text_format("Segoe UI", 15.0, false, false)?;
-        let chip_fmt = gfx.create_text_format("Segoe UI", 12.5, true, false)?;
+        let search_fmt = gfx.create_text_format("Segoe UI", 15.0 * dpi, false, false)?;
+        let chip_fmt = gfx.create_text_format("Segoe UI", 12.5 * dpi, true, false)?;
         let label_fmt = gfx.create_text_format("Segoe UI", label_sz, false, false)?;
-        let badge_fmt =
-            gfx.create_text_format("Segoe UI", (icon_sz * 0.42).clamp(18.0, 42.0), true, false)?;
-        let index_fmt = gfx.create_text_format("Segoe UI", 10.5, true, false)?;
+        let badge_fmt = gfx.create_text_format(
+            "Segoe UI",
+            (icon_sz * 0.42).clamp(18.0 * dpi, 48.0 * dpi),
+            true,
+            false,
+        )?;
+        let index_fmt = gfx.create_text_format("Segoe UI", 10.5 * dpi, true, false)?;
 
         unsafe {
             let _ = search_fmt.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING);
@@ -485,6 +514,7 @@ impl LaunchpadPopup {
             index_fmt,
             width,
             height,
+            dpi,
             opacity,
             icon_sz,
             label_sz,
@@ -495,6 +525,7 @@ impl LaunchpadPopup {
             filtered: all_apps,
             query: String::new(),
             scroll_y: 0.0,
+            selected_card: None,
             hovered_card: None,
             hovered_chip: None,
             hover_close: false,
@@ -506,6 +537,13 @@ impl LaunchpadPopup {
         popup.rebuild_chips();
 
         let ptr = (&mut *popup as *mut Self) as isize;
+        if mode == LaunchpadMode::Drawer {
+            crate::surface::set_native_blur(
+                hwnd,
+                true,
+                Some((width, height, (24.0 * dpi).round() as i32)),
+            );
+        }
         unsafe {
             SetWindowLongPtrW(hwnd, GWLP_USERDATA, ptr);
             let _ = SetTimer(Some(hwnd), TIMER_CARET_ID, 530, None);
@@ -517,40 +555,43 @@ impl LaunchpadPopup {
     }
 
     fn search_rect(&self) -> D2D_RECT_F {
-        let pill_w = (self.width as f32 * 0.44).clamp(280.0, 460.0);
+        let d = self.dpi;
+        let pill_w = (self.width as f32 * 0.44).clamp(280.0 * d, 480.0 * d);
         let left = (self.width as f32 - pill_w) * 0.5;
         let top = if self.mode == LaunchpadMode::Fullscreen {
-            34.0
+            34.0 * d
         } else {
-            20.0
+            20.0 * d
         };
         D2D_RECT_F {
             left,
             top,
             right: left + pill_w,
-            bottom: top + 42.0,
+            bottom: top + 42.0 * d,
         }
     }
 
     fn close_rect(&self) -> D2D_RECT_F {
+        let d = self.dpi;
         let top = if self.mode == LaunchpadMode::Fullscreen {
-            36.0
+            36.0 * d
         } else {
-            22.0
+            22.0 * d
         };
         D2D_RECT_F {
-            left: self.width as f32 - 52.0,
+            left: self.width as f32 - 52.0 * d,
             top,
-            right: self.width as f32 - 18.0,
-            bottom: top + 34.0,
+            right: self.width as f32 - 18.0 * d,
+            bottom: top + 34.0 * d,
         }
     }
 
     fn rebuild_chips(&mut self) {
         self.chips.clear();
+        let d = self.dpi;
         let sr = self.search_rect();
-        let chip_y = sr.bottom + 14.0;
-        let chip_h = 28.0;
+        let chip_y = sr.bottom + 14.0 * d;
+        let chip_h = 28.0 * d;
         type ChipEntry = (Option<usize>, String, (u8, u8, u8));
         let mut entries: Vec<ChipEntry> = vec![(None, "Todas".to_string(), (96, 165, 250))];
         for (idx, cat) in self.categories.iter().enumerate() {
@@ -558,19 +599,21 @@ impl LaunchpadPopup {
         }
         let widths: Vec<f32> = entries
             .iter()
-            .map(|(_, label, _)| (label.chars().count() as f32 * 7.6 + 26.0).clamp(64.0, 210.0))
+            .map(|(_, label, _)| {
+                (label.chars().count() as f32 * 7.6 * d + 26.0 * d).clamp(64.0 * d, 220.0 * d)
+            })
             .collect();
-        let gap = 8.0;
-        let max_row_w = self.width as f32 - 72.0;
+        let gap = 8.0 * d;
+        let max_row_w = self.width as f32 - 72.0 * d;
         let total_w: f32 =
             widths.iter().sum::<f32>() + gap * (widths.len().saturating_sub(1) as f32);
         let mut x = if total_w <= max_row_w {
             (self.width as f32 - total_w) * 0.5
         } else {
-            36.0
+            36.0 * d
         };
         for ((cat_idx, label, rgb), w) in entries.into_iter().zip(widths) {
-            if x + w > self.width as f32 - 28.0 {
+            if x + w > self.width as f32 - 28.0 * d {
                 break;
             }
             self.chips.push(ChipGeom {
@@ -589,36 +632,38 @@ impl LaunchpadPopup {
     }
 
     fn header_bottom(&self) -> f32 {
+        let d = self.dpi;
         self.chips
             .first()
-            .map(|c| c.rect.bottom + 14.0)
-            .unwrap_or_else(|| self.search_rect().bottom + 24.0)
+            .map(|c| c.rect.bottom + 14.0 * d)
+            .unwrap_or_else(|| self.search_rect().bottom + 24.0 * d)
     }
 
     fn grid_metrics(&self) -> (D2D_RECT_F, usize, f32, f32, f32, f32) {
+        let d = self.dpi;
         let side_pad = if self.mode == LaunchpadMode::Fullscreen {
-            ((self.width as f32) * 0.08).clamp(40.0, 120.0)
+            ((self.width as f32) * 0.08).clamp(40.0 * d, 140.0 * d)
         } else {
-            28.0
+            28.0 * d
         };
         let top = self.header_bottom();
-        let bottom = self.height as f32 - 18.0;
+        let bottom = self.height as f32 - 18.0 * d;
         let has_index = self.filtered.len() >= 12;
-        let right = self.width as f32 - side_pad - if has_index { 28.0 } else { 0.0 };
+        let right = self.width as f32 - side_pad - if has_index { 28.0 * d } else { 0.0 };
         let grid_rect = D2D_RECT_F {
             left: side_pad,
             top,
-            right: right.max(side_pad + 200.0),
-            bottom: bottom.max(top + 120.0),
+            right: right.max(side_pad + 200.0 * d),
+            bottom: bottom.max(top + 120.0 * d),
         };
         let avail_w = grid_rect.right - grid_rect.left;
-        let cell_w = (self.icon_sz + 56.0).clamp(108.0, 180.0);
-        let cell_h = self.icon_sz + self.label_sz * 2.8 + 28.0;
+        let cell_w = (self.icon_sz + 56.0 * d).clamp(108.0 * d, 210.0 * d);
+        let cell_h = self.icon_sz + self.label_sz * 2.8 + 28.0 * d;
         let cols = (avail_w / cell_w).floor().max(2.0) as usize;
         let total_grid_w = cols as f32 * cell_w;
         let origin_x = grid_rect.left + ((avail_w - total_grid_w) * 0.5).max(0.0);
         let rows = self.filtered.len().div_ceil(cols);
-        let content_h = (rows as f32) * cell_h + 16.0;
+        let content_h = (rows as f32) * cell_h + 16.0 * d;
         let view_h = grid_rect.bottom - grid_rect.top;
         let max_scroll = (content_h - view_h).max(0.0);
         (grid_rect, cols, cell_w, cell_h, origin_x, max_scroll)
@@ -628,13 +673,27 @@ impl LaunchpadPopup {
         if self.filtered.len() < 12 {
             return None;
         }
+        let d = self.dpi;
         let (grid, ..) = self.grid_metrics();
         Some(D2D_RECT_F {
-            left: self.width as f32 - 34.0,
-            top: grid.top + 8.0,
-            right: self.width as f32 - 10.0,
-            bottom: grid.bottom - 8.0,
+            left: self.width as f32 - 34.0 * d,
+            top: grid.top + 8.0 * d,
+            right: self.width as f32 - 10.0 * d,
+            bottom: grid.bottom - 8.0 * d,
         })
+    }
+
+    fn ensure_card_visible(&mut self, idx: usize) {
+        let (grid, cols, _, cell_h, _, max_scroll) = self.grid_metrics();
+        let row = idx / cols;
+        let y_top = (row as f32) * cell_h;
+        let y_bot = y_top + cell_h;
+        let view_h = grid.bottom - grid.top;
+        if y_top < self.scroll_y {
+            self.scroll_y = y_top.clamp(0.0, max_scroll);
+        } else if y_bot > self.scroll_y + view_h {
+            self.scroll_y = (y_bot - view_h).clamp(0.0, max_scroll);
+        }
     }
 
     fn rebuild_filter(&mut self) {
@@ -655,6 +714,11 @@ impl LaunchpadPopup {
             .collect();
         self.scroll_y = 0.0;
         self.hovered_card = None;
+        self.selected_card = if self.filtered.is_empty() {
+            None
+        } else {
+            Some(0)
+        };
         if !self.dock_hwnd.0.is_null() {
             unsafe {
                 let _ = PostMessageW(
@@ -831,6 +895,7 @@ impl LaunchpadPopup {
         let ctx = &self.surface.d2d_ctx;
         let w = self.width as f32;
         let h = self.height as f32;
+        let d = self.dpi;
         let bg_alpha = (self.opacity * 255.0).round().clamp(90.0, 250.0) as u8;
 
         match self.mode {
@@ -854,16 +919,16 @@ impl LaunchpadPopup {
                         right: w - 1.0,
                         bottom: h - 1.0,
                     },
-                    radiusX: 24.0,
-                    radiusY: 24.0,
+                    radiusX: 24.0 * d,
+                    radiusY: 24.0 * d,
                 };
                 set_rgba(&self.brush, 16, 20, 32, bg_alpha);
                 unsafe {
                     ctx.FillRoundedRectangle(&panel, &self.brush);
                 }
-                set_rgba(&self.brush, 255, 255, 255, 42);
+                set_rgba(&self.brush, 255, 255, 255, 48);
                 unsafe {
-                    ctx.DrawRoundedRectangle(&panel, &self.brush, 1.0, Some(&self.stroke));
+                    ctx.DrawRoundedRectangle(&panel, &self.brush, 1.0 * d, Some(&self.stroke));
                 }
             }
         }
@@ -872,8 +937,8 @@ impl LaunchpadPopup {
         let sr = self.search_rect();
         let search_pill = D2D1_ROUNDED_RECT {
             rect: sr,
-            radiusX: 21.0,
-            radiusY: 21.0,
+            radiusX: 21.0 * d,
+            radiusY: 21.0 * d,
         };
         set_rgba(&self.brush, 255, 255, 255, 22);
         unsafe {
@@ -881,45 +946,45 @@ impl LaunchpadPopup {
         }
         set_rgba(&self.brush, 255, 255, 255, 48);
         unsafe {
-            ctx.DrawRoundedRectangle(&search_pill, &self.brush, 1.0, None);
+            ctx.DrawRoundedRectangle(&search_pill, &self.brush, 1.0 * d, None);
         }
 
-        let lx = sr.left + 20.0;
+        let lx = sr.left + 20.0 * d;
         let ly = (sr.top + sr.bottom) * 0.5;
         set_rgba(&self.brush, 148, 163, 184, 220);
         unsafe {
             ctx.DrawEllipse(
                 &D2D1_ELLIPSE {
                     point: Vector2 {
-                        x: lx - 1.5,
-                        y: ly - 1.5,
+                        x: lx - 1.5 * d,
+                        y: ly - 1.5 * d,
                     },
-                    radiusX: 6.0,
-                    radiusY: 6.0,
+                    radiusX: 6.0 * d,
+                    radiusY: 6.0 * d,
                 },
                 &self.brush,
-                1.8,
+                1.8 * d,
                 None,
             );
             ctx.DrawLine(
                 Vector2 {
-                    x: lx + 3.0,
-                    y: ly + 3.0,
+                    x: lx + 3.0 * d,
+                    y: ly + 3.0 * d,
                 },
                 Vector2 {
-                    x: lx + 7.5,
-                    y: ly + 7.5,
+                    x: lx + 7.5 * d,
+                    y: ly + 7.5 * d,
                 },
                 &self.brush,
-                2.0,
+                2.0 * d,
                 Some(&self.stroke),
             );
         }
 
         let s_text_rect = D2D_RECT_F {
-            left: sr.left + 38.0,
+            left: sr.left + 38.0 * d,
             top: sr.top,
-            right: sr.right - 16.0,
+            right: sr.right - 16.0 * d,
             bottom: sr.bottom,
         };
         if self.query.is_empty() {
@@ -961,8 +1026,8 @@ impl LaunchpadPopup {
             set_rgba(&self.brush, 255, 255, 255, 34);
             let pill = D2D1_ROUNDED_RECT {
                 rect: cr,
-                radiusX: 12.0,
-                radiusY: 12.0,
+                radiusX: 12.0 * d,
+                radiusY: 12.0 * d,
             };
             unsafe {
                 ctx.FillRoundedRectangle(&pill, &self.brush);
@@ -987,8 +1052,8 @@ impl LaunchpadPopup {
             let hovered = self.hovered_chip == Some(i);
             let pill = D2D1_ROUNDED_RECT {
                 rect: chip.rect,
-                radiusX: 14.0,
-                radiusY: 14.0,
+                radiusX: 14.0 * d,
+                radiusY: 14.0 * d,
             };
             let (r, g, b) = chip.color_rgb;
             if active {
@@ -998,7 +1063,7 @@ impl LaunchpadPopup {
                 }
                 set_rgba(&self.brush, 255, 255, 255, 140);
                 unsafe {
-                    ctx.DrawRoundedRectangle(&pill, &self.brush, 1.0, None);
+                    ctx.DrawRoundedRectangle(&pill, &self.brush, 1.0 * d, None);
                 }
             } else {
                 set_rgba(&self.brush, 255, 255, 255, if hovered { 34 } else { 18 });
@@ -1035,29 +1100,42 @@ impl LaunchpadPopup {
                 continue;
             }
             let card_rect = D2D_RECT_F {
-                left: x1 + 6.0,
-                top: y1 + 4.0,
-                right: x1 + cell_w - 6.0,
-                bottom: y2 - 4.0,
+                left: x1 + 6.0 * d,
+                top: y1 + 4.0 * d,
+                right: x1 + cell_w - 6.0 * d,
+                bottom: y2 - 4.0 * d,
             };
-            if self.hovered_card == Some(idx) {
+            let is_selected = self.selected_card == Some(idx);
+            if self.hovered_card == Some(idx) || is_selected {
                 let rr = D2D1_ROUNDED_RECT {
                     rect: card_rect,
-                    radiusX: 16.0,
-                    radiusY: 16.0,
+                    radiusX: 16.0 * d,
+                    radiusY: 16.0 * d,
                 };
-                set_rgba(&self.brush, 255, 255, 255, 28);
+                set_rgba(
+                    &self.brush,
+                    255,
+                    255,
+                    255,
+                    if is_selected { 36 } else { 26 },
+                );
                 unsafe {
                     ctx.FillRoundedRectangle(&rr, &self.brush);
                 }
-                set_rgba(&self.brush, 96, 165, 250, 120);
+                set_rgba(
+                    &self.brush,
+                    96,
+                    165,
+                    250,
+                    if is_selected { 175 } else { 115 },
+                );
                 unsafe {
-                    ctx.DrawRoundedRectangle(&rr, &self.brush, 1.0, None);
+                    ctx.DrawRoundedRectangle(&rr, &self.brush, 1.2 * d, None);
                 }
             }
 
             let icon_left = x1 + (cell_w - self.icon_sz) * 0.5;
-            let icon_top = y1 + 12.0;
+            let icon_top = y1 + 12.0 * d;
             let icon_rect = D2D_RECT_F {
                 left: icon_left,
                 top: icon_top,
@@ -1079,8 +1157,8 @@ impl LaunchpadPopup {
             } else {
                 let rr = D2D1_ROUNDED_RECT {
                     rect: icon_rect,
-                    radiusX: 16.0,
-                    radiusY: 16.0,
+                    radiusX: 16.0 * d,
+                    radiusY: 16.0 * d,
                 };
                 set_rgba(&self.brush, 51, 65, 85, 195);
                 unsafe {
@@ -1108,10 +1186,10 @@ impl LaunchpadPopup {
             }
 
             let lbl_rect = D2D_RECT_F {
-                left: x1 + 8.0,
-                top: icon_rect.bottom + 8.0,
-                right: x1 + cell_w - 8.0,
-                bottom: y2 - 6.0,
+                left: x1 + 8.0 * d,
+                top: icon_rect.bottom + 8.0 * d,
+                right: x1 + cell_w - 8.0 * d,
+                bottom: y2 - 6.0 * d,
             };
             let (lr, lg, lb) = self.label_rgb;
             set_rgba(&self.brush, lr, lg, lb, 240);
@@ -1255,7 +1333,8 @@ unsafe extern "system" fn launchpad_wndproc(
         WM_MOUSEWHEEL => {
             let delta = ((wparam.0 >> 16) as u16) as i16 as f32;
             let (_, _, _, _, _, max_scroll) = st.grid_metrics();
-            let new_scroll = (st.scroll_y - (delta / 120.0) * 76.0).clamp(0.0, max_scroll);
+            let new_scroll =
+                (st.scroll_y - (delta / 120.0) * (76.0 * st.dpi)).clamp(0.0, max_scroll);
             if (new_scroll - st.scroll_y).abs() > 0.5 {
                 st.scroll_y = new_scroll;
                 if !st.dock_hwnd.0.is_null() {
@@ -1322,7 +1401,40 @@ unsafe extern "system" fn launchpad_wndproc(
                 st.request_close();
             } else if vk == VK_RETURN.0 {
                 if !st.filtered.is_empty() {
-                    st.launch_idx(0, false);
+                    let target_idx = st
+                        .selected_card
+                        .filter(|&i| i < st.filtered.len())
+                        .unwrap_or(0);
+                    st.launch_idx(target_idx, false);
+                }
+            } else if matches!(vk, x if x == VK_LEFT.0 || x == VK_RIGHT.0 || x == VK_UP.0 || x == VK_DOWN.0)
+            {
+                if !st.filtered.is_empty() {
+                    let (_, cols, ..) = st.grid_metrics();
+                    let len = st.filtered.len();
+                    let cur = st.selected_card.unwrap_or(0).min(len - 1);
+                    let next = if vk == VK_RIGHT.0 {
+                        (cur + 1).min(len - 1)
+                    } else if vk == VK_LEFT.0 {
+                        cur.saturating_sub(1)
+                    } else if vk == VK_DOWN.0 {
+                        (cur + cols).min(len - 1)
+                    } else {
+                        cur.saturating_sub(cols)
+                    };
+                    st.selected_card = Some(next);
+                    st.ensure_card_visible(next);
+                    if !st.dock_hwnd.0.is_null() {
+                        unsafe {
+                            let _ = PostMessageW(
+                                Some(st.dock_hwnd),
+                                WM_APP_LAUNCHPAD_ICON,
+                                WPARAM(0),
+                                LPARAM(0),
+                            );
+                        }
+                    }
+                    let _ = st.render();
                 }
             } else if vk == VK_BACK.0 {
                 if ctrl {
