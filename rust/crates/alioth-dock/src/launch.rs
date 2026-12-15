@@ -332,3 +332,30 @@ fn toggle_show_desktop() {
         let _ = SendInput(&wrapped, std::mem::size_of::<INPUT>() as i32);
     }
 }
+
+/// Abre el Menú Inicio nativo de Windows (`Win` tap) cuando `launcher_mode == "windows"`.
+pub fn open_start_menu() {
+    let inputs = [
+        KEYBDINPUT {
+            wVk: VK_LWIN,
+            wScan: 0,
+            dwFlags: Default::default(),
+            time: 0,
+            dwExtraInfo: 0,
+        },
+        KEYBDINPUT {
+            wVk: VK_LWIN,
+            wScan: 0,
+            dwFlags: KEYEVENTF_KEYUP,
+            time: 0,
+            dwExtraInfo: 0,
+        },
+    ];
+    let wrapped: [INPUT; 2] = inputs.map(|ki| INPUT {
+        r#type: INPUT_KEYBOARD,
+        Anonymous: INPUT_0 { ki },
+    });
+    unsafe {
+        let _ = SendInput(&wrapped, std::mem::size_of::<INPUT>() as i32);
+    }
+}

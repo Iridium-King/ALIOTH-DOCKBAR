@@ -476,7 +476,7 @@ pub fn resolve_icon_file(raw: &str) -> Option<PathBuf> {
     None
 }
 
-fn load_png_bitmap(
+pub fn load_png_bitmap(
     wic: &IWICImagingFactory,
     d2d_ctx: &ID2D1DeviceContext,
     path: &str,

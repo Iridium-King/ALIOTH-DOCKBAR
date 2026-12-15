@@ -1,18 +1,23 @@
 #![windows_subsystem = "windows"]
 
+mod app_catalog;
 mod autohide;
 mod clock;
 mod effects;
 mod flyout;
 mod gfx;
+mod hotkeys;
 mod icon_extract;
 mod icons;
 mod launch;
+mod launchpad;
 mod layout;
+mod media_capsule;
 mod menu;
 mod preview;
 mod running_windows;
 mod settings_server;
+mod spotlight;
 mod window;
 
 use alioth_core::config::Config;

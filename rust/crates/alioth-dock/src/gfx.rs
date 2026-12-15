@@ -299,6 +299,30 @@ impl GfxContext {
         })
     }
 
+    pub fn resize_surface(
+        &self,
+        surface: &WindowSurface,
+        width: u32,
+        height: u32,
+    ) -> Result<(), String> {
+        let w = width.max(1);
+        let h = height.max(1);
+        unsafe {
+            surface.d2d_ctx.SetTarget(None);
+            surface
+                .swap_chain
+                .ResizeBuffers(2, w, h, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SWAP_CHAIN_FLAG(0))
+                .map_err(|e| format!("ResizeBuffers(surface): {e}"))?;
+        }
+        bind_back_buffer(&surface.swap_chain, &surface.d2d_ctx)?;
+        unsafe {
+            self._dcomp_device
+                .Commit()
+                .map_err(|e| format!("DComposition Commit(resize_surface): {e}"))?;
+        }
+        Ok(())
+    }
+
     pub fn d2d_factory_base(&self) -> &ID2D1Factory {
         &self._d2d_factory
     }

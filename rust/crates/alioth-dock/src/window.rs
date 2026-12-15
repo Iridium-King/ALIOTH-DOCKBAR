@@ -10,15 +10,20 @@ use crate::flyout::{
     ungroup_in_config, FlyoutEvent, GroupFlyout, TIMER_FLYOUT_WATCH_ID, TIMER_GROUP_HOVER_ID,
 };
 use crate::gfx::{parse_hex_color, parse_hex_rgb, GfxContext};
+use crate::hotkeys::{HotkeyManager, HOTKEY_LAUNCHPAD_ID, HOTKEY_SPOTLIGHT_ID};
 use crate::icon_extract;
 use crate::icons::{
     draw_action_vector_icon, draw_battery_icon, load_dock_items, reload_bitmaps, BatteryCache,
     DockItemEntry,
 };
-use crate::launch::{execute_item, open_file_location, shell_exec};
+use crate::launch::{execute_item, open_file_location, open_start_menu, shell_exec};
+use crate::launchpad::{
+    LaunchpadController, LaunchpadMode, WM_APP_LAUNCHPAD_CLOSE, WM_APP_LAUNCHPAD_ICON,
+};
 use crate::layout::{
     compute_fit_scale, DockPosition, ItemKind, LayoutConfig, LayoutItem, RectF, WaveAnimator,
 };
+use crate::media_capsule::{MediaCapsuleController, WM_APP_MEDIA_UPDATE};
 use crate::menu::{show_context_menu, MenuEntry};
 use crate::preview::{
     PreviewEvent, WindowPreviewFlyout, TIMER_PREVIEW_HOVER_ID, TIMER_PREVIEW_WATCH_ID,
@@ -30,6 +35,7 @@ use crate::running_windows::{
 use crate::settings_server::{
     self, WM_APP_OPEN_SETTINGS, WM_APP_PREVIEW_EFFECT, WM_APP_RELOAD_CONFIG, WM_APP_REVEAL_DOCK,
 };
+use crate::spotlight::{SpotlightController, WM_APP_SPOTLIGHT_CLOSE, WM_APP_SPOTLIGHT_ICON};
 use alioth_core::config::Config;
 use alioth_core::paths::app_dir;
 use serde_json::{json, Value};
@@ -66,14 +72,17 @@ use windows::Win32::UI::WindowsAndMessaging::{
     GetWindowLongPtrW, KillTimer, LoadCursorW, PeekMessageW, PostMessageW, PostQuitMessage,
     RegisterClassExW, SetTimer, SetWindowLongPtrW, SetWindowPos, ShowWindow, TranslateMessage,
     CREATESTRUCTW, CS_HREDRAW, CS_VREDRAW, GWLP_USERDATA, HICON, IDC_ARROW, PM_REMOVE,
-    SWP_NOACTIVATE, SWP_NOZORDER, SW_SHOWNOACTIVATE, WM_CAPTURECHANGED, WM_CLOSE, WM_CREATE,
-    WM_DESTROY, WM_DROPFILES, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_NCCREATE, WM_PAINT,
-    WM_QUIT, WM_RBUTTONUP, WM_TIMER, WNDCLASSEXW, WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP,
-    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+    SWP_NOACTIVATE, SWP_NOZORDER, SW_SHOWNOACTIVATE, WM_APP, WM_CAPTURECHANGED, WM_CLOSE,
+    WM_CREATE, WM_DESTROY, WM_DROPFILES, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_NCCREATE,
+    WM_PAINT, WM_QUIT, WM_RBUTTONUP, WM_TIMER, WNDCLASSEXW, WS_EX_NOACTIVATE,
+    WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
 };
 use windows_numerics::Vector2;
 
 const WM_MOUSELEAVE: u32 = 0x02A3;
+const WM_HOTKEY: u32 = 0x0312;
+pub const WM_APP_TEST_SPOTLIGHT: u32 = WM_APP + 7;
+pub const WM_APP_TEST_LAUNCHPAD: u32 = WM_APP + 8;
 const TIMER_CLOCK_ID: usize = 1;
 const TIMER_SHOW_DESKTOP_Z_ID: usize = 5;
 const TIMER_SHELL_RESCAN_ID: usize = 8;
@@ -91,6 +100,8 @@ const CMD_OPEN_SETTINGS: usize = 1020;
 const CMD_EXIT: usize = 1021;
 const CMD_TOGGLE_LOCKED: usize = 1022;
 const CMD_TOGGLE_OPEN_WINDOWS: usize = 1023;
+const CMD_OPEN_SPOTLIGHT: usize = 1024;
+const CMD_OPEN_LAUNCHPAD: usize = 1025;
 const CMD_ADD_SEPARATOR: usize = 1030;
 const CMD_ADD_CLOCK: usize = 1031;
 const CMD_ADD_BATTERY: usize = 1032;
@@ -532,6 +543,13 @@ struct WindowInputState {
     reveal_dock: bool,
     open_settings: bool,
     edge_triggered: bool,
+    toggle_spotlight: bool,
+    toggle_launchpad: bool,
+    close_spotlight: bool,
+    poll_spotlight_icons: bool,
+    close_launchpad: bool,
+    poll_launchpad_icons: bool,
+    media_update: bool,
     pending_shell_hook: Option<usize>,
 }
 
@@ -646,6 +664,13 @@ pub fn run_dock(
         reveal_dock: false,
         open_settings: false,
         edge_triggered: false,
+        toggle_spotlight: false,
+        toggle_launchpad: false,
+        close_spotlight: false,
+        poll_spotlight_icons: false,
+        close_launchpad: false,
+        poll_launchpad_icons: false,
+        media_update: false,
         pending_shell_hook: None,
     });
 
@@ -662,6 +687,11 @@ pub fn run_dock(
 
     let mut autohide = AutohideController::new(hwnd, policy.autohide, y_offset);
     input.shell_hook_msg = autohide.shell_hook_msg();
+    let _hotkeys = if y_offset < 1500 {
+        Some(HotkeyManager::register(hwnd, log))
+    } else {
+        None
+    };
 
     if start_settings_server {
         match settings_server::ensure_started(cfg.path(), notify_hwnd) {
@@ -724,6 +754,18 @@ pub fn run_dock(
     let mut battery_cache = BatteryCache::new();
     let mut active_flyout: Option<GroupFlyout> = None;
     let mut active_preview: Option<WindowPreviewFlyout> = None;
+    let mut spotlight = SpotlightController::new();
+    let mut launchpad = LaunchpadController::new();
+    let mut media_capsule = MediaCapsuleController::new();
+    media_capsule.sync(
+        &gfx,
+        &cfg,
+        hwnd,
+        pill_screen_rect(win_x, win_y, rest_pill),
+        policy.position,
+        y_offset,
+        log,
+    );
     let mut hover_group_candidate: Option<usize> = None;
     let mut hover_preview_candidate: Option<usize> = None;
     let mut flyout_watch_armed = false;
@@ -783,6 +825,9 @@ pub fn run_dock(
             let mut msg = Default::default();
             while unsafe { PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE) }.as_bool() {
                 if msg.message == WM_QUIT {
+                    spotlight.dismiss();
+                    launchpad.dismiss();
+                    drop(media_capsule);
                     drop(active_flyout.take());
                     drop(active_preview.take());
                     unsafe {
@@ -799,6 +844,9 @@ pub fn run_dock(
             let mut msg = Default::default();
             let ret = unsafe { GetMessageW(&mut msg, None, 0, 0) };
             if ret.0 <= 0 {
+                spotlight.dismiss();
+                launchpad.dismiss();
+                drop(media_capsule);
                 drop(active_flyout.take());
                 drop(active_preview.take());
                 unsafe {
@@ -812,6 +860,9 @@ pub fn run_dock(
             }
             while unsafe { PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE) }.as_bool() {
                 if msg.message == WM_QUIT {
+                    spotlight.dismiss();
+                    launchpad.dismiss();
+                    drop(media_capsule);
                     drop(active_flyout.take());
                     drop(active_preview.take());
                     unsafe {
@@ -1032,8 +1083,75 @@ pub fn run_dock(
                 log(&format!("[Config] Error en recarga en vivo: {e}"));
             } else {
                 schedule_clock_timer(hwnd, style.needs_1s_clock_timer());
+                media_capsule.sync(
+                    &gfx,
+                    &cfg,
+                    hwnd,
+                    pill_screen_rect(win_x, win_y, rest_pill),
+                    policy.position,
+                    y_offset,
+                    log,
+                );
                 input.dirty = true;
             }
+        }
+
+        if input.close_spotlight {
+            input.close_spotlight = false;
+            spotlight.dismiss();
+        }
+        if input.poll_spotlight_icons {
+            input.poll_spotlight_icons = false;
+            spotlight.poll_icons(&gfx, log);
+        }
+        if input.close_launchpad {
+            input.close_launchpad = false;
+            launchpad.dismiss();
+        }
+        if input.poll_launchpad_icons {
+            input.poll_launchpad_icons = false;
+            launchpad.poll_icons(&gfx, log);
+        }
+        if input.media_update {
+            input.media_update = false;
+            media_capsule.on_worker_update(
+                &gfx,
+                pill_screen_rect(win_x, win_y, rest_pill),
+                policy.position,
+                y_offset,
+                log,
+            );
+        }
+        if input.toggle_spotlight {
+            input.toggle_spotlight = false;
+            close_flyout(hwnd, &mut active_flyout, &mut flyout_watch_armed);
+            close_preview(hwnd, &mut active_preview, &mut preview_watch_armed);
+            launchpad.dismiss();
+            spotlight.toggle(&gfx, &cfg, hwnd, cfg.path().to_path_buf(), y_offset, log);
+        }
+        if input.toggle_launchpad {
+            input.toggle_launchpad = false;
+            close_flyout(hwnd, &mut active_flyout, &mut flyout_watch_armed);
+            close_preview(hwnd, &mut active_preview, &mut preview_watch_armed);
+            spotlight.dismiss();
+            let lmode = if cfg
+                .get_str("general", "launcher_mode", "windows")
+                .trim()
+                .eq_ignore_ascii_case("fullscreen")
+            {
+                LaunchpadMode::Fullscreen
+            } else {
+                LaunchpadMode::Drawer
+            };
+            launchpad.toggle(
+                &gfx,
+                &cfg,
+                hwnd,
+                cfg.path().to_path_buf(),
+                lmode,
+                y_offset,
+                log,
+            );
         }
 
         if input.preview_effect {
@@ -1281,6 +1399,45 @@ pub fn run_dock(
                         );
                         autohide.disarm_watch_timer();
                         input.dirty = true;
+                    } else if it.layout.kind == ItemKind::Action
+                        && it.action_type.trim().eq_ignore_ascii_case("app_launcher")
+                    {
+                        close_preview(hwnd, &mut active_preview, &mut preview_watch_armed);
+                        let lmode = cfg
+                            .get_str("general", "launcher_mode", "windows")
+                            .trim()
+                            .to_ascii_lowercase();
+                        match lmode.as_str() {
+                            "fullscreen" => {
+                                spotlight.dismiss();
+                                launchpad.toggle(
+                                    &gfx,
+                                    &cfg,
+                                    hwnd,
+                                    cfg.path().to_path_buf(),
+                                    LaunchpadMode::Fullscreen,
+                                    y_offset,
+                                    log,
+                                );
+                            }
+                            "custom" => {
+                                spotlight.dismiss();
+                                launchpad.toggle(
+                                    &gfx,
+                                    &cfg,
+                                    hwnd,
+                                    cfg.path().to_path_buf(),
+                                    LaunchpadMode::Drawer,
+                                    y_offset,
+                                    log,
+                                );
+                            }
+                            _ => {
+                                open_start_menu();
+                            }
+                        }
+                        effect_mgr.trigger(&it.id, &cfg, false);
+                        input.dirty = true;
                     } else {
                         close_preview(hwnd, &mut active_preview, &mut preview_watch_armed);
                         let outcome = execute_item(
@@ -1368,6 +1525,12 @@ pub fn run_dock(
                 ContextMenuResult::ReloadConfig => {
                     input.reload_config = true;
                     input.dirty = true;
+                }
+                ContextMenuResult::OpenSpotlight => {
+                    input.toggle_spotlight = true;
+                }
+                ContextMenuResult::OpenLaunchpad => {
+                    input.toggle_launchpad = true;
                 }
             }
             autohide.last_leave_at = Instant::now();
@@ -2078,6 +2241,8 @@ enum ContextMenuResult {
     LaunchedItem { idx: usize, post_show_desktop: bool },
     OpenGroup(usize),
     ReloadConfig,
+    OpenSpotlight,
+    OpenLaunchpad,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2288,6 +2453,8 @@ fn handle_context_menu(
         policy.locked,
     ));
     entries.push(MenuEntry::separator());
+    entries.push(MenuEntry::action(CMD_OPEN_SPOTLIGHT, "Abrir Spotlight"));
+    entries.push(MenuEntry::action(CMD_OPEN_LAUNCHPAD, "Abrir Launchpad"));
     entries.push(MenuEntry::accent(
         CMD_OPEN_SETTINGS,
         "Configuración de Alioth Dockbar...",
@@ -2543,6 +2710,8 @@ fn handle_context_menu(
                 return ContextMenuResult::ReloadConfig;
             }
         }
+        CMD_OPEN_SPOTLIGHT => return ContextMenuResult::OpenSpotlight,
+        CMD_OPEN_LAUNCHPAD => return ContextMenuResult::OpenLaunchpad,
         CMD_OPEN_SETTINGS => {
             if let Err(e) =
                 settings_server::open_settings_ui(config_path, notify_hwnd, None, None, None)
@@ -4155,6 +4324,43 @@ unsafe extern "system" fn wnd_proc(
             }
             WM_APP_EDGE_TRIGGER => {
                 state.edge_triggered = true;
+                return LRESULT(0);
+            }
+            WM_HOTKEY => {
+                let id = wparam.0 as i32;
+                if id == HOTKEY_SPOTLIGHT_ID {
+                    state.toggle_spotlight = true;
+                } else if id == HOTKEY_LAUNCHPAD_ID {
+                    state.toggle_launchpad = true;
+                }
+                return LRESULT(0);
+            }
+            WM_APP_TEST_SPOTLIGHT => {
+                state.toggle_spotlight = true;
+                return LRESULT(0);
+            }
+            WM_APP_TEST_LAUNCHPAD => {
+                state.toggle_launchpad = true;
+                return LRESULT(0);
+            }
+            WM_APP_SPOTLIGHT_CLOSE => {
+                state.close_spotlight = true;
+                return LRESULT(0);
+            }
+            WM_APP_SPOTLIGHT_ICON => {
+                state.poll_spotlight_icons = true;
+                return LRESULT(0);
+            }
+            WM_APP_LAUNCHPAD_CLOSE => {
+                state.close_launchpad = true;
+                return LRESULT(0);
+            }
+            WM_APP_LAUNCHPAD_ICON => {
+                state.poll_launchpad_icons = true;
+                return LRESULT(0);
+            }
+            WM_APP_MEDIA_UPDATE => {
+                state.media_update = true;
                 return LRESULT(0);
             }
             WM_DESTROY => {
