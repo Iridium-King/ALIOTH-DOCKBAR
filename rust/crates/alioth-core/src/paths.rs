@@ -27,6 +27,21 @@ pub fn data_dir() -> PathBuf {
     exe_dir
 }
 
+/// Devuelve el directorio raíz de recursos de la aplicación: busca `settings.html`
+/// en `app_dir()` y hasta 4 directorios padre (útil al ejecutar desde `target/release`).
+pub fn resource_dir() -> PathBuf {
+    let exe_dir = app_dir();
+    if exe_dir.join("settings.html").is_file() {
+        return exe_dir;
+    }
+    for anc in exe_dir.ancestors().skip(1).take(4) {
+        if anc.join("settings.html").is_file() {
+            return anc.to_path_buf();
+        }
+    }
+    exe_dir
+}
+
 /// Resuelve un recurso relativo respecto al directorio de la aplicación (similar a `app_paths.py`).
 pub fn resolve_resource<P: AsRef<Path>>(parts: &[P]) -> PathBuf {
     let data = data_dir();
@@ -37,12 +52,25 @@ pub fn resolve_resource<P: AsRef<Path>>(parts: &[P]) -> PathBuf {
     if external.exists() {
         return external;
     }
-    let mut bundled = app_dir();
-    for part in parts {
-        bundled.push(part);
-    }
-    if bundled.exists() {
-        return bundled;
+    for base in [resource_dir(), app_dir()] {
+        let mut cand = base;
+        for part in parts {
+            cand.push(part);
+        }
+        if cand.exists() {
+            return cand;
+        }
     }
     external
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn resource_dir_returns_existing_path_or_fallback() {
+        let r = resource_dir();
+        assert!(!r.as_os_str().is_empty());
+    }
 }

@@ -25,6 +25,9 @@ use windows::Win32::UI::Shell::ShellExecuteW;
 use windows::Win32::UI::WindowsAndMessaging::{PostMessageW, SW_SHOWNORMAL, WM_APP};
 
 pub const WM_APP_RELOAD_CONFIG: u32 = WM_APP + 1;
+pub const WM_APP_PREVIEW_EFFECT: u32 = WM_APP + 2;
+pub const WM_APP_REVEAL_DOCK: u32 = WM_APP + 3;
+pub const WM_APP_OPEN_SETTINGS: u32 = WM_APP + 4;
 const APP_VERSION: &str = "2.8.0-rs";
 
 // PNG 1x1 transparente válido para fallback en /api/icon_preview cuando un ítem no tiene PNG propio.
@@ -211,13 +214,17 @@ impl SettingsServer {
         Ok(())
     }
 
-    fn notify_dock_reload(&self) {
+    fn notify_hwnd_msg(&self, msg: u32) {
         if self.notify_hwnd != 0 {
             let hwnd = HWND(self.notify_hwnd as *mut c_void);
             unsafe {
-                let _ = PostMessageW(Some(hwnd), WM_APP_RELOAD_CONFIG, WPARAM(0), LPARAM(0));
+                let _ = PostMessageW(Some(hwnd), msg, WPARAM(0), LPARAM(0));
             }
         }
+    }
+
+    fn notify_dock_reload(&self) {
+        self.notify_hwnd_msg(WM_APP_RELOAD_CONFIG);
     }
 
     fn mutate_config<F>(&self, f: F) -> Result<Value, String>
@@ -504,7 +511,7 @@ fn handle_get(
             &json!({"ok": true, "engine": "rust-d2d", "port": srv.port}),
         ),
         "/api/reveal" => {
-            srv.notify_dock_reload();
+            srv.notify_hwnd_msg(WM_APP_REVEAL_DOCK);
             send_json(stream, 200, &json!({"status": "ok"}))
         }
         "/api/open_settings" => {
@@ -1553,9 +1560,11 @@ fn handle_post(
                 Err(e) => send_json(stream, 400, &json!({"ok": false, "error": e})),
             }
         }
-        "/api/preview_launch_effect" | "/api/preview_side_panel_zone" => {
+        "/api/preview_launch_effect" => {
+            srv.notify_hwnd_msg(WM_APP_PREVIEW_EFFECT);
             send_json(stream, 200, &json!({"status": "ok"}))
         }
+        "/api/preview_side_panel_zone" => send_json(stream, 200, &json!({"status": "ok"})),
         "/api/todo/ingest" => send_json(stream, 200, &json!({"added": 0})),
         "/api/todo/add" => {
             let text = payload

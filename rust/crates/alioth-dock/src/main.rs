@@ -1,5 +1,8 @@
 #![windows_subsystem = "windows"]
 
+mod autohide;
+mod effects;
+mod flyout;
 mod gfx;
 mod icons;
 mod launch;
@@ -9,14 +12,18 @@ mod window;
 
 use alioth_core::config::Config;
 use alioth_core::instance::InstanceMutex;
-use alioth_core::paths::{app_dir, data_dir};
+use alioth_core::paths::{app_dir, data_dir, resource_dir};
+use settings_server::{WM_APP_OPEN_SETTINGS, WM_APP_REVEAL_DOCK};
 use std::fs::OpenOptions;
 use std::io::Write;
 use std::path::PathBuf;
+use windows::core::{w, PCWSTR};
+use windows::Win32::Foundation::{LPARAM, WPARAM};
 use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED};
 use windows::Win32::UI::HiDpi::{
     SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
 };
+use windows::Win32::UI::WindowsAndMessaging::{FindWindowW, PostMessageW};
 
 struct ComGuard;
 
@@ -96,6 +103,10 @@ fn resolve_config_path(cli_path: Option<PathBuf>) -> PathBuf {
     if data_cfg.exists() {
         return data_cfg;
     }
+    let res_cfg = resource_dir().join("config.json");
+    if res_cfg.exists() {
+        return res_cfg;
+    }
     app_dir().join("config.json")
 }
 
@@ -104,12 +115,35 @@ fn main() {
         let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
     }
 
+    let opts = parse_args();
     let mut logger = Logger::new(data_dir().join("alioth-dock-rs.log"));
-    logger.log("=== Iniciando alioth-dock (prototipo Rust) ===");
+    logger.log("=== Iniciando alioth-dock (Rust) ===");
 
     let _mutex = match InstanceMutex::acquire() {
         Ok(Some(m)) => m,
         Ok(None) => {
+            if let Ok(existing) =
+                unsafe { FindWindowW(w!("AliothDockbarProtoWnd"), PCWSTR::null()) }
+            {
+                if !existing.is_invalid() {
+                    unsafe {
+                        let _ =
+                            PostMessageW(Some(existing), WM_APP_REVEAL_DOCK, WPARAM(0), LPARAM(0));
+                        if opts.open_settings {
+                            let _ = PostMessageW(
+                                Some(existing),
+                                WM_APP_OPEN_SETTINGS,
+                                WPARAM(0),
+                                LPARAM(0),
+                            );
+                        }
+                    }
+                    logger.log(
+                        "[Startup] Instancia existente detectada -> señal de mostrar enviada.",
+                    );
+                    return;
+                }
+            }
             logger.log("[Startup] Ya existe otra instancia de alioth-dock ejecutándose. Saliendo.");
             return;
         }
@@ -125,7 +159,6 @@ fn main() {
     }
     let _com = ComGuard;
 
-    let opts = parse_args();
     let cfg_path = resolve_config_path(opts.config_path);
     logger.log(&format!(
         "[Config] Cargando '{}' (y_offset={})",

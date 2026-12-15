@@ -18,12 +18,16 @@ impl Config {
     pub fn load(path: &Path) -> Result<Self, String> {
         let raw = fs::read_to_string(path)
             .map_err(|e| format!("No se pudo leer '{}': {e}", path.display()))?;
-        let data: Value = serde_json::from_str(&raw)
+        let data: Value = serde_json::from_str(raw.trim_start_matches('\u{feff}'))
             .map_err(|e| format!("JSON inválido en '{}': {e}", path.display()))?;
         Ok(Self {
             path: path.to_path_buf(),
             data,
         })
+    }
+
+    pub fn from_value(path: PathBuf, data: Value) -> Self {
+        Self { path, data }
     }
 
     pub fn path(&self) -> &Path {
@@ -32,6 +36,10 @@ impl Config {
 
     pub fn raw_data(&self) -> &Value {
         &self.data
+    }
+
+    pub fn raw_data_mut(&mut self) -> &mut Value {
+        &mut self.data
     }
 
     pub fn reload(&mut self) -> Result<(), String> {
@@ -50,7 +58,7 @@ impl Config {
         let mut root = if path.exists() {
             let raw = fs::read_to_string(path)
                 .map_err(|e| format!("No se pudo leer '{}': {e}", path.display()))?;
-            let val: Value = serde_json::from_str(&raw)
+            let val: Value = serde_json::from_str(raw.trim_start_matches('\u{feff}'))
                 .map_err(|e| format!("JSON inválido en '{}': {e}", path.display()))?;
             if !val.is_object() {
                 return Err("La configuración debe ser un objeto JSON.".to_string());
@@ -118,6 +126,21 @@ impl Config {
                     0.0
                 }
             }
+            _ => default,
+        }
+    }
+
+    pub fn get_i64(&self, section: &str, key: &str, default: i64) -> i64 {
+        match self.get_value(section, key) {
+            Some(Value::Number(n)) => n
+                .as_i64()
+                .or_else(|| n.as_f64().map(|f| f.round() as i64))
+                .unwrap_or(default),
+            Some(Value::String(s)) => s
+                .trim()
+                .parse::<i64>()
+                .or_else(|_| s.trim().parse::<f64>().map(|f| f.round() as i64))
+                .unwrap_or(default),
             _ => default,
         }
     }

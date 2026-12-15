@@ -27,6 +27,7 @@ pub struct LayoutConfig {
     pub bg_scale: f64,
     pub bg_tilt: f64,
     pub corner_radius: f64,
+    pub top_dock: bool,
 }
 
 impl Default for LayoutConfig {
@@ -41,6 +42,7 @@ impl Default for LayoutConfig {
             bg_scale: 1.0,
             bg_tilt: 0.0,
             corner_radius: 24.0,
+            top_dock: false,
         }
     }
 }
@@ -396,8 +398,11 @@ impl WaveAnimator {
 
         let pill_x1 = ((win_w - dock_pill_w) * 0.5).round();
         let pill_x2 = pill_x1 + dock_pill_w;
-        let pill_y2 = win_h;
-        let pill_y1 = pill_y2 - dock_pill_h;
+        let (pill_y1, pill_y2) = if cfg.top_dock {
+            (0.0, dock_pill_h)
+        } else {
+            (win_h - dock_pill_h, win_h)
+        };
 
         let pill_left_x = (win_w - pill_content_w) * 0.5;
         let slack = pill_content_w - total_content_w;
@@ -422,6 +427,7 @@ impl WaveAnimator {
 
         let rest_pad_v = ((dock_pill_h - base_size) * 0.5).floor().max(4.0);
         let baseline_bottom = pill_y2 - rest_pad_v;
+        let baseline_top = pill_y1 + rest_pad_v;
 
         let mut item_rects = Vec::with_capacity(n);
 
@@ -439,7 +445,11 @@ impl WaveAnimator {
                     y2: pill_y2,
                 });
             } else {
-                let item_y = (baseline_bottom - f_size).max(2.0);
+                let item_y = if cfg.top_dock {
+                    baseline_top.min((win_h - f_size - 2.0).max(0.0))
+                } else {
+                    (baseline_bottom - f_size).max(2.0)
+                };
                 item_rects.push(RectF {
                     x1: f_cur_x,
                     y1: item_y,
