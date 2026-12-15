@@ -2,6 +2,10 @@ use crate::autohide::{
     set_dock_topmost, AutohideController, TIMER_AUTOHIDE_WATCH_ID, WM_APP_EDGE_TRIGGER,
 };
 use crate::clock::{draw_dock_clock, is_analog_style, normalize_clock_style, ClockStyleSpec};
+use crate::desktop_groups::{
+    DesktopGroupsController, WM_APP_DESKTOP_GROUP_CLOSE_POPUP, WM_APP_DESKTOP_GROUP_OPEN_POPUP,
+};
+use crate::desktop_widgets::{DesktopWidgetsController, SharedWidgetRuntime};
 use crate::effects::{
     draw_over_icon, draw_under_icon, launch_effect_duration, set_rgba, EffectManager,
     ItemEffectPose, LaunchEffectKind,
@@ -35,7 +39,12 @@ use crate::running_windows::{
 use crate::settings_server::{
     self, WM_APP_OPEN_SETTINGS, WM_APP_PREVIEW_EFFECT, WM_APP_RELOAD_CONFIG, WM_APP_REVEAL_DOCK,
 };
+use crate::side_panels::{
+    PanelSide, SidePanelsController, WM_APP_SIDE_PANEL_CLOSE, WM_APP_SIDE_PANEL_LEFT_TRIGGER,
+    WM_APP_SIDE_PANEL_RIGHT_TRIGGER, WM_APP_TEST_SIDE_PANEL,
+};
 use crate::spotlight::{SpotlightController, WM_APP_SPOTLIGHT_CLOSE, WM_APP_SPOTLIGHT_ICON};
+use crate::wallpaper_layer::WallpaperController;
 use alioth_core::config::Config;
 use alioth_core::paths::app_dir;
 use serde_json::{json, Value};
@@ -81,6 +90,7 @@ use windows_numerics::Vector2;
 
 const WM_MOUSELEAVE: u32 = 0x02A3;
 const WM_HOTKEY: u32 = 0x0312;
+const WM_DISPLAYCHANGE: u32 = 0x007E;
 pub const WM_APP_TEST_SPOTLIGHT: u32 = WM_APP + 7;
 pub const WM_APP_TEST_LAUNCHPAD: u32 = WM_APP + 8;
 const TIMER_CLOCK_ID: usize = 1;
@@ -550,6 +560,12 @@ struct WindowInputState {
     close_launchpad: bool,
     poll_launchpad_icons: bool,
     media_update: bool,
+    display_changed: bool,
+    side_panel_trigger: Option<PanelSide>,
+    side_panel_close: Option<PanelSide>,
+    side_panel_test: Option<PanelSide>,
+    group_popup_open: Option<usize>,
+    group_popup_close: bool,
     pending_shell_hook: Option<usize>,
 }
 
@@ -671,6 +687,12 @@ pub fn run_dock(
         close_launchpad: false,
         poll_launchpad_icons: false,
         media_update: false,
+        display_changed: false,
+        side_panel_trigger: None,
+        side_panel_close: None,
+        side_panel_test: None,
+        group_popup_open: None,
+        group_popup_close: false,
         pending_shell_hook: None,
     });
 
@@ -757,6 +779,41 @@ pub fn run_dock(
     let mut spotlight = SpotlightController::new();
     let mut launchpad = LaunchpadController::new();
     let mut media_capsule = MediaCapsuleController::new();
+    let mut wallpaper = WallpaperController::new();
+    let mut widget_runtime = SharedWidgetRuntime::new();
+    let mut side_panels = SidePanelsController::new();
+    let mut desktop_widgets = DesktopWidgetsController::new();
+    let mut desktop_groups = DesktopGroupsController::new();
+    wallpaper.sync(&gfx, &cfg, y_offset, log);
+    side_panels.sync(
+        &gfx,
+        &cfg,
+        hwnd,
+        cfg.path(),
+        &mut widget_runtime,
+        y_offset,
+        log,
+    );
+    let hosted_widgets = side_panels.hosted_widget_ids();
+    desktop_widgets.sync(
+        &gfx,
+        &cfg,
+        hwnd,
+        cfg.path(),
+        &hosted_widgets,
+        &mut widget_runtime,
+        y_offset,
+        log,
+    );
+    desktop_groups.sync(
+        &gfx,
+        &cfg,
+        hwnd,
+        cfg.path(),
+        &mut widget_runtime,
+        y_offset,
+        log,
+    );
     media_capsule.sync(
         &gfx,
         &cfg,
@@ -827,6 +884,10 @@ pub fn run_dock(
                 if msg.message == WM_QUIT {
                     spotlight.dismiss();
                     launchpad.dismiss();
+                    wallpaper.dismiss();
+                    side_panels.dismiss_all();
+                    desktop_widgets.dismiss_all();
+                    desktop_groups.dismiss_all();
                     drop(media_capsule);
                     drop(active_flyout.take());
                     drop(active_preview.take());
@@ -846,6 +907,10 @@ pub fn run_dock(
             if ret.0 <= 0 {
                 spotlight.dismiss();
                 launchpad.dismiss();
+                wallpaper.dismiss();
+                side_panels.dismiss_all();
+                desktop_widgets.dismiss_all();
+                desktop_groups.dismiss_all();
                 drop(media_capsule);
                 drop(active_flyout.take());
                 drop(active_preview.take());
@@ -862,6 +927,10 @@ pub fn run_dock(
                 if msg.message == WM_QUIT {
                     spotlight.dismiss();
                     launchpad.dismiss();
+                    wallpaper.dismiss();
+                    side_panels.dismiss_all();
+                    desktop_widgets.dismiss_all();
+                    desktop_groups.dismiss_all();
                     drop(media_capsule);
                     drop(active_flyout.take());
                     drop(active_preview.take());
@@ -1083,6 +1152,36 @@ pub fn run_dock(
                 log(&format!("[Config] Error en recarga en vivo: {e}"));
             } else {
                 schedule_clock_timer(hwnd, style.needs_1s_clock_timer());
+                wallpaper.sync(&gfx, &cfg, y_offset, log);
+                side_panels.sync(
+                    &gfx,
+                    &cfg,
+                    hwnd,
+                    cfg.path(),
+                    &mut widget_runtime,
+                    y_offset,
+                    log,
+                );
+                let hosted_widgets = side_panels.hosted_widget_ids();
+                desktop_widgets.sync(
+                    &gfx,
+                    &cfg,
+                    hwnd,
+                    cfg.path(),
+                    &hosted_widgets,
+                    &mut widget_runtime,
+                    y_offset,
+                    log,
+                );
+                desktop_groups.sync(
+                    &gfx,
+                    &cfg,
+                    hwnd,
+                    cfg.path(),
+                    &mut widget_runtime,
+                    y_offset,
+                    log,
+                );
                 media_capsule.sync(
                     &gfx,
                     &cfg,
@@ -1094,6 +1193,61 @@ pub fn run_dock(
                 );
                 input.dirty = true;
             }
+        }
+
+        if input.display_changed {
+            input.display_changed = false;
+            wallpaper.on_display_change(&gfx, &cfg, y_offset, log);
+            side_panels.sync(
+                &gfx,
+                &cfg,
+                hwnd,
+                cfg.path(),
+                &mut widget_runtime,
+                y_offset,
+                log,
+            );
+        }
+        if let Some(side) = input.side_panel_trigger.take() {
+            side_panels.open_side(
+                side,
+                &gfx,
+                &cfg,
+                hwnd,
+                cfg.path(),
+                &mut widget_runtime,
+                y_offset,
+                log,
+            );
+        }
+        if let Some(side) = input.side_panel_close.take() {
+            side_panels.close_side(side);
+        }
+        if let Some(side) = input.side_panel_test.take() {
+            side_panels.toggle_side(
+                side,
+                &gfx,
+                &cfg,
+                hwnd,
+                cfg.path(),
+                &mut widget_runtime,
+                y_offset,
+                log,
+            );
+        }
+        if let Some(gidx) = input.group_popup_open.take() {
+            desktop_groups.open_popup_by_index(
+                gidx,
+                &gfx,
+                hwnd,
+                &mut widget_runtime,
+                y_offset,
+                log,
+            );
+        }
+        if input.group_popup_close {
+            input.group_popup_close = false;
+            desktop_groups.close_popup();
         }
 
         if input.close_spotlight {
@@ -4361,6 +4515,34 @@ unsafe extern "system" fn wnd_proc(
             }
             WM_APP_MEDIA_UPDATE => {
                 state.media_update = true;
+                return LRESULT(0);
+            }
+            WM_DISPLAYCHANGE => {
+                state.display_changed = true;
+                return LRESULT(0);
+            }
+            WM_APP_SIDE_PANEL_LEFT_TRIGGER => {
+                state.side_panel_trigger = Some(PanelSide::Left);
+                return LRESULT(0);
+            }
+            WM_APP_SIDE_PANEL_RIGHT_TRIGGER => {
+                state.side_panel_trigger = Some(PanelSide::Right);
+                return LRESULT(0);
+            }
+            WM_APP_SIDE_PANEL_CLOSE => {
+                state.side_panel_close = Some(PanelSide::from_wparam(wparam.0));
+                return LRESULT(0);
+            }
+            WM_APP_TEST_SIDE_PANEL => {
+                state.side_panel_test = Some(PanelSide::from_wparam(wparam.0));
+                return LRESULT(0);
+            }
+            WM_APP_DESKTOP_GROUP_OPEN_POPUP => {
+                state.group_popup_open = Some(wparam.0);
+                return LRESULT(0);
+            }
+            WM_APP_DESKTOP_GROUP_CLOSE_POPUP => {
+                state.group_popup_close = true;
                 return LRESULT(0);
             }
             WM_DESTROY => {

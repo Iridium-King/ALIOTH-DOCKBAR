@@ -61,7 +61,19 @@ pub fn draw_dock_clock(
     spec: &ClockStyleSpec<'_>,
     r: RectF,
 ) {
-    let ctx = &gfx.d2d_ctx;
+    draw_clock_in_ctx(&gfx.d2d_ctx, gfx, brush, round_stroke, fmt_cache, spec, r);
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn draw_clock_in_ctx(
+    ctx: &ID2D1DeviceContext,
+    gfx: &GfxContext,
+    brush: &ID2D1SolidColorBrush,
+    round_stroke: &ID2D1StrokeStyle,
+    fmt_cache: &mut HashMap<(u32, bool), IDWriteTextFormat>,
+    spec: &ClockStyleSpec<'_>,
+    r: RectF,
+) {
     let norm = normalize_clock_style(spec.style_name);
     let st = unsafe { GetLocalTime() };
 

@@ -3,6 +3,8 @@
 mod app_catalog;
 mod autohide;
 mod clock;
+mod desktop_groups;
+mod desktop_widgets;
 mod effects;
 mod flyout;
 mod gfx;
@@ -17,7 +19,9 @@ mod menu;
 mod preview;
 mod running_windows;
 mod settings_server;
+mod side_panels;
 mod spotlight;
+mod wallpaper_layer;
 mod window;
 
 use alioth_core::config::Config;
