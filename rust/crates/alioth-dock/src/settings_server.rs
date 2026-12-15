@@ -577,7 +577,10 @@ fn handle_get(
             let payload = list_todo_tasks(&srv.config_path, qs);
             send_json(stream, 200, &payload)
         }
-        "/api/installed_pwas" => send_json(stream, 200, &json!({"pwas": []})),
+        "/api/installed_pwas" => {
+            let pwas = scan_installed_pwas();
+            send_json(stream, 200, &json!({"pwas": pwas}))
+        }
         "/api/search_apps" => {
             let q = qs.get("q").map(|s| s.as_str()).unwrap_or("");
             let limit: usize = qs
@@ -2040,6 +2043,90 @@ fn list_todo_tasks(config_path: &Path, qs: &HashMap<String, String>) -> Value {
         "count": out.len(),
         "tasks": out
     })
+}
+
+fn scan_installed_pwas() -> Vec<Value> {
+    let mut out = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    let mut roots: Vec<(&'static str, PathBuf)> = Vec::new();
+    if let Ok(appdata) = std::env::var("APPDATA") {
+        let progs = PathBuf::from(&appdata)
+            .join("Microsoft")
+            .join("Windows")
+            .join("Start Menu")
+            .join("Programs");
+        roots.push(("Chrome", progs.join("Chrome Apps")));
+        roots.push(("Edge", progs.join("Edge Apps")));
+        roots.push(("Brave", progs.join("Brave Apps")));
+    }
+    if let Ok(profile) = std::env::var("USERPROFILE") {
+        let desk = PathBuf::from(&profile).join("Desktop");
+        if desk.is_dir() {
+            roots.push(("Web", desk));
+        }
+    }
+
+    for (browser, dir) in roots {
+        let Ok(rd) = fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in rd.flatten() {
+            let p = entry.path();
+            if p.extension()
+                .and_then(|e| e.to_str())
+                .map(|s| s.eq_ignore_ascii_case("lnk"))
+                .unwrap_or(false)
+            {
+                let name = p
+                    .file_stem()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("")
+                    .trim()
+                    .to_string();
+                if name.is_empty() {
+                    continue;
+                }
+                // Para el Desktop, solo incluir accesos directos que contengan --app-id= o --app=
+                let p_str = p.to_string_lossy().to_string();
+                if browser == "Web" {
+                    let raw = fs::read(&p).unwrap_or_default();
+                    let ascii: String = raw
+                        .iter()
+                        .filter(|&&b| (0x20..0x7F).contains(&b))
+                        .map(|&b| char::from(b))
+                        .collect();
+                    let low = ascii.to_ascii_lowercase();
+                    if !low.contains("--app-id=") && !low.contains("--app=") {
+                        continue;
+                    }
+                }
+                let key = name.to_ascii_lowercase();
+                if seen.insert(key) {
+                    out.push(json!({
+                        "name": name,
+                        "url": p_str,
+                        "target": p_str,
+                        "browser": browser,
+                        "icon_path": ""
+                    }));
+                }
+            }
+        }
+    }
+    out.sort_by(|a, b| {
+        let an = a
+            .get("name")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        let bn = b
+            .get("name")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        an.cmp(&bn)
+    });
+    out
 }
 
 fn search_start_menu_apps(query: &str, limit: usize) -> Vec<Value> {

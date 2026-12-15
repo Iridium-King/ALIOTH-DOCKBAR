@@ -7,6 +7,7 @@ use crate::launch::shell_exec;
 use crate::menu::{show_context_menu, MenuEntry};
 use crate::settings_server::{self, WM_APP_RELOAD_CONFIG};
 use crate::surface::{paint_surface_d2d, set_native_blur, surface_style_spec, system_dpi_scale};
+use crate::weather::{format_temp, wmo_weather_info, WeatherCache};
 use alioth_core::config::Config;
 use alioth_core::paths::data_dir;
 use alioth_core::todo_store::{self, AddTaskOpts};
@@ -41,13 +42,15 @@ use windows::Win32::System::SystemInformation::{
 use windows::Win32::System::Threading::GetSystemTimes;
 use windows::Win32::UI::Shell::{DragAcceptFiles, DragFinish, DragQueryFileW, HDROP};
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, GetCursorPos, GetWindowLongPtrW, KillTimer,
-    LoadCursorW, PostMessageW, RegisterClassExW, SetCursor, SetForegroundWindow, SetTimer,
-    SetWindowLongPtrW, SetWindowPos, ShowWindow, CS_HREDRAW, CS_VREDRAW, GWLP_USERDATA, HICON,
-    HWND_BOTTOM, HWND_NOTOPMOST, IDC_ARROW, IDC_SIZENS, IDC_SIZENWSE, IDC_SIZEWE, SWP_NOACTIVATE,
-    SWP_NOMOVE, SWP_NOSIZE, SW_SHOWNOACTIVATE, WM_CHAR, WM_DROPFILES, WM_KEYDOWN, WM_LBUTTONDOWN,
-    WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_PAINT, WM_RBUTTONUP, WM_SETCURSOR, WM_TIMER,
-    WNDCLASSEXW, WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_POPUP,
+    CreateWindowExW, DefWindowProcW, DestroyWindow, FindWindowExW, GetClassNameW, GetCursorPos,
+    GetTopWindow, GetWindow, GetWindowLongPtrW, GetWindowLongW, IsIconic, IsWindowVisible,
+    KillTimer, LoadCursorW, PostMessageW, RegisterClassExW, SetCursor, SetForegroundWindow,
+    SetTimer, SetWindowLongPtrW, SetWindowPos, ShowWindow, CS_HREDRAW, CS_VREDRAW, GWLP_USERDATA,
+    GWL_EXSTYLE, GW_HWNDNEXT, HICON, HWND_NOTOPMOST, HWND_TOP, HWND_TOPMOST, IDC_ARROW, IDC_SIZENS,
+    IDC_SIZENWSE, IDC_SIZEWE, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW,
+    SW_SHOWNOACTIVATE, WM_CHAR, WM_DROPFILES, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP,
+    WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_PAINT, WM_RBUTTONUP, WM_SETCURSOR, WM_TIMER, WNDCLASSEXW,
+    WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
 };
 use windows_numerics::Vector2;
 
@@ -302,6 +305,7 @@ pub fn world_clock_time(zone: &str, format_24h: bool, show_seconds: bool) -> (St
 }
 
 pub struct SharedWidgetRuntime {
+    pub dock_hwnd: HWND,
     pub sw_running: bool,
     pub sw_acc_ms: u64,
     pub sw_started_at: Option<Instant>,
@@ -310,7 +314,10 @@ pub struct SharedWidgetRuntime {
     pub todo_input_active: bool,
     pub todo_scroll: usize,
     pub todo_tag_idx: usize,
+    pub note_edit_id: Option<String>,
+    pub note_edit_buf: String,
     pub note_copied_until: Option<Instant>,
+    pub weather: WeatherCache,
     pub stats_sampler: SystemStatsSampler,
     pub stats: SystemStats,
     pub last_stats_at: Option<Instant>,
@@ -331,6 +338,7 @@ impl SharedWidgetRuntime {
         let mut sampler = SystemStatsSampler::new();
         let stats = sampler.sample();
         Self {
+            dock_hwnd: HWND::default(),
             sw_running: false,
             sw_acc_ms: 0,
             sw_started_at: None,
@@ -339,7 +347,10 @@ impl SharedWidgetRuntime {
             todo_input_active: false,
             todo_scroll: 0,
             todo_tag_idx: 0,
+            note_edit_id: None,
+            note_edit_buf: String::new(),
             note_copied_until: None,
+            weather: WeatherCache::new(),
             stats_sampler: sampler,
             stats,
             last_stats_at: None,
@@ -802,7 +813,7 @@ pub fn draw_widget_card(
             draw_world_clock_widget(ctx, gfx, brush, wobj, inner, dpi, font_scale, item_spacing)
         }
         "stopwatch" => draw_stopwatch_widget(ctx, gfx, brush, runtime, inner, dpi, font_scale),
-        "weather" => draw_weather_widget(ctx, gfx, brush, wobj, inner, dpi, font_scale),
+        "weather" => draw_weather_widget(ctx, gfx, brush, wobj, runtime, inner, dpi, font_scale),
         "todo_list" => draw_todo_widget(
             ctx,
             gfx,
@@ -2580,15 +2591,181 @@ fn draw_stopwatch_widget(
     }
 }
 
+fn weather_locations(wobj: Option<&Value>) -> Vec<(String, Option<f64>, Option<f64>)> {
+    let mut out = Vec::new();
+    if let Some(arr) = wobj
+        .and_then(|o| o.get("locations"))
+        .and_then(|v| v.as_array())
+    {
+        for item in arr.iter().take(6) {
+            if let Some(s) = item.as_str() {
+                if !s.trim().is_empty() {
+                    out.push((s.trim().to_string(), None, None));
+                }
+            } else if let Some(obj) = item.as_object() {
+                let name = obj
+                    .get("name")
+                    .or_else(|| obj.get("city"))
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .trim()
+                    .to_string();
+                let lat = obj
+                    .get("lat")
+                    .or_else(|| obj.get("latitude"))
+                    .and_then(|v| v.as_f64());
+                let lon = obj
+                    .get("lon")
+                    .or_else(|| obj.get("longitude"))
+                    .and_then(|v| v.as_f64());
+                if !name.is_empty() {
+                    out.push((name, lat, lon));
+                }
+            }
+        }
+    }
+    if out.is_empty() {
+        if let Some(active) = wobj
+            .and_then(|o| o.get("active_location"))
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            out.push((active.to_string(), None, None));
+        } else {
+            out.push((
+                "Ciudad de México".to_string(),
+                Some(19.4326),
+                Some(-99.1332),
+            ));
+        }
+    }
+    out
+}
+
+fn weather_active_location(wobj: Option<&Value>) -> (String, Option<f64>, Option<f64>) {
+    let locs = weather_locations(wobj);
+    let active = wobj
+        .and_then(|o| o.get("active_location"))
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .unwrap_or("");
+    if !active.is_empty() {
+        if let Some(found) = locs.iter().find(|(n, la, lo)| {
+            if n.eq_ignore_ascii_case(active) {
+                return true;
+            }
+            if let (Some(a), Some(b)) = (la, lo) {
+                if format!("{a:.4},{b:.4}") == active {
+                    return true;
+                }
+            }
+            false
+        }) {
+            return found.clone();
+        }
+        if let Some(loc_obj) = wobj
+            .and_then(|o| o.get("location"))
+            .and_then(|v| v.as_object())
+        {
+            let nm = loc_obj
+                .get("name")
+                .and_then(|v| v.as_str())
+                .unwrap_or(active)
+                .to_string();
+            let la = loc_obj.get("lat").and_then(|v| v.as_f64());
+            let lo = loc_obj.get("lon").and_then(|v| v.as_f64());
+            if let (Some(a), Some(b)) = (la, lo) {
+                if format!("{a:.4},{b:.4}") == active || nm.eq_ignore_ascii_case(active) {
+                    return (nm, Some(a), Some(b));
+                }
+            }
+        }
+        return (active.to_string(), None, None);
+    }
+    locs.into_iter().next().unwrap_or_else(|| {
+        (
+            "Ciudad de México".to_string(),
+            Some(19.4326),
+            Some(-99.1332),
+        )
+    })
+}
+
+fn weather_refresh_rect(inner: D2D_RECT_F, dpi: f32) -> D2D_RECT_F {
+    D2D_RECT_F {
+        left: inner.right - 44.0 * dpi,
+        top: inner.top,
+        right: inner.right - 24.0 * dpi,
+        bottom: inner.top + 18.0 * dpi,
+    }
+}
+
+fn weather_city_chip_rects(
+    wobj: Option<&Value>,
+    inner: D2D_RECT_F,
+    dpi: f32,
+) -> (Vec<(String, D2D_RECT_F)>, f32) {
+    let locs = weather_locations(wobj);
+    if locs.len() <= 1 {
+        return (Vec::new(), inner.top + 20.0 * dpi);
+    }
+    let y1 = inner.top + 20.0 * dpi;
+    let h = 20.0 * dpi;
+    let gap = 5.0 * dpi;
+    let mut x = inner.left;
+    let mut out = Vec::new();
+    for (name, _, _) in locs {
+        let w =
+            ((name.chars().count() as f32) * 6.5 * dpi + 14.0 * dpi).clamp(46.0 * dpi, 120.0 * dpi);
+        if x + w > inner.right && !out.is_empty() {
+            break;
+        }
+        out.push((
+            name,
+            D2D_RECT_F {
+                left: x,
+                top: y1,
+                right: (x + w).min(inner.right),
+                bottom: y1 + h,
+            },
+        ));
+        x += w + gap;
+    }
+    (out, y1 + h + 6.0 * dpi)
+}
+
+#[allow(clippy::too_many_arguments)]
 fn draw_weather_widget(
     ctx: &ID2D1DeviceContext,
     gfx: &GfxContext,
     brush: &ID2D1SolidColorBrush,
     wobj: Option<&Value>,
+    runtime: &SharedWidgetRuntime,
     inner: D2D_RECT_F,
     dpi: f32,
     font_scale: f32,
 ) {
+    let (loc_name, lat, lon) = weather_active_location(wobj);
+    runtime
+        .weather
+        .request_if_needed(&loc_name, lat, lon, runtime.dock_hwnd);
+    let data = runtime.weather.get(&loc_name);
+    let units = wobj
+        .and_then(|o| o.get("units"))
+        .and_then(|v| v.as_str())
+        .unwrap_or("celsius");
+    let use_f = units.eq_ignore_ascii_case("fahrenheit");
+    let compact = wobj
+        .and_then(|o| o.get("compact"))
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    let forecast_mode = wobj
+        .and_then(|o| o.get("compact_forecast"))
+        .and_then(|v| v.as_str())
+        .unwrap_or("hours");
+
+    let ref_r = weather_refresh_rect(inner, dpi);
     draw_text(
         ctx,
         gfx,
@@ -2601,67 +2778,330 @@ fn draw_weather_widget(
         D2D_RECT_F {
             left: inner.left,
             top: inner.top,
-            right: inner.right - 22.0 * dpi,
+            right: ref_r.left - 4.0 * dpi,
             bottom: inner.top + 18.0 * dpi,
         },
         (148, 163, 184, 220),
     );
-    let active_loc = wobj
-        .and_then(|o| o.get("active_location"))
-        .and_then(|v| v.as_str())
-        .filter(|s| !s.trim().is_empty())
-        .or_else(|| {
-            wobj.and_then(|o| o.get("locations"))
-                .and_then(|v| v.as_array())
-                .and_then(|a| a.first())
-                .and_then(|x| x.get("name"))
-                .and_then(|v| v.as_str())
-        })
-        .unwrap_or("Sin ubicación configurada");
-    let units = wobj
-        .and_then(|o| o.get("units"))
-        .and_then(|v| v.as_str())
-        .unwrap_or("celsius");
-    let unit_sym = if units.eq_ignore_ascii_case("fahrenheit") {
-        "°F"
-    } else {
-        "°C"
-    };
+    draw_text(
+        ctx,
+        gfx,
+        brush,
+        "↻",
+        11.5 * dpi,
+        true,
+        1,
+        false,
+        ref_r,
+        (148, 163, 184, 210),
+    );
 
-    draw_text(
-        ctx,
-        gfx,
-        brush,
-        active_loc,
-        14.0 * dpi * font_scale,
-        true,
-        0,
-        false,
-        D2D_RECT_F {
-            left: inner.left,
-            top: inner.top + 22.0 * dpi,
-            right: inner.right,
-            bottom: inner.top + 46.0 * dpi,
-        },
-        (248, 250, 252, 245),
-    );
-    draw_text(
-        ctx,
-        gfx,
-        brush,
-        &format!("☀  --{unit_sym}  (Haz clic para abrir Clima)"),
-        11.5 * dpi * font_scale,
-        false,
-        0,
-        true,
-        D2D_RECT_F {
-            left: inner.left,
-            top: inner.top + 50.0 * dpi,
-            right: inner.right,
-            bottom: inner.bottom,
-        },
-        (148, 163, 184, 220),
-    );
+    let (chips, body_top) = weather_city_chip_rects(wobj, inner, dpi);
+    for (cname, cr) in &chips {
+        let is_act = cname.eq_ignore_ascii_case(&loc_name);
+        set_rgba(
+            brush,
+            if is_act { 56 } else { 255 },
+            if is_act { 189 } else { 255 },
+            if is_act { 248 } else { 255 },
+            if is_act { 160 } else { 22 },
+        );
+        unsafe {
+            ctx.FillRoundedRectangle(
+                &D2D1_ROUNDED_RECT {
+                    rect: *cr,
+                    radiusX: 9.0 * dpi,
+                    radiusY: 9.0 * dpi,
+                },
+                brush,
+            );
+        }
+        draw_text(
+            ctx,
+            gfx,
+            brush,
+            cname,
+            9.0 * dpi,
+            is_act,
+            1,
+            false,
+            *cr,
+            (248, 250, 252, if is_act { 255 } else { 205 }),
+        );
+    }
+
+    match data {
+        Some(ref w) if !w.failed => {
+            let (ico, cond) = wmo_weather_info(w.code, w.is_day);
+            let temp_str = format_temp(w.temp_c, use_f);
+            let feels_str = format_temp(w.feels_like_c, use_f);
+            let w_avail = (inner.right - inner.left).max(80.0);
+
+            draw_text(
+                ctx,
+                gfx,
+                brush,
+                &format!("{ico} {temp_str}"),
+                (22.0 * dpi * font_scale).clamp(15.0 * dpi, 34.0 * dpi),
+                true,
+                0,
+                false,
+                D2D_RECT_F {
+                    left: inner.left,
+                    top: body_top,
+                    right: inner.left + w_avail * 0.56,
+                    bottom: body_top + 32.0 * dpi,
+                },
+                (248, 250, 252, 250),
+            );
+            draw_text(
+                ctx,
+                gfx,
+                brush,
+                &w.location_name,
+                11.5 * dpi * font_scale.min(1.25),
+                true,
+                2,
+                false,
+                D2D_RECT_F {
+                    left: inner.left + w_avail * 0.48,
+                    top: body_top + 2.0 * dpi,
+                    right: inner.right,
+                    bottom: body_top + 19.0 * dpi,
+                },
+                (226, 232, 240, 240),
+            );
+            draw_text(
+                ctx,
+                gfx,
+                brush,
+                cond,
+                10.0 * dpi,
+                false,
+                2,
+                false,
+                D2D_RECT_F {
+                    left: inner.left + w_avail * 0.44,
+                    top: body_top + 18.0 * dpi,
+                    right: inner.right,
+                    bottom: body_top + 34.0 * dpi,
+                },
+                (148, 163, 184, 220),
+            );
+
+            if !compact && inner.bottom - body_top >= 66.0 * dpi {
+                draw_text(
+                    ctx,
+                    gfx,
+                    brush,
+                    &format!(
+                        "Sensación {feels_str} · Hum {}% · {:.0} km/h",
+                        w.humidity, w.wind_kmh
+                    ),
+                    9.5 * dpi,
+                    false,
+                    0,
+                    false,
+                    D2D_RECT_F {
+                        left: inner.left,
+                        top: body_top + 36.0 * dpi,
+                        right: inner.right,
+                        bottom: body_top + 52.0 * dpi,
+                    },
+                    (148, 163, 184, 215),
+                );
+            }
+
+            // Franja de pronóstico (horas o días) si hay espacio vertical
+            let strip_top = body_top + if compact { 36.0 * dpi } else { 56.0 * dpi };
+            if inner.bottom - strip_top >= 34.0 * dpi {
+                let show_days = forecast_mode.eq_ignore_ascii_case("days") && !w.daily.is_empty();
+                let count = if show_days {
+                    w.daily.len().min(4)
+                } else {
+                    w.hourly.len().min(4)
+                };
+                if count > 0 {
+                    let gap = 5.0 * dpi;
+                    let cw = ((w_avail - gap * ((count - 1) as f32)) / (count as f32)).max(24.0);
+                    for i in 0..count {
+                        let x1 = inner.left + (i as f32) * (cw + gap);
+                        let cell = D2D_RECT_F {
+                            left: x1,
+                            top: strip_top,
+                            right: x1 + cw,
+                            bottom: inner.bottom,
+                        };
+                        set_rgba(brush, 255, 255, 255, 16);
+                        unsafe {
+                            ctx.FillRoundedRectangle(
+                                &D2D1_ROUNDED_RECT {
+                                    rect: cell,
+                                    radiusX: 7.0 * dpi,
+                                    radiusY: 7.0 * dpi,
+                                },
+                                brush,
+                            );
+                        }
+                        if show_days {
+                            let d = &w.daily[i];
+                            let (dico, _) = wmo_weather_info(d.code, true);
+                            let line1 = format!("{} {dico}", d.label);
+                            let line2 = format!(
+                                "{}/{}",
+                                format_temp(d.max_c, use_f),
+                                format_temp(d.min_c, use_f)
+                            );
+                            draw_text(
+                                ctx,
+                                gfx,
+                                brush,
+                                &line1,
+                                9.0 * dpi,
+                                false,
+                                1,
+                                false,
+                                D2D_RECT_F {
+                                    left: cell.left,
+                                    top: cell.top + 2.0 * dpi,
+                                    right: cell.right,
+                                    bottom: (cell.top + cell.bottom) * 0.5,
+                                },
+                                (203, 213, 225, 225),
+                            );
+                            draw_text(
+                                ctx,
+                                gfx,
+                                brush,
+                                &line2,
+                                9.0 * dpi,
+                                true,
+                                1,
+                                false,
+                                D2D_RECT_F {
+                                    left: cell.left,
+                                    top: (cell.top + cell.bottom) * 0.5,
+                                    right: cell.right,
+                                    bottom: cell.bottom - 2.0 * dpi,
+                                },
+                                (248, 250, 252, 240),
+                            );
+                        } else {
+                            let hr = &w.hourly[i];
+                            let (hico, _) = wmo_weather_info(hr.code, w.is_day);
+                            let line2 = format!("{hico} {}", format_temp(hr.temp_c, use_f));
+                            draw_text(
+                                ctx,
+                                gfx,
+                                brush,
+                                &hr.label,
+                                9.0 * dpi,
+                                false,
+                                1,
+                                false,
+                                D2D_RECT_F {
+                                    left: cell.left,
+                                    top: cell.top + 2.0 * dpi,
+                                    right: cell.right,
+                                    bottom: (cell.top + cell.bottom) * 0.5,
+                                },
+                                (148, 163, 184, 220),
+                            );
+                            draw_text(
+                                ctx,
+                                gfx,
+                                brush,
+                                &line2,
+                                9.5 * dpi,
+                                true,
+                                1,
+                                false,
+                                D2D_RECT_F {
+                                    left: cell.left,
+                                    top: (cell.top + cell.bottom) * 0.5,
+                                    right: cell.right,
+                                    bottom: cell.bottom - 2.0 * dpi,
+                                },
+                                (248, 250, 252, 240),
+                            );
+                        }
+                    }
+                }
+            }
+        }
+        Some(_) => {
+            draw_text(
+                ctx,
+                gfx,
+                brush,
+                &loc_name,
+                13.5 * dpi,
+                true,
+                0,
+                false,
+                D2D_RECT_F {
+                    left: inner.left,
+                    top: body_top,
+                    right: inner.right,
+                    bottom: body_top + 24.0 * dpi,
+                },
+                (248, 250, 252, 240),
+            );
+            draw_text(
+                ctx,
+                gfx,
+                brush,
+                "Sin conexión · pulsa ↻ para reintentar",
+                10.5 * dpi,
+                false,
+                0,
+                true,
+                D2D_RECT_F {
+                    left: inner.left,
+                    top: body_top + 26.0 * dpi,
+                    right: inner.right,
+                    bottom: inner.bottom,
+                },
+                (148, 163, 184, 210),
+            );
+        }
+        None => {
+            draw_text(
+                ctx,
+                gfx,
+                brush,
+                &loc_name,
+                13.5 * dpi,
+                true,
+                0,
+                false,
+                D2D_RECT_F {
+                    left: inner.left,
+                    top: body_top,
+                    right: inner.right,
+                    bottom: body_top + 24.0 * dpi,
+                },
+                (248, 250, 252, 240),
+            );
+            draw_text(
+                ctx,
+                gfx,
+                brush,
+                "Obteniendo pronóstico Open-Meteo...",
+                10.5 * dpi,
+                false,
+                0,
+                true,
+                D2D_RECT_F {
+                    left: inner.left,
+                    top: body_top + 26.0 * dpi,
+                    right: inner.right,
+                    bottom: inner.bottom,
+                },
+                (148, 163, 184, 210),
+            );
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -2809,15 +3249,15 @@ fn todo_input_and_tag_rects(cfg: &Config, inner: D2D_RECT_F, dpi: f32) -> (D2D_R
 }
 
 fn todo_header_action_rects(inner: D2D_RECT_F, dpi: f32) -> (D2D_RECT_F, D2D_RECT_F) {
-    let right_margin = 24.0 * dpi;
+    let right_margin = 22.0 * dpi;
     let toggle = D2D_RECT_F {
-        left: inner.right - right_margin - 84.0 * dpi,
+        left: inner.right - right_margin - 72.0 * dpi,
         top: inner.top,
         right: inner.right - right_margin,
         bottom: inner.top + 20.0 * dpi,
     };
     let clear = D2D_RECT_F {
-        left: toggle.left - 56.0 * dpi,
+        left: toggle.left - 48.0 * dpi,
         top: inner.top,
         right: toggle.left - 4.0 * dpi,
         bottom: inner.top + 20.0 * dpi,
@@ -3188,6 +3628,100 @@ fn draw_todo_widget(
     }
 }
 
+fn notes_header_rects(inner: D2D_RECT_F, dpi: f32) -> (D2D_RECT_F, D2D_RECT_F) {
+    let right_m = 24.0 * dpi;
+    let new_btn = D2D_RECT_F {
+        left: inner.right - right_m - 62.0 * dpi,
+        top: inner.top,
+        right: inner.right - right_m,
+        bottom: inner.top + 19.0 * dpi,
+    };
+    let view_btn = D2D_RECT_F {
+        left: new_btn.left - 36.0 * dpi,
+        top: inner.top,
+        right: new_btn.left - 4.0 * dpi,
+        bottom: inner.top + 19.0 * dpi,
+    };
+    (view_btn, new_btn)
+}
+
+fn notes_category_rects(
+    wobj: Option<&Value>,
+    inner: D2D_RECT_F,
+    dpi: f32,
+) -> (Vec<(String, D2D_RECT_F)>, f32) {
+    let cats: Vec<String> = wobj
+        .and_then(|o| o.get("categories"))
+        .and_then(|v| v.as_array())
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|v| {
+                    v.as_str()
+                        .or_else(|| v.get("name").and_then(|n| n.as_str()))
+                        .map(|s| s.trim().to_string())
+                })
+                .filter(|s| !s.is_empty())
+                .take(5)
+                .collect()
+        })
+        .unwrap_or_default();
+    if cats.is_empty() {
+        return (Vec::new(), inner.top + 24.0 * dpi);
+    }
+    let y1 = inner.top + 23.0 * dpi;
+    let h = 20.0 * dpi;
+    let gap = 5.0 * dpi;
+    let mut x = inner.left;
+    let mut entries = vec!["Todas".to_string()];
+    entries.extend(cats);
+    let mut out = Vec::new();
+    for c in entries {
+        let w =
+            ((c.chars().count() as f32) * 6.4 * dpi + 14.0 * dpi).clamp(44.0 * dpi, 106.0 * dpi);
+        if x + w > inner.right && !out.is_empty() {
+            break;
+        }
+        out.push((
+            c,
+            D2D_RECT_F {
+                left: x,
+                top: y1,
+                right: (x + w).min(inner.right),
+                bottom: y1 + h,
+            },
+        ));
+        x += w + gap;
+    }
+    (out, y1 + h + 6.0 * dpi)
+}
+
+fn notes_filtered_indices(wobj: Option<&Value>) -> Vec<usize> {
+    let notes = wobj
+        .and_then(|o| o.get("notes"))
+        .and_then(|v| v.as_array())
+        .map(Vec::as_slice)
+        .unwrap_or(&[]);
+    let act_cat = wobj
+        .and_then(|o| o.get("active_category"))
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .trim();
+    notes
+        .iter()
+        .enumerate()
+        .filter(|(_, n)| {
+            if act_cat.is_empty() || act_cat.eq_ignore_ascii_case("todas") || act_cat == "all" {
+                return true;
+            }
+            n.get("category")
+                .and_then(|v| v.as_str())
+                .map(|c| c.eq_ignore_ascii_case(act_cat))
+                .unwrap_or(false)
+        })
+        .map(|(i, _)| i)
+        .collect()
+}
+
 #[allow(clippy::too_many_arguments)]
 fn draw_notes_widget(
     ctx: &ID2D1DeviceContext,
@@ -3203,73 +3737,124 @@ fn draw_notes_widget(
         .note_copied_until
         .map(|t| Instant::now() < t)
         .unwrap_or(false);
+    let view = wobj
+        .and_then(|o| o.get("view"))
+        .and_then(|v| v.as_str())
+        .unwrap_or("list");
+    let is_grid = view.eq_ignore_ascii_case("grid");
+    let def_color = wobj
+        .and_then(|o| o.get("default_color"))
+        .and_then(|v| v.as_str())
+        .unwrap_or("#f59e0b");
+    let note_op = wobj
+        .and_then(|o| o.get("default_note_opacity"))
+        .and_then(|v| v.as_f64())
+        .unwrap_or(0.24)
+        .clamp(0.10, 0.90) as f32;
+    let def_fs = wobj
+        .and_then(|o| o.get("default_font_size"))
+        .and_then(|v| v.as_f64())
+        .unwrap_or(10.5)
+        .clamp(8.5, 16.0) as f32;
+    let act_cat = wobj
+        .and_then(|o| o.get("active_category"))
+        .and_then(|v| v.as_str())
+        .unwrap_or("Todas");
+
+    let (view_r, new_r) = notes_header_rects(inner, dpi);
     draw_text(
         ctx,
         gfx,
         brush,
         if copied {
             "NOTAS · ¡Copiada!"
+        } else if runtime.note_edit_id.is_some() {
+            "EDITANDO (Esc guarda)"
         } else {
             "NOTAS RÁPIDAS"
         },
-        10.5 * dpi,
+        10.0 * dpi,
         true,
         0,
         false,
         D2D_RECT_F {
             left: inner.left,
             top: inner.top,
-            right: inner.right - 22.0 * dpi,
-            bottom: inner.top + 18.0 * dpi,
+            right: view_r.left - 4.0 * dpi,
+            bottom: inner.top + 19.0 * dpi,
         },
         if copied {
             (52, 211, 153, 245)
+        } else if runtime.note_edit_id.is_some() {
+            (96, 165, 250, 245)
         } else {
             (148, 163, 184, 225)
         },
     );
 
-    let notes = wobj
-        .and_then(|o| o.get("notes"))
-        .and_then(|v| v.as_array())
-        .map(Vec::as_slice)
-        .unwrap_or(&[]);
-
-    if notes.is_empty() {
-        draw_text(
-            ctx,
-            gfx,
+    set_rgba(brush, 255, 255, 255, 22);
+    unsafe {
+        ctx.FillRoundedRectangle(
+            &D2D1_ROUNDED_RECT {
+                rect: view_r,
+                radiusX: 6.0 * dpi,
+                radiusY: 6.0 * dpi,
+            },
             brush,
-            "Sin notas guardadas.",
-            11.5 * dpi,
-            false,
-            1,
-            false,
-            inner,
-            (148, 163, 184, 175),
         );
-        return;
     }
+    draw_text(
+        ctx,
+        gfx,
+        brush,
+        if is_grid { "Lista" } else { "Grid" },
+        9.0 * dpi,
+        false,
+        1,
+        false,
+        view_r,
+        (203, 213, 225, 230),
+    );
 
-    let row_h = 46.0 * dpi;
-    for (i, n) in notes.iter().take(6).enumerate() {
-        let y1 = inner.top + 24.0 * dpi + (i as f32) * row_h;
-        let y2 = y1 + row_h - 6.0 * dpi;
-        if y2 > inner.bottom {
-            break;
-        }
-        let title = n.get("title").and_then(|v| v.as_str()).unwrap_or("Nota");
-        let content = n.get("content").and_then(|v| v.as_str()).unwrap_or("");
-        set_rgba(brush, 255, 255, 255, 16);
+    set_rgba(brush, 59, 130, 246, 175);
+    unsafe {
+        ctx.FillRoundedRectangle(
+            &D2D1_ROUNDED_RECT {
+                rect: new_r,
+                radiusX: 6.0 * dpi,
+                radiusY: 6.0 * dpi,
+            },
+            brush,
+        );
+    }
+    draw_text(
+        ctx,
+        gfx,
+        brush,
+        "+ Nueva",
+        9.5 * dpi,
+        true,
+        1,
+        false,
+        new_r,
+        (255, 255, 255, 250),
+    );
+
+    let (cat_pills, list_top) = notes_category_rects(wobj, inner, dpi);
+    for (cname, cr) in &cat_pills {
+        let is_act =
+            cname.eq_ignore_ascii_case(act_cat) || (act_cat.trim().is_empty() && cname == "Todas");
+        set_rgba(
+            brush,
+            if is_act { 96 } else { 255 },
+            if is_act { 165 } else { 255 },
+            if is_act { 250 } else { 255 },
+            if is_act { 165 } else { 20 },
+        );
         unsafe {
             ctx.FillRoundedRectangle(
                 &D2D1_ROUNDED_RECT {
-                    rect: D2D_RECT_F {
-                        left: inner.left,
-                        top: y1,
-                        right: inner.right,
-                        bottom: y2,
-                    },
+                    rect: *cr,
                     radiusX: 8.0 * dpi,
                     radiusY: 8.0 * dpi,
                 },
@@ -3280,35 +3865,184 @@ fn draw_notes_widget(
             ctx,
             gfx,
             brush,
+            cname,
+            9.0 * dpi,
+            is_act,
+            1,
+            false,
+            *cr,
+            (248, 250, 252, if is_act { 255 } else { 205 }),
+        );
+    }
+
+    let notes = wobj
+        .and_then(|o| o.get("notes"))
+        .and_then(|v| v.as_array())
+        .map(Vec::as_slice)
+        .unwrap_or(&[]);
+    let filtered = notes_filtered_indices(wobj);
+
+    if filtered.is_empty() {
+        draw_text(
+            ctx,
+            gfx,
+            brush,
+            "Pulsa '+ Nueva' para crear una nota.",
+            11.0 * dpi,
+            false,
+            1,
+            false,
+            D2D_RECT_F {
+                left: inner.left,
+                top: list_top,
+                right: inner.right,
+                bottom: inner.bottom,
+            },
+            (148, 163, 184, 175),
+        );
+        return;
+    }
+
+    let avail_w = (inner.right - inner.left).max(80.0);
+    let cols = if is_grid { 2usize } else { 1usize };
+    let gap = 6.0 * dpi;
+    let card_w = (avail_w - gap * ((cols - 1) as f32)) / (cols as f32);
+    let card_h = if is_grid { 72.0 * dpi } else { 52.0 * dpi };
+
+    for (pos, &n_idx) in filtered
+        .iter()
+        .take(if is_grid { 6 } else { 5 })
+        .enumerate()
+    {
+        let col = pos % cols;
+        let row = pos / cols;
+        let x1 = inner.left + (col as f32) * (card_w + gap);
+        let y1 = list_top + (row as f32) * (card_h + gap);
+        let y2 = y1 + card_h;
+        if y2 > inner.bottom + 2.0 {
+            break;
+        }
+        let Some(n) = notes.get(n_idx) else {
+            continue;
+        };
+        let nid = n.get("id").and_then(|v| v.as_str()).unwrap_or("");
+        let title = n.get("title").and_then(|v| v.as_str()).unwrap_or("Nota");
+        let content = n.get("content").and_then(|v| v.as_str()).unwrap_or("");
+        let col_hex = n
+            .get("color")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or(def_color);
+        let (nr, ng, nb) = parse_hex_rgb(col_hex);
+        let is_editing = runtime.note_edit_id.as_deref() == Some(nid) && !nid.is_empty();
+
+        let card_r = D2D_RECT_F {
+            left: x1,
+            top: y1,
+            right: x1 + card_w,
+            bottom: y2,
+        };
+        let fill_a = ((note_op * 255.0).round() as u8).clamp(26, 210);
+        set_rgba(brush, nr, ng, nb, fill_a);
+        unsafe {
+            ctx.FillRoundedRectangle(
+                &D2D1_ROUNDED_RECT {
+                    rect: card_r,
+                    radiusX: 8.0 * dpi,
+                    radiusY: 8.0 * dpi,
+                },
+                brush,
+            );
+        }
+        if is_editing {
+            set_rgba(brush, 96, 165, 250, 225);
+            unsafe {
+                ctx.DrawRoundedRectangle(
+                    &D2D1_ROUNDED_RECT {
+                        rect: card_r,
+                        radiusX: 8.0 * dpi,
+                        radiusY: 8.0 * dpi,
+                    },
+                    brush,
+                    1.4 * dpi,
+                    None,
+                );
+            }
+        }
+        let btn_w = 18.0 * dpi;
+        draw_text(
+            ctx,
+            gfx,
+            brush,
             title,
-            11.0 * dpi * font_scale,
+            10.5 * dpi * font_scale.min(1.25),
             true,
             0,
             false,
             D2D_RECT_F {
-                left: inner.left + 8.0 * dpi,
-                top: y1 + 2.0 * dpi,
-                right: inner.right - 8.0 * dpi,
+                left: x1 + 8.0 * dpi,
+                top: y1 + 3.0 * dpi,
+                right: x1 + card_w - btn_w * 2.0 - 6.0 * dpi,
                 bottom: y1 + 20.0 * dpi,
             },
-            (248, 250, 252, 240),
+            (248, 250, 252, 245),
+        );
+        // Botón copiar 📋 y eliminar ×
+        draw_text(
+            ctx,
+            gfx,
+            brush,
+            "⧉",
+            10.0 * dpi,
+            false,
+            1,
+            false,
+            D2D_RECT_F {
+                left: x1 + card_w - btn_w * 2.0 - 2.0 * dpi,
+                top: y1 + 2.0 * dpi,
+                right: x1 + card_w - btn_w - 2.0 * dpi,
+                bottom: y1 + 20.0 * dpi,
+            },
+            (203, 213, 225, 200),
         );
         draw_text(
             ctx,
             gfx,
             brush,
-            content.lines().next().unwrap_or(""),
-            10.0 * dpi * font_scale,
-            false,
-            0,
+            "×",
+            11.5 * dpi,
+            true,
+            1,
             false,
             D2D_RECT_F {
-                left: inner.left + 8.0 * dpi,
-                top: y1 + 20.0 * dpi,
-                right: inner.right - 8.0 * dpi,
-                bottom: y2 - 2.0 * dpi,
+                left: x1 + card_w - btn_w,
+                top: y1 + 2.0 * dpi,
+                right: x1 + card_w,
+                bottom: y1 + 20.0 * dpi,
             },
-            (148, 163, 184, 210),
+            (248, 113, 113, 210),
+        );
+        let disp_body = if is_editing {
+            format!("{}|", runtime.note_edit_buf)
+        } else {
+            content.to_string()
+        };
+        draw_text(
+            ctx,
+            gfx,
+            brush,
+            &disp_body,
+            def_fs * dpi * font_scale.min(1.25),
+            false,
+            0,
+            true,
+            D2D_RECT_F {
+                left: x1 + 8.0 * dpi,
+                top: y1 + 20.0 * dpi,
+                right: x1 + card_w - 8.0 * dpi,
+                bottom: y2 - 3.0 * dpi,
+            },
+            (226, 232, 240, 225),
         );
     }
 }
@@ -3757,22 +4491,176 @@ pub fn handle_widget_click(
             return WidgetClickOutcome::Repaint;
         }
         "notes" => {
-            let notes = cfg
-                .raw_data()
-                .get("widgets")
-                .and_then(|w| w.get("notes"))
+            let wobj = cfg.raw_data().get("widgets").and_then(|w| w.get("notes"));
+            let (view_r, new_r) = notes_header_rects(inner, dpi);
+            if pt_in(px, py, view_r) {
+                let cur = wobj
+                    .and_then(|o| o.get("view"))
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("list");
+                let next = if cur.eq_ignore_ascii_case("grid") {
+                    "list"
+                } else {
+                    "grid"
+                };
+                if Config::mutate_file(config_path, |root| {
+                    root["widgets"]["notes"]["view"] = json!(next);
+                    Ok(())
+                })
+                .is_ok()
+                {
+                    post_reload(dock_hwnd);
+                    return WidgetClickOutcome::ReloadConfig;
+                }
+                return WidgetClickOutcome::None;
+            }
+            if pt_in(px, py, new_r) {
+                let ts = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_millis())
+                    .unwrap_or(1);
+                let new_id = format!("note_{ts}");
+                let def_col = wobj
+                    .and_then(|o| o.get("default_color"))
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("#f59e0b")
+                    .to_string();
+                let act_cat = wobj
+                    .and_then(|o| o.get("active_category"))
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("General")
+                    .to_string();
+                let cat_val = if act_cat.eq_ignore_ascii_case("todas") || act_cat.is_empty() {
+                    "General".to_string()
+                } else {
+                    act_cat
+                };
+                if Config::mutate_file(config_path, |root| {
+                    let entry = json!({
+                        "id": new_id,
+                        "title": "Nueva nota",
+                        "content": "",
+                        "color": def_col,
+                        "category": cat_val
+                    });
+                    if let Some(arr) = root
+                        .pointer_mut("/widgets/notes/notes")
+                        .and_then(|v| v.as_array_mut())
+                    {
+                        arr.insert(0, entry);
+                    } else {
+                        root["widgets"]["notes"]["notes"] = json!([entry]);
+                    }
+                    root["widgets"]["notes"]["selected_id"] = json!(new_id);
+                    Ok(())
+                })
+                .is_ok()
+                {
+                    runtime.note_edit_id = Some(new_id);
+                    runtime.note_edit_buf.clear();
+                    post_reload(dock_hwnd);
+                    return WidgetClickOutcome::FocusTyping;
+                }
+                return WidgetClickOutcome::None;
+            }
+
+            let (cat_pills, list_top) = notes_category_rects(wobj, inner, dpi);
+            for (cname, cr) in &cat_pills {
+                if pt_in(px, py, *cr) {
+                    let next_cat = cname.clone();
+                    if Config::mutate_file(config_path, |root| {
+                        root["widgets"]["notes"]["active_category"] = json!(next_cat);
+                        Ok(())
+                    })
+                    .is_ok()
+                    {
+                        post_reload(dock_hwnd);
+                        return WidgetClickOutcome::ReloadConfig;
+                    }
+                    return WidgetClickOutcome::None;
+                }
+            }
+
+            let notes = wobj
                 .and_then(|o| o.get("notes"))
                 .and_then(|v| v.as_array())
                 .map(Vec::as_slice)
                 .unwrap_or(&[]);
-            if py >= inner.top + 24.0 * dpi {
-                let row_i = ((py - (inner.top + 24.0 * dpi)) / (46.0 * dpi)).floor() as usize;
-                if let Some(n) = notes.get(row_i) {
-                    let content = n.get("content").and_then(|v| v.as_str()).unwrap_or("");
-                    if !content.is_empty() && copy_text_to_clipboard(content) {
-                        runtime.note_copied_until =
-                            Some(Instant::now() + Duration::from_millis(1200));
-                        return WidgetClickOutcome::Repaint;
+            let filtered = notes_filtered_indices(wobj);
+            let is_grid = wobj
+                .and_then(|o| o.get("view"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("list")
+                .eq_ignore_ascii_case("grid");
+            let cols = if is_grid { 2usize } else { 1usize };
+            let gap = 6.0 * dpi;
+            let avail_w = (inner.right - inner.left).max(80.0);
+            let card_w = (avail_w - gap * ((cols - 1) as f32)) / (cols as f32);
+            let card_h = if is_grid { 72.0 * dpi } else { 52.0 * dpi };
+            let btn_w = 18.0 * dpi;
+
+            for (pos, &n_idx) in filtered
+                .iter()
+                .take(if is_grid { 6 } else { 5 })
+                .enumerate()
+            {
+                let col = pos % cols;
+                let row = pos / cols;
+                let x1 = inner.left + (col as f32) * (card_w + gap);
+                let y1 = list_top + (row as f32) * (card_h + gap);
+                let card_r = D2D_RECT_F {
+                    left: x1,
+                    top: y1,
+                    right: x1 + card_w,
+                    bottom: y1 + card_h,
+                };
+                if pt_in(px, py, card_r) {
+                    if let Some(n) = notes.get(n_idx) {
+                        let nid = n
+                            .get("id")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("")
+                            .to_string();
+                        let content = n.get("content").and_then(|v| v.as_str()).unwrap_or("");
+                        // Botón eliminar ×
+                        if py <= y1 + 22.0 * dpi && px >= x1 + card_w - btn_w {
+                            if runtime.note_edit_id.as_deref() == Some(nid.as_str()) {
+                                runtime.note_edit_id = None;
+                                runtime.note_edit_buf.clear();
+                            }
+                            if Config::mutate_file(config_path, |root| {
+                                if let Some(arr) = root
+                                    .pointer_mut("/widgets/notes/notes")
+                                    .and_then(|v| v.as_array_mut())
+                                {
+                                    if n_idx < arr.len() {
+                                        arr.remove(n_idx);
+                                    }
+                                }
+                                Ok(())
+                            })
+                            .is_ok()
+                            {
+                                post_reload(dock_hwnd);
+                                return WidgetClickOutcome::ReloadConfig;
+                            }
+                            return WidgetClickOutcome::None;
+                        }
+                        // Botón copiar ⧉
+                        if py <= y1 + 22.0 * dpi && px >= x1 + card_w - btn_w * 2.0 - 4.0 * dpi {
+                            if !content.is_empty() && copy_text_to_clipboard(content) {
+                                runtime.note_copied_until =
+                                    Some(Instant::now() + Duration::from_millis(1200));
+                                return WidgetClickOutcome::Repaint;
+                            }
+                            return WidgetClickOutcome::None;
+                        }
+                        // Clic en el cuerpo: iniciar edición inline
+                        if !nid.is_empty() {
+                            runtime.note_edit_id = Some(nid);
+                            runtime.note_edit_buf = content.to_string();
+                            return WidgetClickOutcome::FocusTyping;
+                        }
                     }
                 }
             }
@@ -3864,6 +4752,40 @@ pub fn handle_widget_click(
             }
         }
         "weather" => {
+            let wobj = cfg.raw_data().get("widgets").and_then(|w| w.get("weather"));
+            let ref_r = weather_refresh_rect(inner, dpi);
+            if pt_in(px, py, ref_r) {
+                let (loc_name, lat, lon) = weather_active_location(wobj);
+                runtime.weather.invalidate(&loc_name);
+                runtime
+                    .weather
+                    .request_if_needed(&loc_name, lat, lon, dock_hwnd);
+                return WidgetClickOutcome::Repaint;
+            }
+            let locs = weather_locations(wobj);
+            let (chips, _) = weather_city_chip_rects(wobj, inner, dpi);
+            for (cname, cr) in chips {
+                if pt_in(px, py, cr) {
+                    let save_val = locs
+                        .iter()
+                        .find(|(n, _, _)| n.eq_ignore_ascii_case(&cname))
+                        .and_then(|(_, la, lo)| match (la, lo) {
+                            (Some(a), Some(b)) => Some(format!("{a:.4},{b:.4}")),
+                            _ => None,
+                        })
+                        .unwrap_or(cname);
+                    if Config::mutate_file(config_path, |root| {
+                        root["widgets"]["weather"]["active_location"] = json!(save_val);
+                        Ok(())
+                    })
+                    .is_ok()
+                    {
+                        post_reload(dock_hwnd);
+                        return WidgetClickOutcome::ReloadConfig;
+                    }
+                    return WidgetClickOutcome::None;
+                }
+            }
             let _ = shell_exec("open", "bingweather:", "", "Clima", log);
         }
         _ => {}
@@ -3889,6 +4811,73 @@ pub fn handle_todo_wheel(
     } else {
         false
     }
+}
+
+pub fn handle_notes_typing(
+    config_path: &Path,
+    ch_opt: Option<char>,
+    vk: Option<u16>,
+    runtime: &mut SharedWidgetRuntime,
+    dock_hwnd: HWND,
+) -> Option<bool> {
+    let edit_id = runtime.note_edit_id.clone()?;
+    if let Some(code) = vk {
+        if code == 0x08 {
+            runtime.note_edit_buf.pop();
+            return Some(false);
+        }
+        if code == 0x1B {
+            let content = runtime.note_edit_buf.clone();
+            let first_line = content
+                .lines()
+                .next()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(|s| s.chars().take(36).collect::<String>());
+            runtime.note_edit_id = None;
+            runtime.note_edit_buf.clear();
+            let ok = Config::mutate_file(config_path, |root| {
+                if let Some(arr) = root
+                    .pointer_mut("/widgets/notes/notes")
+                    .and_then(|v| v.as_array_mut())
+                {
+                    for item in arr.iter_mut() {
+                        if item.get("id").and_then(|v| v.as_str()) == Some(edit_id.as_str()) {
+                            item["content"] = json!(content);
+                            if let Some(ref title) = first_line {
+                                let cur_t =
+                                    item.get("title").and_then(|v| v.as_str()).unwrap_or("");
+                                if cur_t.is_empty() || cur_t == "Nueva nota" {
+                                    item["title"] = json!(title);
+                                }
+                            }
+                            break;
+                        }
+                    }
+                }
+                Ok(())
+            })
+            .is_ok();
+            if ok {
+                post_reload(dock_hwnd);
+                return Some(true);
+            }
+            return Some(false);
+        }
+        if code == 0x0D {
+            if runtime.note_edit_buf.len() < 480 {
+                runtime.note_edit_buf.push('\n');
+            }
+            return Some(false);
+        }
+    }
+    if let Some(ch) = ch_opt {
+        if ch >= ' ' && runtime.note_edit_buf.len() < 480 {
+            runtime.note_edit_buf.push(ch);
+            return Some(false);
+        }
+    }
+    None
 }
 
 pub fn handle_todo_typing(
@@ -3975,6 +4964,122 @@ impl Default for DesktopWidgetsController {
     }
 }
 
+/// Encuentra la ventana de aplicación normal visible más baja por encima del escritorio
+/// (exactamente igual que `desktop_widgets.py::find_lowest_app_above_desktop`).
+/// En Windows 11, usar `HWND_BOTTOM` esconde los widgets detrás de `Progman`/`WorkerW`.
+fn find_lowest_normal_app_above_desktop(exclude: &HashSet<isize>) -> Option<HWND> {
+    let mut lowest: Option<HWND> = None;
+    let mut cur = unsafe { GetTopWindow(None) }.ok()?;
+    let mut steps = 0usize;
+    while !cur.0.is_null() && steps < 512 {
+        steps += 1;
+        let raw = cur.0 as isize;
+        if !exclude.contains(&raw) && unsafe { IsWindowVisible(cur) }.as_bool() {
+            let mut buf = [0u16; 64];
+            let n = unsafe { GetClassNameW(cur, &mut buf) };
+            let cls = String::from_utf16_lossy(&buf[..n.max(0) as usize]);
+            if cls == "Progman" {
+                break;
+            }
+            if cls == "WorkerW" {
+                let has_dv = unsafe {
+                    FindWindowExW(Some(cur), None, w!("SHELLDLL_DefView"), PCWSTR::null())
+                }
+                .map(|h| !h.0.is_null())
+                .unwrap_or(false);
+                if has_dv {
+                    break;
+                }
+            } else if !cls.starts_with("Alioth")
+                && cls != "Shell_TrayWnd"
+                && cls != "Shell_SecondaryTrayWnd"
+                && cls != "Windows.UI.Core.CoreWindow"
+                && !unsafe { IsIconic(cur) }.as_bool()
+            {
+                let ex = unsafe { GetWindowLongW(cur, GWL_EXSTYLE) } as u32;
+                let is_tool = (ex & WS_EX_TOOLWINDOW.0) != 0;
+                let is_top = (ex & WS_EX_TOPMOST.0) != 0;
+                if !is_tool && !is_top {
+                    lowest = Some(cur);
+                }
+            }
+        }
+        cur = match unsafe { GetWindow(cur, GW_HWNDNEXT) } {
+            Ok(next) => next,
+            Err(_) => break,
+        };
+    }
+    lowest
+}
+
+fn apply_widget_zorder(
+    hwnd: HWND,
+    pinned_to_desktop: bool,
+    force_lift: bool,
+    dock_hwnd: HWND,
+    exclude: &HashSet<isize>,
+) {
+    if hwnd.0.is_null() {
+        return;
+    }
+    unsafe {
+        if force_lift {
+            let _ = SetWindowPos(
+                hwnd,
+                Some(HWND_TOPMOST),
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW,
+            );
+            if !dock_hwnd.0.is_null() {
+                let _ = SetWindowPos(
+                    hwnd,
+                    Some(dock_hwnd),
+                    0,
+                    0,
+                    0,
+                    0,
+                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+                );
+            }
+            return;
+        }
+        if !pinned_to_desktop {
+            let _ = SetWindowPos(
+                hwnd,
+                Some(HWND_TOPMOST),
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW,
+            );
+            return;
+        }
+        let _ = SetWindowPos(
+            hwnd,
+            Some(HWND_NOTOPMOST),
+            0,
+            0,
+            0,
+            0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+        );
+        let anchor = find_lowest_normal_app_above_desktop(exclude).unwrap_or(HWND_TOP);
+        let _ = SetWindowPos(
+            hwnd,
+            Some(anchor),
+            0,
+            0,
+            0,
+            0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW,
+        );
+    }
+}
+
 impl DesktopWidgetsController {
     pub fn new() -> Self {
         Self {
@@ -3986,31 +5091,28 @@ impl DesktopWidgetsController {
         self.windows.clear();
     }
 
+    /// Re-aplica el Z-order correcto de escritorio (encima de Progman/WorkerW, debajo de apps).
+    pub fn refresh_zorder(&mut self, lift_active: bool, dock_hwnd: HWND) {
+        let mut excl: HashSet<isize> = self.windows.values().map(|w| w.hwnd.0 as isize).collect();
+        if !dock_hwnd.0.is_null() {
+            excl.insert(dock_hwnd.0 as isize);
+        }
+        for win in self.windows.values() {
+            apply_widget_zorder(
+                win.hwnd,
+                win.pinned_to_desktop,
+                lift_active && win.pinned_to_desktop,
+                dock_hwnd,
+                &excl,
+            );
+        }
+    }
+
     /// Eleva temporalmente los widgets fijados al escritorio justo debajo de la Dockbar
     /// cuando ésta se revela (si `general.show_widgets_on_dock_hover == true`) y los devuelve
-    /// al fondo (`HWND_BOTTOM`) al ocultarse.
+    /// sobre el escritorio (debajo de apps abiertas) al ocultarse.
     pub fn set_dock_lift(&mut self, active: bool, dock_hwnd: HWND) {
-        for win in self.windows.values() {
-            if !win.pinned_to_desktop || win.hwnd.0.is_null() {
-                continue;
-            }
-            let z = if active && !dock_hwnd.0.is_null() {
-                dock_hwnd
-            } else {
-                HWND_BOTTOM
-            };
-            unsafe {
-                let _ = SetWindowPos(
-                    win.hwnd,
-                    Some(z),
-                    0,
-                    0,
-                    0,
-                    0,
-                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
-                );
-            }
-        }
+        self.refresh_zorder(active, dock_hwnd);
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -4025,6 +5127,7 @@ impl DesktopWidgetsController {
         y_offset: i32,
         log: &mut dyn FnMut(&str),
     ) {
+        runtime.dock_hwnd = dock_hwnd;
         let root = cfg.raw_data();
         for id in WIDGET_IDS {
             let wobj = root.get("widgets").and_then(|w| w.get(id));
@@ -4245,16 +5348,16 @@ impl StandaloneWidgetWindow {
             timer_ms: 0,
         });
         let ptr = (&mut *win as *mut Self) as isize;
+        let mut excl = HashSet::new();
+        excl.insert(hwnd.0 as isize);
+        if !dock_hwnd.0.is_null() {
+            excl.insert(dock_hwnd.0 as isize);
+        }
         unsafe {
             SetWindowLongPtrW(hwnd, GWLP_USERDATA, ptr);
-            let z = if pinned_to_desktop {
-                HWND_BOTTOM
-            } else {
-                HWND_NOTOPMOST
-            };
-            let _ = SetWindowPos(hwnd, Some(z), x, y, w, h, SWP_NOACTIVATE);
             let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
         }
+        apply_widget_zorder(hwnd, pinned_to_desktop, false, dock_hwnd, &excl);
         win.apply_blur();
         win.refresh_timer();
         win.render(log);
@@ -4332,14 +5435,15 @@ impl StandaloneWidgetWindow {
         self.w = w;
         self.h = h;
         if bounds_changed && !self.dragging {
-            let z = if pinned_to_desktop {
-                HWND_BOTTOM
-            } else {
-                HWND_NOTOPMOST
-            };
             unsafe {
-                let _ = SetWindowPos(self.hwnd, Some(z), x, y, w, h, SWP_NOACTIVATE);
+                let _ = SetWindowPos(self.hwnd, None, x, y, w, h, SWP_NOACTIVATE);
             }
+            let mut excl = HashSet::new();
+            excl.insert(self.hwnd.0 as isize);
+            if !self.dock_hwnd.0.is_null() {
+                excl.insert(self.dock_hwnd.0 as isize);
+            }
+            apply_widget_zorder(self.hwnd, pinned_to_desktop, false, self.dock_hwnd, &excl);
         }
         if size_changed {
             let _ = gfx.resize_surface(&self.surface, w as u32, h as u32);
@@ -4368,6 +5472,7 @@ impl StandaloneWidgetWindow {
                 }
             }
             "battery" => 30000,
+            "weather" => 60000,
             "system_monitor" => {
                 let s = wobj
                     .and_then(|o| o.get("update_interval_sec"))
@@ -4799,6 +5904,21 @@ unsafe extern "system" fn widget_wndproc(
                     }
                     return windows::Win32::Foundation::LRESULT(0);
                 }
+            } else if st.id == "notes" {
+                if let Some(reloaded) = unsafe {
+                    handle_notes_typing(
+                        &st.config_path,
+                        None,
+                        Some(vk),
+                        &mut *st.runtime,
+                        st.dock_hwnd,
+                    )
+                } {
+                    if !reloaded {
+                        st.render(&mut noop);
+                    }
+                    return windows::Win32::Foundation::LRESULT(0);
+                }
             }
             unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
         }
@@ -4807,6 +5927,23 @@ unsafe extern "system" fn widget_wndproc(
                 if let Some(ch) = char::from_u32(wparam.0 as u32) {
                     if let Some(reloaded) = unsafe {
                         handle_todo_typing(
+                            &st.config_path,
+                            Some(ch),
+                            None,
+                            &mut *st.runtime,
+                            st.dock_hwnd,
+                        )
+                    } {
+                        if !reloaded {
+                            st.render(&mut noop);
+                        }
+                        return windows::Win32::Foundation::LRESULT(0);
+                    }
+                }
+            } else if st.id == "notes" {
+                if let Some(ch) = char::from_u32(wparam.0 as u32) {
+                    if let Some(reloaded) = unsafe {
+                        handle_notes_typing(
                             &st.config_path,
                             Some(ch),
                             None,

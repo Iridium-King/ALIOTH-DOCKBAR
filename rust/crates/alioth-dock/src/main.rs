@@ -23,6 +23,7 @@ mod side_panels;
 mod spotlight;
 mod surface;
 mod wallpaper_layer;
+mod weather;
 mod window;
 
 use alioth_core::config::Config;
@@ -73,6 +74,7 @@ struct CliOptions {
     y_offset: i32,
     start_settings_server: bool,
     open_settings: bool,
+    desktop_group_recovery: bool,
 }
 
 fn parse_args() -> CliOptions {
@@ -81,6 +83,7 @@ fn parse_args() -> CliOptions {
         y_offset: 0,
         start_settings_server: false,
         open_settings: false,
+        desktop_group_recovery: false,
     };
 
     let mut args = std::env::args().skip(1);
@@ -103,6 +106,9 @@ fn parse_args() -> CliOptions {
             }
             "--open-settings" => {
                 opts.open_settings = true;
+            }
+            "--desktop-group-recovery" => {
+                opts.desktop_group_recovery = true;
             }
             _ => {}
         }
@@ -131,6 +137,10 @@ fn main() {
     }
 
     let opts = parse_args();
+    if opts.desktop_group_recovery {
+        desktop_groups::restore_explorer_desktop_icons();
+        return;
+    }
     let mut logger = Logger::new(data_dir().join("alioth-dock-rs.log"));
     logger.log("=== Iniciando alioth-dock (Rust) ===");
 

@@ -4,14 +4,16 @@ use crate::gfx::{parse_hex_rgb, GfxContext, WindowSurface};
 use crate::icon_extract;
 use crate::icons::load_png_bitmap;
 use crate::launch::shell_exec;
-use crate::settings_server::WM_APP_RELOAD_CONFIG;
+use crate::menu::{show_context_menu, MenuEntry};
+use crate::settings_server::{self, WM_APP_RELOAD_CONFIG};
+use crate::surface::{paint_surface_d2d, set_native_blur, surface_style_spec, system_dpi_scale};
 use alioth_core::config::Config;
 use alioth_core::paths::data_dir;
 use serde_json::json;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
-use windows::core::{w, PCWSTR};
+use windows::core::{w, BOOL, PCWSTR};
 use windows::Win32::Foundation::{HWND, LPARAM, POINT, WPARAM};
 use windows::Win32::Graphics::Direct2D::Common::D2D_RECT_F;
 use windows::Win32::Graphics::Direct2D::{
@@ -29,12 +31,13 @@ use windows::Win32::Graphics::Imaging::{CLSID_WICImagingFactory, IWICImagingFact
 use windows::Win32::System::Com::{CoCreateInstance, CLSCTX_INPROC_SERVER};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, GetCursorPos, GetWindowLongPtrW, LoadCursorW,
-    PostMessageW, RegisterClassExW, SetForegroundWindow, SetWindowLongPtrW, SetWindowPos,
-    ShowWindow, CS_HREDRAW, CS_VREDRAW, GWLP_USERDATA, HICON, HWND_BOTTOM, IDC_ARROW,
-    SWP_NOACTIVATE, SWP_NOSIZE, SW_SHOW, SW_SHOWNOACTIVATE, WM_ACTIVATE, WM_APP, WM_LBUTTONDOWN,
-    WM_LBUTTONUP, WM_MOUSEMOVE, WM_PAINT, WNDCLASSEXW, WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP,
-    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+    CreateWindowExW, DefWindowProcW, DestroyWindow, EnumWindows, FindWindowExW, FindWindowW,
+    GetCursorPos, GetWindowLongPtrW, LoadCursorW, PostMessageW, RegisterClassExW,
+    SetForegroundWindow, SetWindowLongPtrW, SetWindowPos, ShowWindow, CS_HREDRAW, CS_VREDRAW,
+    GWLP_USERDATA, HICON, HWND_BOTTOM, IDC_ARROW, SWP_NOACTIVATE, SWP_NOSIZE, SW_HIDE, SW_SHOW,
+    SW_SHOWNOACTIVATE, WM_ACTIVATE, WM_APP, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_PAINT,
+    WM_RBUTTONUP, WNDCLASSEXW, WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW,
+    WS_EX_TOPMOST, WS_POPUP,
 };
 
 pub const WM_APP_DESKTOP_GROUP_OPEN_POPUP: u32 = WM_APP + 44;
@@ -42,6 +45,81 @@ pub const WM_APP_DESKTOP_GROUP_CLOSE_POPUP: u32 = WM_APP + 45;
 
 const GROUP_CLASS: PCWSTR = w!("AliothDesktopGroupWnd");
 const GROUP_POPUP_CLASS: PCWSTR = w!("AliothDesktopGroupPopupWnd");
+
+struct FindDesktopLvCtx {
+    listview: HWND,
+}
+
+unsafe extern "system" fn enum_find_desktop_lv(hwnd: HWND, lparam: LPARAM) -> BOOL {
+    let ctx = unsafe { &mut *(lparam.0 as *mut FindDesktopLvCtx) };
+    if let Ok(defview) =
+        unsafe { FindWindowExW(Some(hwnd), None, w!("SHELLDLL_DefView"), PCWSTR::null()) }
+    {
+        if !defview.0.is_null() {
+            if let Ok(lv) =
+                unsafe { FindWindowExW(Some(defview), None, w!("SysListView32"), PCWSTR::null()) }
+            {
+                if !lv.0.is_null() {
+                    ctx.listview = lv;
+                    return BOOL(0);
+                }
+            }
+        }
+    }
+    BOOL(1)
+}
+
+fn find_explorer_desktop_listview() -> Option<HWND> {
+    if let Ok(progman) = unsafe { FindWindowW(w!("Progman"), PCWSTR::null()) } {
+        if !progman.0.is_null() {
+            if let Ok(dv) = unsafe {
+                FindWindowExW(Some(progman), None, w!("SHELLDLL_DefView"), PCWSTR::null())
+            } {
+                if !dv.0.is_null() {
+                    if let Ok(lv) = unsafe {
+                        FindWindowExW(Some(dv), None, w!("SysListView32"), PCWSTR::null())
+                    } {
+                        if !lv.0.is_null() {
+                            return Some(lv);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let mut ctx = FindDesktopLvCtx {
+        listview: HWND::default(),
+    };
+    let _ = unsafe {
+        EnumWindows(
+            Some(enum_find_desktop_lv),
+            LPARAM(&mut ctx as *mut _ as isize),
+        )
+    };
+    if ctx.listview.0.is_null() {
+        None
+    } else {
+        Some(ctx.listview)
+    }
+}
+
+/// Restaura la visibilidad de los iconos nativos de Explorer (`SysListView32`).
+/// Invocado al desactivar Desktop Groups, cerrar el proceso o ejecutar `--desktop-group-recovery`.
+pub fn restore_explorer_desktop_icons() {
+    if let Some(lv) = find_explorer_desktop_listview() {
+        unsafe {
+            let _ = ShowWindow(lv, SW_SHOW);
+        }
+    }
+}
+
+fn set_explorer_desktop_icons_visible(visible: bool) {
+    if let Some(lv) = find_explorer_desktop_listview() {
+        unsafe {
+            let _ = ShowWindow(lv, if visible { SW_SHOW } else { SW_HIDE });
+        }
+    }
+}
 
 #[derive(Clone, Debug)]
 pub struct GroupEntryItem {
@@ -55,22 +133,43 @@ pub struct GroupEntryItem {
 pub struct DesktopGroupSpec {
     pub id: String,
     pub name: String,
+    pub is_group: bool,
     pub x: i32,
     pub y: i32,
     pub items: Vec<GroupEntryItem>,
+    pub folder_style: String,
+    pub popup_bg_style: String,
     pub bg_rgb: (u8, u8, u8),
     pub bg_alpha: u8,
+    pub bg_opacity: f32,
     pub outline_enabled: bool,
     pub outline_rgb: (u8, u8, u8),
     pub outline_width: f32,
+    pub show_icon_bg: bool,
     pub card_size: i32,
     pub label_font_size: f32,
+    pub align_to_grid: bool,
+    pub grid_step_x: i32,
+    pub grid_step_y: i32,
+    pub grid_origin_x: i32,
+    pub grid_origin_y: i32,
+    pub dpi: f32,
 }
 
 pub struct DesktopGroupsController {
     specs: Vec<DesktopGroupSpec>,
     cards: HashMap<String, Box<DesktopGroupCard>>,
     popup: Option<Box<DesktopGroupPopup>>,
+    hid_native_icons: bool,
+}
+
+impl Drop for DesktopGroupsController {
+    fn drop(&mut self) {
+        if self.hid_native_icons {
+            restore_explorer_desktop_icons();
+            self.hid_native_icons = false;
+        }
+    }
 }
 
 impl Default for DesktopGroupsController {
@@ -85,6 +184,7 @@ impl DesktopGroupsController {
             specs: Vec::new(),
             cards: HashMap::new(),
             popup: None,
+            hid_native_icons: false,
         }
     }
 
@@ -92,6 +192,10 @@ impl DesktopGroupsController {
         self.popup = None;
         self.cards.clear();
         self.specs.clear();
+        if self.hid_native_icons {
+            restore_explorer_desktop_icons();
+            self.hid_native_icons = false;
+        }
     }
 
     pub fn close_popup(&mut self) {
@@ -109,6 +213,7 @@ impl DesktopGroupsController {
         y_offset: i32,
         log: &mut dyn FnMut(&str),
     ) {
+        let dpi = system_dpi_scale();
         let root = cfg.raw_data();
         let dg = root.get("widgets").and_then(|w| w.get("desktop_groups"));
         let enabled = dg
@@ -120,11 +225,41 @@ impl DesktopGroupsController {
             return;
         }
 
-        let icon_sz = dg
+        let hide_native = y_offset < 1500
+            && dg
+                .and_then(|o| o.get("hide_native_desktop_icons"))
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+        if hide_native && !self.hid_native_icons {
+            set_explorer_desktop_icons_visible(false);
+            self.hid_native_icons = true;
+        } else if !hide_native && self.hid_native_icons {
+            restore_explorer_desktop_icons();
+            self.hid_native_icons = false;
+        }
+
+        let raw_icon_sz = dg
             .and_then(|o| o.get("desktop_icon_size"))
             .and_then(|v| v.as_i64())
             .unwrap_or(48)
-            .clamp(32, 96) as i32;
+            .clamp(32, 96) as f32;
+        let icon_scale = dg
+            .and_then(|o| o.get("group_icon_scale"))
+            .and_then(|v| v.as_f64())
+            .unwrap_or(1.0)
+            .clamp(0.7, 1.6) as f32;
+        let folder_style = dg
+            .and_then(|o| o.get("group_folder_style"))
+            .and_then(|v| v.as_str())
+            .unwrap_or("glass")
+            .trim()
+            .to_ascii_lowercase();
+        let popup_bg_style = dg
+            .and_then(|o| o.get("group_background_style"))
+            .and_then(|v| v.as_str())
+            .unwrap_or("cristal")
+            .trim()
+            .to_ascii_lowercase();
         let bg_hex = dg
             .and_then(|o| o.get("group_background_color"))
             .and_then(|v| v.as_str())
@@ -147,16 +282,54 @@ impl DesktopGroupsController {
             .and_then(|v| v.as_f64())
             .unwrap_or(1.2)
             .clamp(0.5, 4.0) as f32;
-        let label_sz = dg
+        let show_icon_bg = dg
+            .and_then(|o| o.get("show_icon_background"))
+            .and_then(|v| v.as_bool())
+            .unwrap_or(true);
+        let show_extensions = dg
+            .and_then(|o| o.get("show_extensions"))
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+        let show_recycle_bin = dg
+            .and_then(|o| o.get("show_recycle_bin"))
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+        let align_to_grid = dg
+            .and_then(|o| o.get("align_to_grid"))
+            .and_then(|v| v.as_bool())
+            .unwrap_or(true);
+        let spacing_x = dg
+            .and_then(|o| o.get("spacing_x"))
+            .and_then(|v| v.as_i64())
+            .unwrap_or(16)
+            .clamp(4, 80) as f32;
+        let spacing_y = dg
+            .and_then(|o| o.get("spacing_y"))
+            .and_then(|v| v.as_i64())
+            .unwrap_or(16)
+            .clamp(4, 80) as f32;
+        let label_sz = (dg
             .and_then(|o| o.get("label_font_size"))
             .and_then(|v| v.as_f64())
             .unwrap_or(11.0)
-            .clamp(8.0, 18.0) as f32;
+            .clamp(8.0, 18.0) as f32)
+            * dpi;
 
+        let custom_icons = dg
+            .and_then(|o| o.get("custom_icons"))
+            .and_then(|v| v.as_object());
         let bg_rgb = parse_hex_rgb(bg_hex);
         let out_rgb = parse_hex_rgb(out_hex);
         let bg_alpha = (bg_op * 235.0).round() as u8;
-        let card_size = (icon_sz + 46).clamp(84, 152);
+        let card_size = (((raw_icon_sz + 38.0) * icon_scale) * dpi)
+            .round()
+            .clamp(76.0 * dpi, 168.0 * dpi) as i32;
+        let grid_step_x = (card_size + (spacing_x * dpi).round() as i32).max(card_size + 8);
+        let grid_step_y =
+            (card_size + (28.0 * dpi).round() as i32 + (spacing_y * dpi).round() as i32)
+                .max(card_size + 28);
+        let grid_origin_x = (24.0 * dpi).round() as i32;
+        let grid_origin_y = (24.0 * dpi).round() as i32;
 
         let positions = dg
             .and_then(|o| o.get("positions"))
@@ -169,6 +342,8 @@ impl DesktopGroupsController {
 
         let mut next_specs = Vec::new();
         let mut active_ids = Vec::new();
+        let mut grouped_targets: HashSet<String> = HashSet::new();
+
         for (idx, g) in groups.iter().enumerate() {
             let gid = g
                 .get("id")
@@ -189,14 +364,18 @@ impl DesktopGroupsController {
             let pos_obj = positions
                 .and_then(|m| m.get(&gid))
                 .and_then(|v| v.as_object());
+            let default_x = grid_origin_x + (idx as i32) * grid_step_x;
+            let default_y = grid_origin_y;
             let raw_x = pos_obj
                 .and_then(|p| p.get("x"))
                 .and_then(|v| v.as_i64())
-                .unwrap_or(120 + (idx as i64) * 124) as i32;
+                .map(|v| v as i32)
+                .unwrap_or(default_x);
             let raw_y = pos_obj
                 .and_then(|p| p.get("y"))
                 .and_then(|v| v.as_i64())
-                .unwrap_or(140) as i32;
+                .map(|v| v as i32)
+                .unwrap_or(default_y);
             let y = raw_y + if y_offset >= 1500 { y_offset } else { 0 };
 
             let items_arr = g
@@ -207,27 +386,42 @@ impl DesktopGroupsController {
                 .unwrap_or(&[]);
             let items: Vec<GroupEntryItem> = items_arr
                 .iter()
-                .map(|it| GroupEntryItem {
-                    name: it
-                        .get("name")
-                        .and_then(|v| v.as_str())
-                        .unwrap_or("Elemento")
-                        .to_string(),
-                    target: it
+                .map(|it| {
+                    let target = it
                         .get("target")
                         .and_then(|v| v.as_str())
                         .unwrap_or("")
-                        .to_string(),
-                    args: it
-                        .get("args")
-                        .and_then(|v| v.as_str())
-                        .unwrap_or("")
-                        .to_string(),
-                    icon_path: it
+                        .to_string();
+                    if !target.trim().is_empty() {
+                        grouped_targets.insert(target.trim().to_ascii_lowercase());
+                    }
+                    let raw_icon = it
                         .get("icon_path")
                         .and_then(|v| v.as_str())
                         .unwrap_or("")
-                        .to_string(),
+                        .to_string();
+                    let icon_path = if raw_icon.is_empty() {
+                        custom_icons
+                            .and_then(|m| m.get(&target).and_then(|v| v.as_str()))
+                            .unwrap_or("")
+                            .to_string()
+                    } else {
+                        raw_icon
+                    };
+                    GroupEntryItem {
+                        name: it
+                            .get("name")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("Elemento")
+                            .to_string(),
+                        target,
+                        args: it
+                            .get("args")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("")
+                            .to_string(),
+                        icon_path,
+                    }
                 })
                 .collect();
 
@@ -235,17 +429,89 @@ impl DesktopGroupsController {
             next_specs.push(DesktopGroupSpec {
                 id: gid,
                 name: gname,
+                is_group: true,
                 x: raw_x,
                 y,
                 items,
+                folder_style: folder_style.clone(),
+                popup_bg_style: popup_bg_style.clone(),
                 bg_rgb,
                 bg_alpha,
+                bg_opacity: bg_op,
                 outline_enabled: out_en,
                 outline_rgb: out_rgb,
-                outline_width: out_w,
+                outline_width: out_w * dpi,
+                show_icon_bg,
                 card_size,
                 label_font_size: label_sz,
+                align_to_grid,
+                grid_step_x,
+                grid_step_y,
+                grid_origin_x,
+                grid_origin_y,
+                dpi,
             });
+        }
+
+        // Opcional: iconos sueltos del escritorio cuando el usuario oculta los iconos nativos de Explorer
+        if hide_native {
+            let mut loose =
+                scan_desktop_loose_items(&grouped_targets, show_extensions, custom_icons);
+            if show_recycle_bin {
+                loose.insert(
+                    0,
+                    GroupEntryItem {
+                        name: "Papelera".to_string(),
+                        target: "shell:RecycleBinFolder".to_string(),
+                        args: String::new(),
+                        icon_path: String::new(),
+                    },
+                );
+            }
+            for (li, entry) in loose.into_iter().take(24).enumerate() {
+                let lid = format!("desk_{}", entry.name.to_ascii_lowercase());
+                let pos_obj = positions
+                    .and_then(|m| m.get(&lid))
+                    .and_then(|v| v.as_object());
+                let col = (li / 6) as i32;
+                let row = ((li % 6) + 1) as i32;
+                let raw_x = pos_obj
+                    .and_then(|p| p.get("x"))
+                    .and_then(|v| v.as_i64())
+                    .map(|v| v as i32)
+                    .unwrap_or(grid_origin_x + col * grid_step_x);
+                let raw_y = pos_obj
+                    .and_then(|p| p.get("y"))
+                    .and_then(|v| v.as_i64())
+                    .map(|v| v as i32)
+                    .unwrap_or(grid_origin_y + row * grid_step_y);
+                active_ids.push(lid.clone());
+                next_specs.push(DesktopGroupSpec {
+                    id: lid,
+                    name: entry.name.clone(),
+                    is_group: false,
+                    x: raw_x,
+                    y: raw_y,
+                    items: vec![entry],
+                    folder_style: folder_style.clone(),
+                    popup_bg_style: popup_bg_style.clone(),
+                    bg_rgb,
+                    bg_alpha,
+                    bg_opacity: bg_op,
+                    outline_enabled: out_en,
+                    outline_rgb: out_rgb,
+                    outline_width: out_w * dpi,
+                    show_icon_bg,
+                    card_size,
+                    label_font_size: label_sz,
+                    align_to_grid,
+                    grid_step_x,
+                    grid_step_y,
+                    grid_origin_x,
+                    grid_origin_y,
+                    dpi,
+                });
+            }
         }
 
         self.cards.retain(|k, _| active_ids.contains(k));
@@ -291,6 +557,14 @@ impl DesktopGroupsController {
         let Some(spec) = self.specs.get(idx).cloned() else {
             return;
         };
+        if !spec.is_group {
+            if let Some(it) = spec.items.first() {
+                if !it.target.is_empty() {
+                    let _ = shell_exec("open", &it.target, &it.args, &it.name, log);
+                }
+            }
+            return;
+        }
         if let Some(p) = self.popup.as_ref() {
             if p.spec.id == spec.id {
                 self.popup = None;
@@ -310,6 +584,69 @@ impl DesktopGroupsController {
             Err(e) => log(&format!("[DESKGROUP] Error creando popup: {e}")),
         }
     }
+}
+
+fn scan_desktop_loose_items(
+    grouped_targets: &HashSet<String>,
+    show_extensions: bool,
+    custom_icons: Option<&serde_json::Map<String, serde_json::Value>>,
+) -> Vec<GroupEntryItem> {
+    let mut dirs = Vec::new();
+    if let Ok(profile) = std::env::var("USERPROFILE") {
+        dirs.push(PathBuf::from(profile).join("Desktop"));
+    }
+    if let Ok(public) = std::env::var("PUBLIC") {
+        dirs.push(PathBuf::from(public).join("Desktop"));
+    }
+    let mut out = Vec::new();
+    let mut seen = HashSet::new();
+    for dir in dirs {
+        let Ok(rd) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in rd.flatten() {
+            let p = entry.path();
+            let fname = p
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("")
+                .to_string();
+            if fname.is_empty()
+                || fname.eq_ignore_ascii_case("desktop.ini")
+                || fname.starts_with('.')
+            {
+                continue;
+            }
+            let target = p.to_string_lossy().to_string();
+            let tlow = target.to_ascii_lowercase();
+            if grouped_targets.contains(&tlow) || !seen.insert(tlow) {
+                continue;
+            }
+            let display_name = if show_extensions || p.is_dir() {
+                fname.clone()
+            } else {
+                p.file_stem()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or(&fname)
+                    .to_string()
+            };
+            let icon_path = custom_icons
+                .and_then(|m| {
+                    m.get(&target)
+                        .or_else(|| m.get(&fname))
+                        .and_then(|v| v.as_str())
+                })
+                .unwrap_or("")
+                .to_string();
+            out.push(GroupEntryItem {
+                name: display_name,
+                target,
+                args: String::new(),
+                icon_path,
+            });
+        }
+    }
+    out
 }
 
 fn load_item_bmp(
@@ -400,7 +737,7 @@ impl DesktopGroupCard {
         let hinst =
             unsafe { GetModuleHandleW(None) }.map_err(|e| format!("GetModuleHandleW: {e}"))?;
         let w = spec.card_size;
-        let h = spec.card_size + 26;
+        let h = spec.card_size + (26.0 * spec.dpi).round() as i32;
         let x = spec.x;
         let y = spec.y;
         let hwnd = unsafe {
@@ -476,7 +813,7 @@ impl DesktopGroupCard {
     ) {
         self.idx = idx;
         let nw = spec.card_size;
-        let nh = spec.card_size + 26;
+        let nh = spec.card_size + (26.0 * spec.dpi).round() as i32;
         let nx = spec.x;
         let ny = spec.y;
         let size_changed = nw != self.w || nh != self.h;
@@ -500,60 +837,108 @@ impl DesktopGroupCard {
     fn render(&self, log: &mut dyn FnMut(&str)) {
         self.surface.begin_draw();
         let ctx = &self.surface.d2d_ctx;
+        let d = self.spec.dpi;
         let w = self.w as f32;
-        let box_s = (self.w as f32) - 8.0;
+        let pad_out = 4.0 * d;
+        let box_s = (w - pad_out * 2.0).max(24.0);
         let box_rect = D2D_RECT_F {
-            left: 4.0,
-            top: 4.0,
-            right: 4.0 + box_s,
-            bottom: 4.0 + box_s,
+            left: pad_out,
+            top: pad_out,
+            right: pad_out + box_s,
+            bottom: pad_out + box_s,
+        };
+        let rad = if self.spec.folder_style == "circle" {
+            box_s * 0.5
+        } else {
+            16.0 * d
         };
         let rr = D2D1_ROUNDED_RECT {
             rect: box_rect,
-            radiusX: 16.0,
-            radiusY: 16.0,
+            radiusX: rad,
+            radiusY: rad,
         };
-        set_rgba(
-            &self.brush,
-            self.spec.bg_rgb.0,
-            self.spec.bg_rgb.1,
-            self.spec.bg_rgb.2,
-            self.spec.bg_alpha,
-        );
-        unsafe {
-            ctx.FillRoundedRectangle(&rr, &self.brush);
-        }
-        if self.spec.outline_enabled {
+        if self.spec.is_group || self.spec.show_icon_bg {
+            let fill_a = match self.spec.folder_style.as_str() {
+                "outline" => 26,
+                "acrylic" => self.spec.bg_alpha.min(180),
+                _ => self.spec.bg_alpha,
+            };
             set_rgba(
                 &self.brush,
-                self.spec.outline_rgb.0,
-                self.spec.outline_rgb.1,
-                self.spec.outline_rgb.2,
-                210,
+                self.spec.bg_rgb.0,
+                self.spec.bg_rgb.1,
+                self.spec.bg_rgb.2,
+                fill_a,
             );
             unsafe {
-                ctx.DrawRoundedRectangle(
-                    &rr,
+                ctx.FillRoundedRectangle(&rr, &self.brush);
+            }
+            if self.spec.outline_enabled || self.spec.folder_style == "outline" {
+                set_rgba(
                     &self.brush,
-                    self.spec.outline_width,
-                    Some(&self.stroke),
+                    self.spec.outline_rgb.0,
+                    self.spec.outline_rgb.1,
+                    self.spec.outline_rgb.2,
+                    210,
                 );
+                unsafe {
+                    ctx.DrawRoundedRectangle(
+                        &rr,
+                        &self.brush,
+                        self.spec.outline_width,
+                        Some(&self.stroke),
+                    );
+                }
             }
         }
 
-        // 2x2 mini iconos
-        let pad = 10.0;
-        let gap = 6.0;
-        let cell = (box_s - pad * 2.0 - gap) * 0.5;
         let gfx = unsafe { &*self.gfx };
-        for (i, it) in self.spec.items.iter().take(4).enumerate() {
-            let col = (i % 2) as f32;
-            let row = (i / 2) as f32;
+        if self.spec.is_group {
+            // 2x2 mini iconos
+            let pad = 10.0 * d;
+            let gap = 6.0 * d;
+            let cell = ((box_s - pad * 2.0 - gap) * 0.5).max(8.0);
+            for (i, it) in self.spec.items.iter().take(4).enumerate() {
+                let col = (i % 2) as f32;
+                let row = (i / 2) as f32;
+                let r = D2D_RECT_F {
+                    left: box_rect.left + pad + col * (cell + gap),
+                    top: box_rect.top + pad + row * (cell + gap),
+                    right: box_rect.left + pad + col * (cell + gap) + cell,
+                    bottom: box_rect.top + pad + row * (cell + gap) + cell,
+                };
+                if let Some(bmp) = load_item_bmp(gfx, it, self.runtime, log) {
+                    unsafe {
+                        ctx.DrawBitmap(
+                            &bmp,
+                            Some(&r),
+                            1.0,
+                            D2D1_INTERPOLATION_MODE_MULTI_SAMPLE_LINEAR,
+                            None,
+                            None,
+                        );
+                    }
+                } else {
+                    set_rgba(&self.brush, 255, 255, 255, 45);
+                    unsafe {
+                        ctx.FillRoundedRectangle(
+                            &D2D1_ROUNDED_RECT {
+                                rect: r,
+                                radiusX: 6.0 * d,
+                                radiusY: 6.0 * d,
+                            },
+                            &self.brush,
+                        );
+                    }
+                }
+            }
+        } else if let Some(it) = self.spec.items.first() {
+            let ip = 12.0 * d;
             let r = D2D_RECT_F {
-                left: box_rect.left + pad + col * (cell + gap),
-                top: box_rect.top + pad + row * (cell + gap),
-                right: box_rect.left + pad + col * (cell + gap) + cell,
-                bottom: box_rect.top + pad + row * (cell + gap) + cell,
+                left: box_rect.left + ip,
+                top: box_rect.top + ip,
+                right: box_rect.right - ip,
+                bottom: box_rect.bottom - ip,
             };
             if let Some(bmp) = load_item_bmp(gfx, it, self.runtime, log) {
                 unsafe {
@@ -564,18 +949,6 @@ impl DesktopGroupCard {
                         D2D1_INTERPOLATION_MODE_MULTI_SAMPLE_LINEAR,
                         None,
                         None,
-                    );
-                }
-            } else {
-                set_rgba(&self.brush, 255, 255, 255, 45);
-                unsafe {
-                    ctx.FillRoundedRectangle(
-                        &D2D1_ROUNDED_RECT {
-                            rect: r,
-                            radiusX: 6.0,
-                            radiusY: 6.0,
-                        },
-                        &self.brush,
                     );
                 }
             }
@@ -595,7 +968,7 @@ impl DesktopGroupCard {
                     &fmt,
                     &D2D_RECT_F {
                         left: 2.0,
-                        top: box_rect.bottom + 2.0,
+                        top: box_rect.bottom + 2.0 * d,
                         right: w - 2.0,
                         bottom: self.h as f32,
                     },
@@ -646,11 +1019,12 @@ impl DesktopGroupPopup {
         ensure_popup_class()?;
         let hinst =
             unsafe { GetModuleHandleW(None) }.map_err(|e| format!("GetModuleHandleW: {e}"))?;
+        let d = spec.dpi;
         let count = spec.items.len().max(1);
         let cols = count.clamp(2, 4);
         let rows = count.div_ceil(cols).clamp(1, 4);
-        let w = (cols as i32 * 84 + 32).max(220);
-        let h = (rows as i32 * 76 + 54).max(150);
+        let w = (((cols as f32 * 86.0 + 32.0) * d).round() as i32).max((220.0 * d).round() as i32);
+        let h = (((rows as f32 * 78.0 + 54.0) * d).round() as i32).max((150.0 * d).round() as i32);
 
         let pt = POINT {
             x: spec.x,
@@ -719,6 +1093,12 @@ impl DesktopGroupPopup {
             h,
         });
         let ptr = (&mut *pop as *mut Self) as isize;
+        let sspec = surface_style_spec(&pop.spec.popup_bg_style, false);
+        set_native_blur(
+            hwnd,
+            sspec.wants_blur && pop.spec.bg_opacity > 0.02,
+            Some((w, h, (sspec.radius * pop.spec.dpi).round() as i32)),
+        );
         unsafe {
             SetWindowLongPtrW(hwnd, GWLP_USERDATA, ptr);
             let _ = ShowWindow(hwnd, SW_SHOW);
@@ -732,28 +1112,30 @@ impl DesktopGroupPopup {
         self.surface.begin_draw();
         let ctx = &self.surface.d2d_ctx;
         let gfx = unsafe { &*self.gfx };
+        let d = self.spec.dpi;
         let w = self.w as f32;
         let h = self.h as f32;
-        let panel = D2D1_ROUNDED_RECT {
-            rect: D2D_RECT_F {
-                left: 1.0,
-                top: 1.0,
-                right: w - 1.0,
-                bottom: h - 1.0,
-            },
-            radiusX: 18.0,
-            radiusY: 18.0,
+        let panel_rect = D2D_RECT_F {
+            left: 1.0,
+            top: 1.0,
+            right: w - 1.0,
+            bottom: h - 1.0,
         };
-        set_rgba(&self.brush, 22, 26, 38, 240);
-        unsafe {
-            ctx.FillRoundedRectangle(&panel, &self.brush);
-        }
-        set_rgba(&self.brush, 255, 255, 255, 48);
-        unsafe {
-            ctx.DrawRoundedRectangle(&panel, &self.brush, 1.0, Some(&self.stroke));
-        }
+        paint_surface_d2d(
+            ctx,
+            &self.brush,
+            &self.stroke,
+            panel_rect,
+            &self.spec.popup_bg_style,
+            self.spec.bg_opacity,
+            "",
+            None,
+            0.0,
+            false,
+            d,
+        );
 
-        if let Ok(fmt) = gfx.create_text_format("Segoe UI", 13.0, true, false) {
+        if let Ok(fmt) = gfx.create_text_format("Segoe UI", 13.0 * d, true, false) {
             unsafe {
                 let _ = fmt.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING);
                 let _ = fmt.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
@@ -763,10 +1145,10 @@ impl DesktopGroupPopup {
                     &u16s,
                     &fmt,
                     &D2D_RECT_F {
-                        left: 16.0,
-                        top: 8.0,
-                        right: w - 16.0,
-                        bottom: 36.0,
+                        left: 16.0 * d,
+                        top: 8.0 * d,
+                        right: w - 16.0 * d,
+                        bottom: 36.0 * d,
                     },
                     &self.brush,
                     D2D1_DRAW_TEXT_OPTIONS_CLIP,
@@ -776,17 +1158,18 @@ impl DesktopGroupPopup {
         }
 
         let cols = self.spec.items.len().clamp(2, 4);
-        let cw = (w - 24.0) / (cols as f32);
+        let cw = (w - 24.0 * d) / (cols as f32);
+        let ico_sz = 38.0 * d;
         for (i, it) in self.spec.items.iter().enumerate() {
             let col = i % cols;
             let row = i / cols;
-            let x1 = 12.0 + (col as f32) * cw;
-            let y1 = 44.0 + (row as f32) * 74.0;
+            let x1 = 12.0 * d + (col as f32) * cw;
+            let y1 = 44.0 * d + (row as f32) * (76.0 * d);
             let icon_r = D2D_RECT_F {
-                left: x1 + (cw - 38.0) * 0.5,
-                top: y1 + 4.0,
-                right: x1 + (cw + 38.0) * 0.5,
-                bottom: y1 + 42.0,
+                left: x1 + (cw - ico_sz) * 0.5,
+                top: y1 + 4.0 * d,
+                right: x1 + (cw + ico_sz) * 0.5,
+                bottom: y1 + 4.0 * d + ico_sz,
             };
             if let Some(bmp) = load_item_bmp(gfx, it, self.runtime, log) {
                 unsafe {
@@ -800,7 +1183,7 @@ impl DesktopGroupPopup {
                     );
                 }
             }
-            if let Ok(lfmt) = gfx.create_text_format("Segoe UI", 10.0, false, false) {
+            if let Ok(lfmt) = gfx.create_text_format("Segoe UI", 10.0 * d, false, false) {
                 unsafe {
                     let _ = lfmt.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
                     let _ = lfmt.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
@@ -811,10 +1194,10 @@ impl DesktopGroupPopup {
                         &u16s,
                         &lfmt,
                         &D2D_RECT_F {
-                            left: x1 + 2.0,
-                            top: y1 + 46.0,
-                            right: x1 + cw - 2.0,
-                            bottom: y1 + 68.0,
+                            left: x1 + 2.0 * d,
+                            top: y1 + 46.0 * d,
+                            right: x1 + cw - 2.0 * d,
+                            bottom: y1 + 68.0 * d,
                         },
                         &self.brush,
                         D2D1_DRAW_TEXT_OPTIONS_CLIP,
@@ -930,11 +1313,28 @@ unsafe extern "system" fn group_card_wndproc(
                 st.dragging = false;
                 if st.moved {
                     let gid = st.spec.id.clone();
-                    let sx = st.x;
-                    let sy = if st.y_offset >= 1500 {
+                    let raw_sy = if st.y_offset >= 1500 {
                         st.y - st.y_offset
                     } else {
                         st.y
+                    };
+                    let (sx, sy) = if st.spec.align_to_grid
+                        && st.spec.grid_step_x > 0
+                        && st.spec.grid_step_y > 0
+                    {
+                        let gx = st.spec.grid_origin_x
+                            + (((st.x - st.spec.grid_origin_x) as f32)
+                                / (st.spec.grid_step_x as f32))
+                                .round() as i32
+                                * st.spec.grid_step_x;
+                        let gy = st.spec.grid_origin_y
+                            + (((raw_sy - st.spec.grid_origin_y) as f32)
+                                / (st.spec.grid_step_y as f32))
+                                .round() as i32
+                                * st.spec.grid_step_y;
+                        (gx.max(8), gy.max(8))
+                    } else {
+                        (st.x, raw_sy)
                     };
                     if Config::mutate_file(&st.config_path, |root| {
                         root["widgets"]["desktop_groups"]["positions"][&gid] =
@@ -966,6 +1366,45 @@ unsafe extern "system" fn group_card_wndproc(
             }
             windows::Win32::Foundation::LRESULT(0)
         }
+        WM_RBUTTONUP => {
+            let mut pt = POINT::default();
+            let _ = unsafe { GetCursorPos(&mut pt) };
+            let entries = vec![
+                MenuEntry::header(&st.spec.name),
+                MenuEntry::action(
+                    1,
+                    if st.spec.is_group {
+                        "Abrir grupo"
+                    } else {
+                        "Abrir"
+                    },
+                ),
+                MenuEntry::separator(),
+                MenuEntry::accent(2, "Configurar grupos de escritorio..."),
+            ];
+            let picked = unsafe { show_context_menu(&*st.gfx, hwnd, pt, &entries, 0.86) };
+            match picked {
+                Some(1) if !st.dock_hwnd.0.is_null() => unsafe {
+                    let _ = PostMessageW(
+                        Some(st.dock_hwnd),
+                        WM_APP_DESKTOP_GROUP_OPEN_POPUP,
+                        WPARAM(st.idx),
+                        LPARAM(0),
+                    );
+                },
+                Some(2) => {
+                    let _ = settings_server::open_settings_ui(
+                        &st.config_path,
+                        st.dock_hwnd.0 as usize,
+                        Some("desktop_groups"),
+                        None,
+                        None,
+                    );
+                }
+                _ => {}
+            }
+            windows::Win32::Foundation::LRESULT(0)
+        }
         _ => unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) },
     }
 }
@@ -992,11 +1431,12 @@ unsafe extern "system" fn group_popup_wndproc(
         WM_LBUTTONDOWN => {
             let x = (lparam.0 & 0xFFFF) as i16 as f32;
             let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as f32;
+            let d = st.spec.dpi;
             let cols = st.spec.items.len().clamp(2, 4);
-            let cw = ((st.w as f32) - 24.0) / (cols as f32);
-            if y >= 44.0 {
-                let col = ((x - 12.0) / cw).floor() as isize;
-                let row = ((y - 44.0) / 74.0).floor() as isize;
+            let cw = ((st.w as f32) - 24.0 * d) / (cols as f32);
+            if y >= 44.0 * d {
+                let col = ((x - 12.0 * d) / cw).floor() as isize;
+                let row = ((y - 44.0 * d) / (76.0 * d)).floor() as isize;
                 if col >= 0 && col < cols as isize && row >= 0 {
                     let idx = (row as usize) * cols + (col as usize);
                     if let Some(it) = st.spec.items.get(idx) {

@@ -1426,6 +1426,7 @@ pub fn run_dock(
             } else {
                 autohide.sync_tucked_zorder();
             }
+            desktop_widgets.refresh_zorder(last_widget_lift, hwnd);
         }
 
         if input.autohide_watch_tick {

@@ -1,6 +1,6 @@
 use crate::desktop_widgets::{
-    draw_widget_card, handle_todo_typing, handle_todo_wheel, handle_widget_click,
-    widget_natural_size, SharedWidgetRuntime, WidgetClickOutcome,
+    draw_widget_card, handle_notes_typing, handle_todo_typing, handle_todo_wheel,
+    handle_widget_click, widget_natural_size, SharedWidgetRuntime, WidgetClickOutcome,
 };
 use crate::effects::set_rgba;
 use crate::gfx::{parse_hex_rgb, GfxContext, WindowSurface};
@@ -382,6 +382,7 @@ impl SidePanelsController {
         y_offset: i32,
         log: &mut dyn FnMut(&str),
     ) {
+        runtime.dock_hwnd = dock_hwnd;
         self.left_cfg = SidePanelConfig::from_config(cfg, PanelSide::Left);
         self.right_cfg = SidePanelConfig::from_config(cfg, PanelSide::Right);
 
@@ -1585,6 +1586,15 @@ unsafe extern "system" fn panel_wndproc(
                     &mut *st.runtime,
                     st.dock_hwnd,
                 )
+                .or_else(|| {
+                    handle_notes_typing(
+                        &st.config_path,
+                        None,
+                        Some(vk),
+                        &mut *st.runtime,
+                        st.dock_hwnd,
+                    )
+                })
             } {
                 if !reloaded {
                     st.render(&mut noop);
@@ -1603,6 +1613,15 @@ unsafe extern "system" fn panel_wndproc(
                         &mut *st.runtime,
                         st.dock_hwnd,
                     )
+                    .or_else(|| {
+                        handle_notes_typing(
+                            &st.config_path,
+                            Some(ch),
+                            None,
+                            &mut *st.runtime,
+                            st.dock_hwnd,
+                        )
+                    })
                 } {
                     if !reloaded {
                         st.render(&mut noop);

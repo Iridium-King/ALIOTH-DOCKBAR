@@ -1,11 +1,11 @@
 use crate::effects::set_rgba;
-use crate::gfx::{parse_hex_rgb, GfxContext, WindowSurface};
+use crate::gfx::{load_bitmap_from_bgra_ctx, parse_hex_rgb, GfxContext, WindowSurface};
 use crate::icons::load_png_bitmap;
 use alioth_core::config::Config;
 use std::f32::consts::PI;
 use std::sync::OnceLock;
-use windows::core::{w, Interface, BOOL, PCWSTR};
-use windows::Win32::Foundation::{HWND, LPARAM, POINT, RECT, WPARAM};
+use windows::core::{w, Interface, BOOL, HSTRING, PCWSTR};
+use windows::Win32::Foundation::{GENERIC_READ, HWND, LPARAM, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Direct2D::Common::{D2D1_COLOR_F, D2D1_GRADIENT_STOP, D2D_RECT_F};
 use windows::Win32::Graphics::Direct2D::{
     ID2D1Bitmap1, ID2D1RenderTarget, ID2D1SolidColorBrush, D2D1_BRUSH_PROPERTIES,
@@ -15,7 +15,11 @@ use windows::Win32::Graphics::Direct2D::{
 use windows::Win32::Graphics::Gdi::{
     MonitorFromPoint, ScreenToClient, ValidateRect, MONITOR_DEFAULTTOPRIMARY,
 };
-use windows::Win32::Graphics::Imaging::{CLSID_WICImagingFactory, IWICImagingFactory};
+use windows::Win32::Graphics::Imaging::{
+    CLSID_WICImagingFactory, GUID_WICPixelFormat32bppPBGRA, IWICImagingFactory,
+    WICBitmapDitherTypeNone, WICBitmapInterpolationModeFant, WICBitmapPaletteTypeCustom,
+    WICDecodeMetadataCacheOnDemand,
+};
 use windows::Win32::System::Com::{CoCreateInstance, CLSCTX_INPROC_SERVER};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::WindowsAndMessaging::{
@@ -41,6 +45,7 @@ pub struct WallpaperConfig {
     pub gradient_direction: String,
     pub image_path: String,
     pub fit: String,
+    pub blur_radius: f32,
     pub dim_opacity: f32,
     pub opacity: f32,
     pub monitor_mode: String,
@@ -74,6 +79,7 @@ impl WallpaperConfig {
             gradient_direction: get_str("gradient_direction", "diagonal").to_ascii_lowercase(),
             image_path: get_str("image_path", ""),
             fit: get_str("fit", "cover").to_ascii_lowercase(),
+            blur_radius: get_f("blur_radius", 0.0).clamp(0.0, 30.0),
             dim_opacity: get_f("dim_opacity", 0.0).clamp(0.0, 0.92),
             opacity: get_f("opacity", 1.0).clamp(0.05, 1.0),
             monitor_mode: get_str("monitor_mode", "all").to_ascii_lowercase(),
@@ -174,6 +180,116 @@ fn target_wallpaper_bounds(cfg: &WallpaperConfig, y_offset: i32) -> (i32, i32, i
     }
 }
 
+fn box_blur_bgra_3pass(buf: &mut [u8], w: usize, h: usize, radius: usize) {
+    if radius == 0 || w < 2 || h < 2 || buf.len() < w * h * 4 {
+        return;
+    }
+    let r = radius.min(w.max(h) / 2);
+    let mut tmp = vec![0u8; w * h * 4];
+    for _ in 0..3 {
+        // Horizontal
+        for y in 0..h {
+            let row = y * w * 4;
+            for c in 0..4 {
+                let mut sum: u32 = 0;
+                let mut cnt: u32 = 0;
+                for x in 0..=r.min(w - 1) {
+                    sum += u32::from(buf[row + x * 4 + c]);
+                    cnt += 1;
+                }
+                for x in 0..w {
+                    tmp[row + x * 4 + c] = (sum / cnt.max(1)) as u8;
+                    if x + r + 1 < w {
+                        sum += u32::from(buf[row + (x + r + 1) * 4 + c]);
+                        cnt += 1;
+                    }
+                    if x >= r {
+                        sum -= u32::from(buf[row + (x - r) * 4 + c]);
+                        cnt -= 1;
+                    }
+                }
+            }
+        }
+        // Vertical
+        for x in 0..w {
+            for c in 0..4 {
+                let mut sum: u32 = 0;
+                let mut cnt: u32 = 0;
+                for y in 0..=r.min(h - 1) {
+                    sum += u32::from(tmp[(y * w + x) * 4 + c]);
+                    cnt += 1;
+                }
+                for y in 0..h {
+                    buf[(y * w + x) * 4 + c] = (sum / cnt.max(1)) as u8;
+                    if y + r + 1 < h {
+                        sum += u32::from(tmp[((y + r + 1) * w + x) * 4 + c]);
+                        cnt += 1;
+                    }
+                    if y >= r {
+                        sum -= u32::from(tmp[((y - r) * w + x) * 4 + c]);
+                        cnt -= 1;
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn load_blurred_wallpaper_bitmap(
+    wic: &IWICImagingFactory,
+    gfx: &GfxContext,
+    path: &str,
+    max_dim: u32,
+    blur_radius: f32,
+) -> Option<ID2D1Bitmap1> {
+    let hpath = HSTRING::from(path);
+    let decoder = unsafe {
+        wic.CreateDecoderFromFilename(&hpath, None, GENERIC_READ, WICDecodeMetadataCacheOnDemand)
+    }
+    .ok()?;
+    let frame = unsafe { decoder.GetFrame(0) }.ok()?;
+    let mut ow = 0u32;
+    let mut oh = 0u32;
+    unsafe { frame.GetSize(&mut ow, &mut oh) }.ok()?;
+    if ow == 0 || oh == 0 {
+        return None;
+    }
+    // Para blur rápido y ligero en RAM, limitamos a 1280px (el blur suaviza el reescalado GPU)
+    let limit = max_dim.clamp(256, 1280);
+    let (tw, th) = if ow.max(oh) > limit {
+        let s = f64::from(limit) / f64::from(ow.max(oh));
+        (
+            ((f64::from(ow) * s).round() as u32).max(1),
+            ((f64::from(oh) * s).round() as u32).max(1),
+        )
+    } else {
+        (ow, oh)
+    };
+
+    let scaler = unsafe { wic.CreateBitmapScaler() }.ok()?;
+    unsafe { scaler.Initialize(&frame, tw, th, WICBitmapInterpolationModeFant) }.ok()?;
+    let conv = unsafe { wic.CreateFormatConverter() }.ok()?;
+    unsafe {
+        conv.Initialize(
+            &scaler,
+            &GUID_WICPixelFormat32bppPBGRA,
+            WICBitmapDitherTypeNone,
+            None,
+            0.0,
+            WICBitmapPaletteTypeCustom,
+        )
+    }
+    .ok()?;
+
+    let stride = tw * 4;
+    let mut buf = vec![0u8; (stride * th) as usize];
+    unsafe { conv.CopyPixels(std::ptr::null(), stride, &mut buf) }.ok()?;
+    let scaled_r =
+        ((blur_radius * (tw as f32 / ow.max(1) as f32).min(1.0)).round() as usize).clamp(1, 32);
+    box_blur_bgra_3pass(&mut buf, tw as usize, th as usize, scaled_r);
+    load_bitmap_from_bgra_ctx(&gfx.d2d_ctx, tw, th, &buf).ok()
+}
+
 fn load_wallpaper_bitmap(
     gfx: &GfxContext,
     cfg: &WallpaperConfig,
@@ -186,13 +302,15 @@ fn load_wallpaper_bitmap(
     }
     let wic: IWICImagingFactory =
         unsafe { CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER) }.ok()?;
-    let (bmp, _) = load_png_bitmap(
-        &wic,
-        &gfx.d2d_ctx,
-        &cfg.image_path,
-        max_w.max(max_h).clamp(512, 3840),
-        log,
-    );
+    let dim = max_w.max(max_h).clamp(512, 3840);
+    if cfg.blur_radius > 0.5 {
+        if let Some(blurred) =
+            load_blurred_wallpaper_bitmap(&wic, gfx, &cfg.image_path, dim, cfg.blur_radius)
+        {
+            return Some(blurred);
+        }
+    }
+    let (bmp, _) = load_png_bitmap(&wic, &gfx.d2d_ctx, &cfg.image_path, dim, log);
     bmp
 }
 
@@ -425,22 +543,45 @@ impl WallpaperWindow {
         if self.cfg.mode == "image" {
             if let Some(bmp) = self.bitmap.as_ref() {
                 let bmp_sz = unsafe { bmp.GetSize() };
-                let dest = compute_fit_rect(
-                    w,
-                    h,
-                    bmp_sz.width.max(1.0),
-                    bmp_sz.height.max(1.0),
-                    &self.cfg.fit,
-                );
-                unsafe {
-                    ctx.DrawBitmap(
-                        bmp,
-                        Some(&dest),
-                        alpha,
-                        D2D1_INTERPOLATION_MODE_MULTI_SAMPLE_LINEAR,
-                        None,
-                        None,
-                    );
+                let bw = bmp_sz.width.max(1.0);
+                let bh = bmp_sz.height.max(1.0);
+                if self.cfg.fit == "tile" {
+                    let mut y = 0.0f32;
+                    while y < h {
+                        let mut x = 0.0f32;
+                        while x < w {
+                            let tile_r = D2D_RECT_F {
+                                left: x,
+                                top: y,
+                                right: x + bw,
+                                bottom: y + bh,
+                            };
+                            unsafe {
+                                ctx.DrawBitmap(
+                                    bmp,
+                                    Some(&tile_r),
+                                    alpha,
+                                    D2D1_INTERPOLATION_MODE_MULTI_SAMPLE_LINEAR,
+                                    None,
+                                    None,
+                                );
+                            }
+                            x += bw;
+                        }
+                        y += bh;
+                    }
+                } else {
+                    let dest = compute_fit_rect(w, h, bw, bh, &self.cfg.fit);
+                    unsafe {
+                        ctx.DrawBitmap(
+                            bmp,
+                            Some(&dest),
+                            alpha,
+                            D2D1_INTERPOLATION_MODE_MULTI_SAMPLE_LINEAR,
+                            None,
+                            None,
+                        );
+                    }
                 }
                 if self.cfg.dim_opacity > 0.01 {
                     set_rgba(
@@ -540,6 +681,12 @@ fn compute_fit_rect(win_w: f32, win_h: f32, img_w: f32, img_h: f32, fit: &str) -
             top: 0.0,
             right: win_w,
             bottom: win_h,
+        },
+        "center" => D2D_RECT_F {
+            left: (win_w - img_w) * 0.5,
+            top: (win_h - img_h) * 0.5,
+            right: (win_w + img_w) * 0.5,
+            bottom: (win_h + img_h) * 0.5,
         },
         "contain" => {
             let s = (win_w / img_w).min(win_h / img_h);
