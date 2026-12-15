@@ -10,6 +10,7 @@ use crate::menu::{show_context_menu, MenuEntry};
 use crate::settings_server::{self, WM_APP_RELOAD_CONFIG};
 use alioth_core::config::Config;
 use alioth_core::paths::data_dir;
+use alioth_core::todo_store::{self, AddTaskOpts};
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -1917,23 +1918,26 @@ pub fn handle_widget_click(
             if py >= list_top && py <= inner.bottom {
                 let row_i = ((py - list_top) / 28.0).floor() as usize;
                 if let Some(&task_idx) = indices.get(runtime.todo_scroll + row_i) {
-                    if Config::mutate_file(config_path, |root| {
-                        if let Some(arr) = root
-                            .pointer_mut("/widgets/todo_list/tasks")
-                            .and_then(|v| v.as_array_mut())
-                        {
-                            if let Some(t) = arr.get_mut(task_idx) {
-                                let cur_done =
-                                    t.get("done").and_then(|v| v.as_bool()).unwrap_or(false);
-                                t["done"] = json!(!cur_done);
-                            }
-                        }
-                        Ok(())
-                    })
-                    .is_ok()
+                    if let Some(task_obj) = cfg
+                        .raw_data()
+                        .pointer(&format!("/widgets/todo_list/tasks/{task_idx}"))
                     {
-                        post_reload(dock_hwnd);
-                        return WidgetClickOutcome::ReloadConfig;
+                        let tid = task_obj.get("id").and_then(|v| v.as_str()).unwrap_or("");
+                        let cur_done = task_obj
+                            .get("done")
+                            .and_then(|v| v.as_bool())
+                            .unwrap_or(false);
+                        let active_nb = cfg
+                            .raw_data()
+                            .pointer("/widgets/todo_list/active_notebook_id")
+                            .and_then(|v| v.as_str());
+                        if !tid.is_empty()
+                            && todo_store::set_task_done(config_path, tid, !cur_done, active_nb)
+                                .is_ok()
+                        {
+                            post_reload(dock_hwnd);
+                            return WidgetClickOutcome::ReloadConfig;
+                        }
                     }
                 }
             }
@@ -2077,33 +2081,27 @@ pub fn handle_todo_typing(
             runtime.todo_input.clear();
             runtime.todo_input_active = false;
             if !text.is_empty() {
-                let id = format!(
-                    "td_{:x}",
-                    std::time::SystemTime::now()
-                        .duration_since(std::time::UNIX_EPOCH)
-                        .map(|d| d.as_nanos())
-                        .unwrap_or(0)
-                );
-                let ok = Config::mutate_file(config_path, |root| {
-                    let new_task = json!({
-                        "id": id,
-                        "text": text,
-                        "done": false,
-                        "tag": "",
-                        "tag_color": "",
-                        "tag_label": ""
-                    });
-                    if let Some(arr) = root
-                        .pointer_mut("/widgets/todo_list/tasks")
-                        .and_then(|v| v.as_array_mut())
-                    {
-                        arr.push(new_task);
-                    } else {
-                        root["widgets"]["todo_list"]["tasks"] = json!([new_task]);
-                    }
-                    Ok(())
-                })
-                .is_ok();
+                let active_nb = Config::load(config_path)
+                    .ok()
+                    .and_then(|c| {
+                        c.raw_data()
+                            .pointer("/widgets/todo_list/active_notebook_id")
+                            .and_then(|v| v.as_str())
+                            .map(str::to_string)
+                    })
+                    .unwrap_or_else(|| "General".to_string());
+                let ok = todo_store::add_task(
+                    config_path,
+                    &AddTaskOpts {
+                        text,
+                        notebook: active_nb,
+                        source: "widget".into(),
+                        deduplicate: true,
+                        ..Default::default()
+                    },
+                )
+                .map(|v| v.get("added").and_then(|b| b.as_bool()).unwrap_or(false))
+                .unwrap_or(false);
                 if ok {
                     post_reload(dock_hwnd);
                     return Some(true);

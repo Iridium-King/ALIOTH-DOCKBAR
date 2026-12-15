@@ -1,0 +1,16 @@
+[package]
+name = "alioth-todo"
+version = "0.1.0"
+edition = "2021"
+
+[[bin]]
+name = "alioth-todo"
+path = "src/bin/alioth_todo.rs"
+
+[[bin]]
+name = "alioth-todo-mcp"
+path = "src/bin/alioth_todo_mcp.rs"
+
+[dependencies]
+alioth-core = { path = "../alioth-core" }
+serde_json = "1.0.157"

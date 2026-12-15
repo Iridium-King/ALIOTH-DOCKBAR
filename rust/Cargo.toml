@@ -3,6 +3,7 @@ resolver = "2"
 members = [
     "crates/alioth-core",
     "crates/alioth-dock",
+    "crates/alioth-todo",
 ]
 
 [profile.release]
