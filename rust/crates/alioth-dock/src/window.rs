@@ -563,7 +563,7 @@ struct WindowInputState {
     poll_launchpad_icons: bool,
     media_update: bool,
     display_changed: bool,
-    side_panel_trigger: Option<PanelSide>,
+    side_panel_trigger: Option<(PanelSide, Option<usize>)>,
     side_panel_close: Option<PanelSide>,
     side_panel_test: Option<PanelSide>,
     side_panel_preview: Option<PanelSide>,
@@ -1213,9 +1213,10 @@ pub fn run_dock(
                 log,
             );
         }
-        if let Some(side) = input.side_panel_trigger.take() {
+        if let Some((side, tab_idx)) = input.side_panel_trigger.take() {
             side_panels.open_side(
                 side,
+                tab_idx,
                 &gfx,
                 &cfg,
                 hwnd,
@@ -4539,11 +4540,13 @@ unsafe extern "system" fn wnd_proc(
                 return LRESULT(0);
             }
             WM_APP_SIDE_PANEL_LEFT_TRIGGER => {
-                state.side_panel_trigger = Some(PanelSide::Left);
+                let tab = wparam.0.checked_sub(1);
+                state.side_panel_trigger = Some((PanelSide::Left, tab));
                 return LRESULT(0);
             }
             WM_APP_SIDE_PANEL_RIGHT_TRIGGER => {
-                state.side_panel_trigger = Some(PanelSide::Right);
+                let tab = wparam.0.checked_sub(1);
+                state.side_panel_trigger = Some((PanelSide::Right, tab));
                 return LRESULT(0);
             }
             WM_APP_SIDE_PANEL_CLOSE => {

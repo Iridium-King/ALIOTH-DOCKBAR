@@ -1,11 +1,14 @@
 use crate::desktop_widgets::{
     draw_widget_card, handle_notes_typing, handle_todo_typing, handle_todo_wheel,
-    handle_widget_click, widget_natural_size, SharedWidgetRuntime, WidgetClickOutcome,
+    handle_widget_click, handle_widget_right_click, widget_natural_size, SharedWidgetRuntime,
+    WidgetClickOutcome,
 };
 use crate::effects::set_rgba;
 use crate::gfx::{parse_hex_rgb, GfxContext, WindowSurface};
 use crate::settings_server::{self, WM_APP_RELOAD_CONFIG};
-use crate::surface::{paint_surface_d2d, set_native_blur, surface_style_spec, system_dpi_scale};
+use crate::surface::{
+    paint_surface_d2d, set_native_blur_box, surface_style_spec, system_dpi_scale,
+};
 use alioth_core::config::Config;
 use serde_json::json;
 use std::collections::HashSet;
@@ -16,8 +19,8 @@ use windows::core::{w, PCWSTR};
 use windows::Win32::Foundation::{HWND, LPARAM, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Direct2D::Common::D2D_RECT_F;
 use windows::Win32::Graphics::Direct2D::{
-    ID2D1SolidColorBrush, ID2D1StrokeStyle, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
-    D2D1_DRAW_TEXT_OPTIONS_CLIP, D2D1_ROUNDED_RECT,
+    ID2D1DeviceContext, ID2D1SolidColorBrush, ID2D1StrokeStyle, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
+    D2D1_DRAW_TEXT_OPTIONS_CLIP, D2D1_ELLIPSE, D2D1_ROUNDED_RECT,
 };
 use windows::Win32::Graphics::DirectWrite::{
     IDWriteTextFormat, DWRITE_MEASURING_MODE_NATURAL, DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
@@ -28,16 +31,18 @@ use windows::Win32::Graphics::Gdi::{
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    SetFocus, TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT,
+    ReleaseCapture, SetCapture, SetFocus, TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, GetCursorPos, GetWindowLongPtrW, KillTimer,
-    LoadCursorW, PostMessageW, RegisterClassExW, SetForegroundWindow, SetTimer, SetWindowLongPtrW,
-    SetWindowPos, ShowWindow, CS_HREDRAW, CS_VREDRAW, GWLP_USERDATA, HICON, IDC_ARROW,
-    SWP_NOACTIVATE, SWP_NOSIZE, SW_SHOWNOACTIVATE, WM_APP, WM_CHAR, WM_KEYDOWN, WM_LBUTTONDOWN,
-    WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_PAINT, WM_TIMER, WNDCLASSEXW, WS_EX_NOACTIVATE,
+    LoadCursorW, PostMessageW, RegisterClassExW, SetCursor, SetForegroundWindow, SetTimer,
+    SetWindowLongPtrW, SetWindowPos, ShowWindow, CS_HREDRAW, CS_VREDRAW, GWLP_USERDATA, HICON,
+    IDC_ARROW, IDC_HAND, IDC_SIZEWE, SWP_NOACTIVATE, SWP_NOSIZE, SW_SHOWNOACTIVATE, WM_APP,
+    WM_CAPTURECHANGED, WM_CHAR, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE,
+    WM_MOUSEWHEEL, WM_PAINT, WM_RBUTTONUP, WM_SETCURSOR, WM_TIMER, WNDCLASSEXW, WS_EX_NOACTIVATE,
     WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
 };
+use windows_numerics::Vector2;
 
 pub const WM_APP_SIDE_PANEL_LEFT_TRIGGER: u32 = WM_APP + 40;
 pub const WM_APP_SIDE_PANEL_RIGHT_TRIGGER: u32 = WM_APP + 41;
@@ -231,7 +236,7 @@ impl SidePanelConfig {
             guide_color: get_s("guide_color", "#38bdf8"),
             guide_opacity: get_f("guide_opacity", 0.35).clamp(0.0, 1.0),
             guide_width_px: get_i("guide_width_px", 4).clamp(1, 12),
-            panel_width: get_i("panel_width", 380).clamp(240, 820),
+            panel_width: get_i("panel_width", 360).clamp(220, 640),
             panel_opacity: get_f("panel_opacity", 0.90).clamp(0.20, 1.0),
             widget_opacity: get_f("widget_opacity", 0.78).clamp(0.15, 1.0),
             panel_style: get_s("panel_style", "cristal").to_ascii_lowercase(),
@@ -476,6 +481,7 @@ impl SidePanelsController {
     pub fn open_side(
         &mut self,
         side: PanelSide,
+        tab_idx: Option<usize>,
         gfx: &GfxContext,
         cfg: &Config,
         dock_hwnd: HWND,
@@ -488,18 +494,31 @@ impl SidePanelsController {
             PanelSide::Left => (&self.left_cfg, &mut self.left_drawer),
             PanelSide::Right => (&self.right_cfg, &mut self.right_drawer),
         };
-        if !sp_cfg.enabled || drawer_slot.is_some() {
+        if !sp_cfg.enabled {
+            return;
+        }
+        let target_tab_id = tab_idx
+            .and_then(|i| sp_cfg.tabs.get(i))
+            .map(|t| t.id.clone());
+        if let Some(drw) = drawer_slot.as_mut() {
+            if let Some(tid) = target_tab_id {
+                drw.switch_to_tab(&tid, log);
+            }
             return;
         }
         let edge_bounds = compute_edge_bounds(sp_cfg, side, y_offset);
         let p_bounds = compute_panel_bounds(sp_cfg, side, y_offset);
+        let mut launch_cfg = sp_cfg.clone();
+        if let Some(tid) = target_tab_id {
+            launch_cfg.active_tab = tid;
+        }
         match SidePanelDrawer::create(
             gfx,
             cfg,
             dock_hwnd,
             config_path.to_path_buf(),
             side,
-            sp_cfg.clone(),
+            launch_cfg,
             runtime as *mut SharedWidgetRuntime,
             p_bounds,
             edge_bounds,
@@ -531,6 +550,7 @@ impl SidePanelsController {
         } else {
             self.open_side(
                 side,
+                None,
                 gfx,
                 cfg,
                 dock_hwnd,
@@ -582,26 +602,35 @@ fn compute_edge_bounds(sp: &SidePanelConfig, side: PanelSide, y_offset: i32) -> 
     }
 }
 
+fn panel_width_bounds(work: RECT, dpi: f32) -> (i32, i32) {
+    let work_w = (work.right - work.left).max(480);
+    let min_w = ((220.0 * dpi).round() as i32).max(220);
+    let cap_by_screen = ((work_w as f32) * 0.55).round() as i32;
+    let cap_by_dpi = (640.0 * dpi).round() as i32;
+    let max_w = cap_by_screen.min(cap_by_dpi).max(min_w + 40);
+    (min_w, max_w)
+}
+
 fn compute_panel_bounds(sp: &SidePanelConfig, side: PanelSide, y_offset: i32) -> RECT {
     let work = primary_work_area();
-    let margin = 12;
-    let w = sp
-        .panel_width
-        .clamp(240, (work.right - work.left).saturating_sub(40));
-    let top = work.top + margin + y_offset;
-    let bottom = work.bottom - margin + y_offset;
+    let dpi = system_dpi_scale();
+    let (min_w, max_w) = panel_width_bounds(work, dpi);
+    let w = ((sp.panel_width as f32) * dpi).round() as i32;
+    let w = w.clamp(min_w, max_w);
+    let top = work.top + y_offset;
+    let bottom = (work.bottom + y_offset).max(top + 320);
     match side {
         PanelSide::Left => RECT {
-            left: work.left + 8,
+            left: work.left,
             top,
-            right: work.left + 8 + w,
-            bottom: bottom.max(top + 320),
+            right: work.left + w,
+            bottom,
         },
         PanelSide::Right => RECT {
-            left: work.right - w - 8,
+            left: work.right - w,
             top,
-            right: work.right - 8,
-            bottom: bottom.max(top + 320),
+            right: work.right,
+            bottom,
         },
     }
 }
@@ -615,6 +644,7 @@ struct EdgeTriggerWindow {
     surface: WindowSurface,
     brush: ID2D1SolidColorBrush,
     hover_armed: bool,
+    hover_tab_idx: usize,
 }
 
 impl Drop for EdgeTriggerWindow {
@@ -685,6 +715,7 @@ impl EdgeTriggerWindow {
             surface,
             brush,
             hover_armed: false,
+            hover_tab_idx: 0,
         });
         let ptr = (&mut *win as *mut Self) as isize;
         unsafe {
@@ -738,32 +769,53 @@ impl EdgeTriggerWindow {
         }
 
         if self.cfg.guide_enabled && self.cfg.guide_opacity > 0.01 {
-            let (r, g, b) = parse_hex_rgb(&self.cfg.guide_color);
             let a = (self.cfg.guide_opacity * 255.0).round() as u8;
             let gw = (self.cfg.guide_width_px as f32).clamp(1.0, w);
             let gx = match self.side {
                 PanelSide::Left => 0.0,
                 PanelSide::Right => (w - gw).max(0.0),
             };
-            set_rgba(&self.brush, r, g, b, a);
-            unsafe {
-                ctx.FillRoundedRectangle(
-                    &D2D1_ROUNDED_RECT {
-                        rect: D2D_RECT_F {
-                            left: gx,
-                            top: 4.0,
-                            right: gx + gw,
-                            bottom: h - 4.0,
+            let n = self.cfg.tabs.len().max(1);
+            let seg_h = h / (n as f32);
+            for i in 0..n {
+                let (r, g, b) = if n > 1 {
+                    parse_hex_rgb(&self.cfg.tabs[i].color)
+                } else {
+                    parse_hex_rgb(&self.cfg.guide_color)
+                };
+                let y1 = (i as f32) * seg_h + 3.0;
+                let y2 = (((i + 1) as f32) * seg_h - 3.0).max(y1 + 6.0);
+                set_rgba(&self.brush, r, g, b, a);
+                unsafe {
+                    ctx.FillRoundedRectangle(
+                        &D2D1_ROUNDED_RECT {
+                            rect: D2D_RECT_F {
+                                left: gx,
+                                top: y1,
+                                right: gx + gw,
+                                bottom: y2,
+                            },
+                            radiusX: gw * 0.5,
+                            radiusY: gw * 0.5,
                         },
-                        radiusX: gw * 0.5,
-                        radiusY: gw * 0.5,
-                    },
-                    &self.brush,
-                );
+                        &self.brush,
+                    );
+                }
             }
         }
         let _ = self.surface.end_draw_and_present();
     }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum DrawerHover {
+    None,
+    Pin,
+    Gear,
+    Close,
+    Tab(usize),
+    Scroll,
+    Resize,
 }
 
 struct SidePanelDrawer {
@@ -783,13 +835,19 @@ struct SidePanelDrawer {
     stroke: ID2D1StrokeStyle,
     title_fmt: IDWriteTextFormat,
     tab_fmt: IDWriteTextFormat,
-    btn_fmt: IDWriteTextFormat,
     dpi: f32,
     scroll_y: f32,
     outside_since: Option<Instant>,
     last_refresh_at: Instant,
     slide_started_at: Option<Instant>,
     slide_from_x: i32,
+    hover: DrawerHover,
+    is_resizing: bool,
+    resize_start_x: i32,
+    resize_start_w: i32,
+    is_scrolling: bool,
+    scroll_anchor_y: i32,
+    scroll_anchor_offset: f32,
 }
 
 impl Drop for SidePanelDrawer {
@@ -867,9 +925,8 @@ impl SidePanelDrawer {
         }
         .map_err(|e| format!("CreateSolidColorBrush(sidepanel): {e}"))?;
         let stroke = gfx.create_round_stroke_style()?;
-        let title_fmt = gfx.create_text_format("Segoe UI", 13.5 * dpi, true, false)?;
-        let tab_fmt = gfx.create_text_format("Segoe UI", 10.5 * dpi, true, false)?;
-        let btn_fmt = gfx.create_text_format("Segoe UI Symbol", 12.5 * dpi, true, false)?;
+        let title_fmt = gfx.create_text_format("Segoe UI", 12.0 * dpi, true, false)?;
+        let tab_fmt = gfx.create_text_format("Segoe UI", 10.0 * dpi, true, false)?;
         unsafe {
             let _ = title_fmt.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING);
             let _ = title_fmt.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
@@ -877,8 +934,6 @@ impl SidePanelDrawer {
             let _ = tab_fmt.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
             let _ = tab_fmt.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
             let _ = tab_fmt.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
-            let _ = btn_fmt.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
-            let _ = btn_fmt.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
         }
 
         let active_tab_id = sp_cfg.active_tab.clone();
@@ -899,7 +954,6 @@ impl SidePanelDrawer {
             stroke,
             title_fmt,
             tab_fmt,
-            btn_fmt,
             dpi,
             scroll_y: 0.0,
             outside_since: None,
@@ -910,6 +964,13 @@ impl SidePanelDrawer {
                 None
             },
             slide_from_x: start_x,
+            hover: DrawerHover::None,
+            is_resizing: false,
+            resize_start_x: 0,
+            resize_start_w: w,
+            is_scrolling: false,
+            scroll_anchor_y: 0,
+            scroll_anchor_offset: 0.0,
         });
         let ptr = (&mut *win as *mut Self) as isize;
         win.apply_blur();
@@ -925,13 +986,110 @@ impl SidePanelDrawer {
         Ok(win)
     }
 
+    fn switch_to_tab(&mut self, tab_id: &str, log: &mut dyn FnMut(&str)) {
+        if self.active_tab_id != tab_id && self.sp_cfg.tabs.iter().any(|t| t.id == tab_id) {
+            self.active_tab_id = tab_id.to_string();
+            self.scroll_y = 0.0;
+            self.render(log);
+        }
+    }
+
     fn apply_blur(&self) {
-        let w = (self.bounds.right - self.bounds.left).max(240);
+        let w = (self.bounds.right - self.bounds.left).max(220);
         let h = (self.bounds.bottom - self.bounds.top).max(260);
         let spec = surface_style_spec(&self.sp_cfg.panel_style, true);
         let enable = spec.wants_blur && self.sp_cfg.panel_opacity > 0.02;
         let rad = (spec.radius * self.dpi).round() as i32;
-        set_native_blur(self.hwnd, enable, Some((w, h, rad)));
+        let clip = match self.side {
+            PanelSide::Left => (-rad, 0, w, h, rad),
+            PanelSide::Right => (0, 0, w + rad, h, rad),
+        };
+        set_native_blur_box(self.hwnd, enable, Some(clip));
+    }
+
+    fn pad_x(&self) -> f32 {
+        (16.0 * self.dpi).max(10.0)
+    }
+
+    fn scroll_geometry(&self, max_scroll: f32) -> Option<(D2D_RECT_F, D2D_RECT_F)> {
+        if max_scroll <= 1.0 {
+            return None;
+        }
+        let d = self.dpi;
+        let w = (self.bounds.right - self.bounds.left) as f32;
+        let h = (self.bounds.bottom - self.bounds.top) as f32;
+        let content_top = self.tabs_bottom() + 8.0 * d;
+        let track_y1 = content_top;
+        let track_y2 = (h - 12.0 * d).max(track_y1 + 40.0);
+        let track_h = track_y2 - track_y1;
+        let view_h = (h - content_top - 12.0 * d).max(100.0);
+        let total_h = view_h + max_scroll;
+        let thumb_h = (track_h * (view_h / total_h.max(1.0)))
+            .max(32.0 * d)
+            .min(track_h);
+        let travel = (track_h - thumb_h).max(1.0);
+        let thumb_y = track_y1 + travel * (self.scroll_y / max_scroll).clamp(0.0, 1.0);
+        let pad_x = self.pad_x();
+        let thumb_w = (4.0 * d).max(3.0);
+        let sb_x = match self.side {
+            PanelSide::Left => w - pad_x + 4.0 * d,
+            PanelSide::Right => pad_x - 8.0 * d,
+        };
+        let hit_pad = 4.0 * d;
+        let track_r = D2D_RECT_F {
+            left: sb_x - hit_pad,
+            top: track_y1,
+            right: sb_x + thumb_w + hit_pad,
+            bottom: track_y2,
+        };
+        let thumb_r = D2D_RECT_F {
+            left: sb_x,
+            top: thumb_y,
+            right: sb_x + thumb_w,
+            bottom: thumb_y + thumb_h,
+        };
+        Some((track_r, thumb_r))
+    }
+
+    fn hit_resize_edge(&self, x: f32, y: f32) -> bool {
+        let w = (self.bounds.right - self.bounds.left) as f32;
+        let h = (self.bounds.bottom - self.bounds.top) as f32;
+        if y < 0.0 || y > h {
+            return false;
+        }
+        let grab = self.pad_x().max(12.0 * self.dpi);
+        match self.side {
+            PanelSide::Left => x >= w - grab && x <= w,
+            PanelSide::Right => x >= 0.0 && x <= grab,
+        }
+    }
+
+    fn compute_hover(&self, x: f32, y: f32) -> DrawerHover {
+        let (pin_r, gear_r, close_r) = self.header_buttons();
+        if pt_in_f(x, y, close_r) {
+            return DrawerHover::Close;
+        }
+        if pt_in_f(x, y, gear_r) {
+            return DrawerHover::Gear;
+        }
+        if pt_in_f(x, y, pin_r) {
+            return DrawerHover::Pin;
+        }
+        for (i, (_, _, _, trect)) in self.tab_rects().into_iter().enumerate() {
+            if pt_in_f(x, y, trect) {
+                return DrawerHover::Tab(i);
+            }
+        }
+        let (_, max_scroll) = self.stacked_widget_rects();
+        if let Some((track_r, _)) = self.scroll_geometry(max_scroll) {
+            if pt_in_f(x, y, track_r) {
+                return DrawerHover::Scroll;
+            }
+        }
+        if self.hit_resize_edge(x, y) {
+            return DrawerHover::Resize;
+        }
+        DrawerHover::None
     }
 
     fn sync_props(
@@ -949,12 +1107,16 @@ impl SidePanelDrawer {
         }
         self.sp_cfg = sp_cfg;
         self.edge_bounds = edge_bounds;
+        if self.is_resizing {
+            self.render(log);
+            return;
+        }
         let bounds_changed = self.bounds != bounds;
         let size_changed = (self.bounds.right - self.bounds.left) != (bounds.right - bounds.left)
             || (self.bounds.bottom - self.bounds.top) != (bounds.bottom - bounds.top);
         self.bounds = bounds;
         if bounds_changed {
-            let w = (bounds.right - bounds.left).max(240);
+            let w = (bounds.right - bounds.left).max(220);
             let h = (bounds.bottom - bounds.top).max(260);
             unsafe {
                 let _ = SetWindowPos(
@@ -1026,13 +1188,14 @@ impl SidePanelDrawer {
     fn header_buttons(&self) -> (D2D_RECT_F, D2D_RECT_F, D2D_RECT_F) {
         let d = self.dpi;
         let w = (self.bounds.right - self.bounds.left) as f32;
-        let btn = 26.0 * d;
+        let pad_x = self.pad_x();
+        let btn = (28.0 * d).max(26.0);
         let top = (self.header_h() - btn) * 0.5;
         let gap = 6.0 * d;
         let close_r = D2D_RECT_F {
-            left: w - 10.0 * d - btn,
+            left: w - pad_x - btn,
             top,
-            right: w - 10.0 * d,
+            right: w - pad_x,
             bottom: top + btn,
         };
         let gear_r = D2D_RECT_F {
@@ -1054,8 +1217,8 @@ impl SidePanelDrawer {
         let d = self.dpi;
         let w = (self.bounds.right - self.bounds.left) as f32;
         let h = (self.bounds.bottom - self.bounds.top) as f32;
-        let pad_x = 12.0 * d;
-        let inner_w = (w - pad_x * 2.0).max(200.0);
+        let pad_x = self.pad_x();
+        let inner_w = (w - pad_x * 2.0).max(180.0);
         let gap = self.sp_cfg.widget_gap * d;
         let content_top = self.tabs_bottom() + 6.0 * d;
         let mut cur_y = content_top - self.scroll_y;
@@ -1086,11 +1249,23 @@ impl SidePanelDrawer {
         let d = self.dpi;
         let w = (self.bounds.right - self.bounds.left) as f32;
         let h = (self.bounds.bottom - self.bounds.top) as f32;
-        let panel_rect = D2D_RECT_F {
-            left: 1.0,
-            top: 1.0,
-            right: w - 1.0,
-            bottom: h - 1.0,
+        let pad_x = self.pad_x();
+        let spec = surface_style_spec(&self.sp_cfg.panel_style, true);
+        let rad = (spec.radius * d).max(12.0);
+        // Flush contra el borde del monitor: esquinas rectas afuera, redondeadas hacia adentro
+        let panel_rect = match self.side {
+            PanelSide::Left => D2D_RECT_F {
+                left: -rad,
+                top: 0.0,
+                right: w - 1.0,
+                bottom: h,
+            },
+            PanelSide::Right => D2D_RECT_F {
+                left: 1.0,
+                top: 0.0,
+                right: w + rad,
+                bottom: h,
+            },
         };
         let bg_bmp = unsafe {
             let gfx = &*self.gfx;
@@ -1111,21 +1286,41 @@ impl SidePanelDrawer {
             d,
         );
 
-        // Header
-        let title = match self.side {
-            PanelSide::Left => "Panel Izquierdo",
-            PanelSide::Right => "Panel Derecho",
+        let accent_rgb = parse_hex_rgb(&self.sp_cfg.guide_color);
+        let active_widgets = self.sp_cfg.active_widgets(&self.active_tab_id);
+        let active_tab_name = self
+            .sp_cfg
+            .tabs
+            .iter()
+            .find(|t| t.id == self.active_tab_id)
+            .map(|t| t.name.as_str())
+            .unwrap_or("General");
+        let base_title = if self.sp_cfg.tabs.len() > 1 {
+            active_tab_name.to_string()
+        } else {
+            let cnt = active_widgets.len();
+            if cnt == 1 {
+                "1 widget".to_string()
+            } else {
+                format!("{cnt} widgets")
+            }
         };
+        let title = if self.is_resizing {
+            format!("{base_title} · {} px", (w / d).round() as i32)
+        } else {
+            base_title
+        };
+
         let (pin_r, gear_r, close_r) = self.header_buttons();
-        set_rgba(&self.brush, 248, 250, 252, 240);
+        set_rgba(&self.brush, 203, 213, 225, 240);
         let t_u16: Vec<u16> = title.encode_utf16().collect();
         unsafe {
             ctx.DrawText(
                 &t_u16,
                 &self.title_fmt,
                 &D2D_RECT_F {
-                    left: 16.0 * d,
-                    top: 4.0 * d,
+                    left: pad_x,
+                    top: 2.0 * d,
                     right: pin_r.left - 8.0 * d,
                     bottom: self.header_h(),
                 },
@@ -1135,62 +1330,78 @@ impl SidePanelDrawer {
             );
         }
 
-        for (rect, glyph, active) in [
-            (pin_r, "📌", self.sp_cfg.pinned_open),
-            (gear_r, "⚙", false),
-            (close_r, "×", false),
+        // Botones de cabecera 100% vectoriales Direct2D
+        for (kind, rect, hov, active) in [
+            (
+                0u8,
+                pin_r,
+                self.hover == DrawerHover::Pin,
+                self.sp_cfg.pinned_open,
+            ),
+            (1u8, gear_r, self.hover == DrawerHover::Gear, false),
+            (2u8, close_r, self.hover == DrawerHover::Close, false),
         ] {
-            if active {
-                set_rgba(&self.brush, 59, 130, 246, 175);
+            let (hr, hg, hb) = if kind == 2 {
+                (248u8, 113u8, 113u8)
             } else {
-                set_rgba(&self.brush, 255, 255, 255, 22);
+                accent_rgb
+            };
+            if hov || active {
+                set_rgba(&self.brush, hr, hg, hb, if hov { 58 } else { 38 });
+                unsafe {
+                    ctx.FillRoundedRectangle(
+                        &D2D1_ROUNDED_RECT {
+                            rect,
+                            radiusX: 8.0 * d,
+                            radiusY: 8.0 * d,
+                        },
+                        &self.brush,
+                    );
+                }
             }
-            unsafe {
-                ctx.FillRoundedRectangle(
-                    &D2D1_ROUNDED_RECT {
-                        rect,
-                        radiusX: 7.0 * d,
-                        radiusY: 7.0 * d,
-                    },
-                    &self.brush,
-                );
-            }
-            set_rgba(&self.brush, 241, 245, 249, 235);
-            let g_u16: Vec<u16> = glyph.encode_utf16().collect();
-            unsafe {
-                ctx.DrawText(
-                    &g_u16,
-                    &self.btn_fmt,
-                    &rect,
-                    &self.brush,
-                    D2D1_DRAW_TEXT_OPTIONS_CLIP,
-                    DWRITE_MEASURING_MODE_NATURAL,
-                );
-            }
+            let icon_rgb = if hov || active {
+                (hr, hg, hb, 255)
+            } else {
+                (226, 232, 240, 235)
+            };
+            draw_panel_header_icon(ctx, &self.brush, &self.stroke, kind, rect, icon_rgb, d);
         }
 
         // Barra de pestañas (cuando hay 2+ tabs configurados)
-        for (tid, tname, (tr, tg, tb), trect) in self.tab_rects() {
+        for (i, (tid, tname, (tr, tg, tb), trect)) in self.tab_rects().into_iter().enumerate() {
             let active = tid == self.active_tab_id;
-            set_rgba(&self.brush, tr, tg, tb, if active { 185 } else { 36 });
+            let hov = self.hover == DrawerHover::Tab(i);
+            set_rgba(
+                &self.brush,
+                tr,
+                tg,
+                tb,
+                if active {
+                    155
+                } else if hov {
+                    78
+                } else {
+                    30
+                },
+            );
             unsafe {
                 ctx.FillRoundedRectangle(
                     &D2D1_ROUNDED_RECT {
                         rect: trect,
-                        radiusX: 11.0 * d,
-                        radiusY: 11.0 * d,
+                        radiusX: 8.0 * d,
+                        radiusY: 8.0 * d,
                     },
                     &self.brush,
                 );
             }
             if active {
-                set_rgba(&self.brush, 255, 255, 255, 115);
+                set_rgba(&self.brush, 255, 255, 255, 110);
                 unsafe {
                     ctx.DrawRoundedRectangle(
                         &D2D1_ROUNDED_RECT {
                             rect: trect,
-                            radiusX: 11.0 * d,
-                            radiusY: 11.0 * d,
+                            radiusX: 8.0 * d,
+                            radiusY: 8.0 * d,
                         },
                         &self.brush,
                         1.0 * d,
@@ -1198,7 +1409,7 @@ impl SidePanelDrawer {
                     );
                 }
             }
-            set_rgba(&self.brush, 248, 250, 252, if active { 255 } else { 210 });
+            set_rgba(&self.brush, 248, 250, 252, if active { 255 } else { 215 });
             let u16s: Vec<u16> = tname.encode_utf16().collect();
             unsafe {
                 ctx.DrawText(
@@ -1219,7 +1430,7 @@ impl SidePanelDrawer {
             right: w - 4.0 * d,
             bottom: h - 8.0 * d,
         };
-        let (stacked, _) = self.stacked_widget_rects();
+        let (stacked, max_scroll) = self.stacked_widget_rects();
         unsafe {
             ctx.PushAxisAlignedClip(&clip_r, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
             let gfx = &*self.gfx;
@@ -1244,6 +1455,58 @@ impl SidePanelDrawer {
             ctx.PopAxisAlignedClip();
         }
 
+        // Scrollbar vertical arrastrable cuando hay overflow
+        if let Some((_, thumb_r)) = self.scroll_geometry(max_scroll) {
+            let active_sb = self.is_scrolling || self.hover == DrawerHover::Scroll;
+            if active_sb {
+                set_rgba(&self.brush, accent_rgb.0, accent_rgb.1, accent_rgb.2, 225);
+            } else {
+                set_rgba(&self.brush, 148, 163, 184, 125);
+            }
+            let rr = (thumb_r.right - thumb_r.left) * 0.5;
+            unsafe {
+                ctx.FillRoundedRectangle(
+                    &D2D1_ROUNDED_RECT {
+                        rect: thumb_r,
+                        radiusX: rr,
+                        radiusY: rr,
+                    },
+                    &self.brush,
+                );
+            }
+        }
+
+        // Píldora vertical de redimensionado en el borde interior
+        let active_rsz = self.is_resizing || self.hover == DrawerHover::Resize;
+        let grip_h = (if active_rsz { 58.0 } else { 42.0 }) * d;
+        let grip_w = (4.0 * d).max(3.0);
+        let grip_cx = match self.side {
+            PanelSide::Left => w - (pad_x * 0.42).max(5.0 * d),
+            PanelSide::Right => (pad_x * 0.42).max(5.0 * d),
+        };
+        let grip_cy = self.header_h() + (h - self.header_h()) * 0.5;
+        let grip_r = D2D_RECT_F {
+            left: grip_cx - grip_w * 0.5,
+            top: grip_cy - grip_h * 0.5,
+            right: grip_cx + grip_w * 0.5,
+            bottom: grip_cy + grip_h * 0.5,
+        };
+        if active_rsz {
+            set_rgba(&self.brush, accent_rgb.0, accent_rgb.1, accent_rgb.2, 240);
+        } else {
+            set_rgba(&self.brush, 203, 213, 225, 72);
+        }
+        unsafe {
+            ctx.FillRoundedRectangle(
+                &D2D1_ROUNDED_RECT {
+                    rect: grip_r,
+                    radiusX: grip_w * 0.5,
+                    radiusY: grip_w * 0.5,
+                },
+                &self.brush,
+            );
+        }
+
         let _ = self.surface.end_draw_and_present();
     }
 
@@ -1255,6 +1518,126 @@ impl SidePanelDrawer {
                     WM_APP_SIDE_PANEL_CLOSE,
                     WPARAM(self.side as usize),
                     LPARAM(0),
+                );
+            }
+        }
+    }
+}
+
+fn draw_panel_header_icon(
+    ctx: &ID2D1DeviceContext,
+    brush: &ID2D1SolidColorBrush,
+    stroke: &ID2D1StrokeStyle,
+    kind: u8,
+    rect: D2D_RECT_F,
+    rgba: (u8, u8, u8, u8),
+    dpi: f32,
+) {
+    let cx = (rect.left + rect.right) * 0.5;
+    let cy = (rect.top + rect.bottom) * 0.5;
+    let r = ((rect.right - rect.left).min(rect.bottom - rect.top) * 0.24).max(4.0 * dpi);
+    let sw = (1.6 * dpi).max(1.2);
+    set_rgba(brush, rgba.0, rgba.1, rgba.2, rgba.3);
+    unsafe {
+        match kind {
+            0 => {
+                // Pin vectorial (cabeza inclinada + aguja)
+                ctx.DrawLine(
+                    Vector2 {
+                        x: cx - r * 0.45,
+                        y: cy - r * 0.85,
+                    },
+                    Vector2 {
+                        x: cx + r * 0.85,
+                        y: cy + r * 0.45,
+                    },
+                    brush,
+                    sw,
+                    Some(stroke),
+                );
+                ctx.DrawLine(
+                    Vector2 {
+                        x: cx + r * 0.25,
+                        y: cy - r * 0.95,
+                    },
+                    Vector2 {
+                        x: cx + r * 0.95,
+                        y: cy - r * 0.25,
+                    },
+                    brush,
+                    sw,
+                    Some(stroke),
+                );
+                ctx.DrawLine(
+                    Vector2 {
+                        x: cx + r * 0.15,
+                        y: cy - r * 0.15,
+                    },
+                    Vector2 {
+                        x: cx - r * 0.85,
+                        y: cy + r * 0.85,
+                    },
+                    brush,
+                    sw,
+                    Some(stroke),
+                );
+            }
+            1 => {
+                // Engranaje vectorial (anillo + 6 dientes)
+                ctx.DrawEllipse(
+                    &D2D1_ELLIPSE {
+                        point: Vector2 { x: cx, y: cy },
+                        radiusX: r * 0.55,
+                        radiusY: r * 0.55,
+                    },
+                    brush,
+                    sw,
+                    None,
+                );
+                for i in 0..6 {
+                    let ang = ((i as f32) * 60.0).to_radians();
+                    ctx.DrawLine(
+                        Vector2 {
+                            x: cx + r * 0.62 * ang.cos(),
+                            y: cy + r * 0.62 * ang.sin(),
+                        },
+                        Vector2 {
+                            x: cx + r * 0.98 * ang.cos(),
+                            y: cy + r * 0.98 * ang.sin(),
+                        },
+                        brush,
+                        sw,
+                        Some(stroke),
+                    );
+                }
+            }
+            _ => {
+                // Cerrar × vectorial
+                ctx.DrawLine(
+                    Vector2 {
+                        x: cx - r * 0.72,
+                        y: cy - r * 0.72,
+                    },
+                    Vector2 {
+                        x: cx + r * 0.72,
+                        y: cy + r * 0.72,
+                    },
+                    brush,
+                    sw,
+                    Some(stroke),
+                );
+                ctx.DrawLine(
+                    Vector2 {
+                        x: cx + r * 0.72,
+                        y: cy - r * 0.72,
+                    },
+                    Vector2 {
+                        x: cx - r * 0.72,
+                        y: cy + r * 0.72,
+                    },
+                    brush,
+                    sw,
+                    Some(stroke),
                 );
             }
         }
@@ -1345,6 +1728,10 @@ unsafe extern "system" fn edge_wndproc(
                 dwHoverTime: 0,
             };
             let _ = unsafe { TrackMouseEvent(&mut tme) };
+            let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as f32;
+            let h = (st.bounds.bottom - st.bounds.top).max(1) as f32;
+            let n = st.cfg.tabs.len().max(1);
+            st.hover_tab_idx = ((y / h) * (n as f32)).floor().clamp(0.0, (n - 1) as f32) as usize;
             if !st.hover_armed {
                 st.hover_armed = true;
                 let _ = unsafe {
@@ -1369,8 +1756,14 @@ unsafe extern "system" fn edge_wndproc(
                     PanelSide::Right => WM_APP_SIDE_PANEL_RIGHT_TRIGGER,
                 };
                 if !st.dock_hwnd.0.is_null() {
-                    let _ =
-                        unsafe { PostMessageW(Some(st.dock_hwnd), msg_id, WPARAM(0), LPARAM(0)) };
+                    let _ = unsafe {
+                        PostMessageW(
+                            Some(st.dock_hwnd),
+                            msg_id,
+                            WPARAM(st.hover_tab_idx + 1),
+                            LPARAM(0),
+                        )
+                    };
                 }
             }
             windows::Win32::Foundation::LRESULT(0)
@@ -1445,7 +1838,12 @@ unsafe extern "system" fn panel_wndproc(
                 if need_repaint {
                     st.render(&mut noop);
                 }
-                if !st.sp_cfg.pinned_open {
+                let is_busy = st.is_resizing
+                    || st.is_scrolling
+                    || rt.todo_input_active
+                    || rt.todo_edit_task_id.is_some()
+                    || rt.note_edit_id.is_some();
+                if !st.sp_cfg.pinned_open && !is_busy {
                     let mut pt = POINT::default();
                     let _ = unsafe { GetCursorPos(&mut pt) };
                     let inside = pt_in_rect_i(pt, st.bounds) || pt_in_rect_i(pt, st.edge_bounds);
@@ -1457,7 +1855,141 @@ unsafe extern "system" fn panel_wndproc(
                             st.request_close();
                         }
                     }
+                } else {
+                    st.outside_since = None;
                 }
+            }
+            windows::Win32::Foundation::LRESULT(0)
+        }
+        WM_SETCURSOR => {
+            let cid = if st.is_resizing || st.hover == DrawerHover::Resize {
+                IDC_SIZEWE
+            } else if st.is_scrolling || st.hover != DrawerHover::None {
+                IDC_HAND
+            } else {
+                IDC_ARROW
+            };
+            if let Ok(cur) = unsafe { LoadCursorW(None, cid) } {
+                unsafe {
+                    SetCursor(Some(cur));
+                }
+                return windows::Win32::Foundation::LRESULT(1);
+            }
+            unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+        }
+        WM_MOUSEMOVE => {
+            if st.is_resizing {
+                let mut pt = POINT::default();
+                let _ = unsafe { GetCursorPos(&mut pt) };
+                let dx = pt.x - st.resize_start_x;
+                let work = primary_work_area();
+                let (min_w, max_w) = panel_width_bounds(work, st.dpi);
+                let delta = match st.side {
+                    PanelSide::Left => dx,
+                    PanelSide::Right => -dx,
+                };
+                let cand_w = (st.resize_start_w + delta).clamp(min_w, max_w);
+                let cur_w = st.bounds.right - st.bounds.left;
+                if cand_w != cur_w {
+                    let h = (st.bounds.bottom - st.bounds.top).max(260);
+                    let new_left = match st.side {
+                        PanelSide::Left => work.left,
+                        PanelSide::Right => work.right - cand_w,
+                    };
+                    st.bounds.left = new_left;
+                    st.bounds.right = new_left + cand_w;
+                    unsafe {
+                        let _ = SetWindowPos(
+                            hwnd,
+                            None,
+                            new_left,
+                            st.bounds.top,
+                            cand_w,
+                            h,
+                            SWP_NOACTIVATE,
+                        );
+                        let gfx = &*st.gfx;
+                        let _ = gfx.resize_surface(&st.surface, cand_w as u32, h as u32);
+                    }
+                    st.apply_blur();
+                    st.render(&mut noop);
+                }
+                return windows::Win32::Foundation::LRESULT(0);
+            }
+            if st.is_scrolling {
+                let mut pt = POINT::default();
+                let _ = unsafe { GetCursorPos(&mut pt) };
+                let (_, max_scroll) = st.stacked_widget_rects();
+                if let Some((track_r, thumb_r)) = st.scroll_geometry(max_scroll) {
+                    let travel =
+                        ((track_r.bottom - track_r.top) - (thumb_r.bottom - thumb_r.top)).max(1.0);
+                    let dy = (pt.y - st.scroll_anchor_y) as f32;
+                    let next =
+                        (st.scroll_anchor_offset + dy * max_scroll / travel).clamp(0.0, max_scroll);
+                    if (next - st.scroll_y).abs() > 0.5 {
+                        st.scroll_y = next;
+                        st.render(&mut noop);
+                    }
+                }
+                return windows::Win32::Foundation::LRESULT(0);
+            }
+            let mut tme = TRACKMOUSEEVENT {
+                cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32,
+                dwFlags: TME_LEAVE,
+                hwndTrack: hwnd,
+                dwHoverTime: 0,
+            };
+            let _ = unsafe { TrackMouseEvent(&mut tme) };
+            let x = (lparam.0 & 0xFFFF) as i16 as f32;
+            let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as f32;
+            let hov = st.compute_hover(x, y);
+            if hov != st.hover {
+                st.hover = hov;
+                st.render(&mut noop);
+            }
+            windows::Win32::Foundation::LRESULT(0)
+        }
+        WM_MOUSELEAVE => {
+            if !st.is_resizing && !st.is_scrolling && st.hover != DrawerHover::None {
+                st.hover = DrawerHover::None;
+                st.render(&mut noop);
+            }
+            windows::Win32::Foundation::LRESULT(0)
+        }
+        WM_LBUTTONUP | WM_CAPTURECHANGED => {
+            if st.is_scrolling {
+                st.is_scrolling = false;
+                unsafe {
+                    let _ = ReleaseCapture();
+                }
+                st.render(&mut noop);
+            }
+            if st.is_resizing {
+                st.is_resizing = false;
+                unsafe {
+                    let _ = ReleaseCapture();
+                }
+                let final_w = (st.bounds.right - st.bounds.left).max(220) as f32;
+                let logical_w = (final_w / st.dpi).round().clamp(220.0, 640.0) as i32;
+                st.sp_cfg.panel_width = logical_w;
+                let sk = st.side.key();
+                if Config::mutate_file(&st.config_path, |root| {
+                    root["side_panels"][sk]["panel_width"] = json!(logical_w);
+                    Ok(())
+                })
+                .is_ok()
+                    && !st.dock_hwnd.0.is_null()
+                {
+                    unsafe {
+                        let _ = PostMessageW(
+                            Some(st.dock_hwnd),
+                            WM_APP_RELOAD_CONFIG,
+                            WPARAM(0),
+                            LPARAM(0),
+                        );
+                    }
+                }
+                st.render(&mut noop);
             }
             windows::Win32::Foundation::LRESULT(0)
         }
@@ -1544,6 +2076,53 @@ unsafe extern "system" fn panel_wndproc(
                 }
             }
 
+            // Click en barra de scroll arrastrable
+            let (_, max_scroll) = st.stacked_widget_rects();
+            if let Some((track_r, thumb_r)) = st.scroll_geometry(max_scroll) {
+                if pt_in_f(x, y, track_r) {
+                    if y < thumb_r.top || y > thumb_r.bottom {
+                        let travel = ((track_r.bottom - track_r.top)
+                            - (thumb_r.bottom - thumb_r.top))
+                            .max(1.0);
+                        let frac = ((y - track_r.top - (thumb_r.bottom - thumb_r.top) * 0.5)
+                            / travel)
+                            .clamp(0.0, 1.0);
+                        st.scroll_y = frac * max_scroll;
+                    }
+                    let mut pt = POINT::default();
+                    let _ = unsafe { GetCursorPos(&mut pt) };
+                    st.is_scrolling = true;
+                    st.scroll_anchor_y = pt.y;
+                    st.scroll_anchor_offset = st.scroll_y;
+                    unsafe {
+                        SetCapture(hwnd);
+                    }
+                    st.render(&mut noop);
+                    return windows::Win32::Foundation::LRESULT(0);
+                }
+            }
+
+            // Click en borde interior de redimensionado del panel lateral
+            if st.hit_resize_edge(x, y) {
+                if st.slide_started_at.is_some() {
+                    st.slide_started_at = None;
+                    unsafe {
+                        let _ = KillTimer(Some(hwnd), TIMER_PANEL_SLIDE_ID);
+                    }
+                }
+                let mut pt = POINT::default();
+                let _ = unsafe { GetCursorPos(&mut pt) };
+                st.is_resizing = true;
+                st.hover = DrawerHover::Resize;
+                st.resize_start_x = pt.x;
+                st.resize_start_w = (st.bounds.right - st.bounds.left).max(220);
+                unsafe {
+                    SetCapture(hwnd);
+                }
+                st.render(&mut noop);
+                return windows::Win32::Foundation::LRESULT(0);
+            }
+
             let (stacked, _) = st.stacked_widget_rects();
             for (wid, wrect) in stacked {
                 if pt_in_f(x, y, wrect) {
@@ -1570,6 +2149,45 @@ unsafe extern "system" fn panel_wndproc(
                         }
                         WidgetClickOutcome::Repaint => st.render(&mut noop),
                         WidgetClickOutcome::ReloadConfig | WidgetClickOutcome::None => {}
+                    }
+                    break;
+                }
+            }
+            windows::Win32::Foundation::LRESULT(0)
+        }
+        WM_RBUTTONUP => {
+            let x = (lparam.0 & 0xFFFF) as i16 as f32;
+            let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as f32;
+            let mut pt = POINT::default();
+            let _ = unsafe { GetCursorPos(&mut pt) };
+            let (stacked, _) = st.stacked_widget_rects();
+            for (wid, wrect) in stacked {
+                if pt_in_f(x, y, wrect) {
+                    if let Some(outcome) = unsafe {
+                        handle_widget_right_click(
+                            &*st.gfx,
+                            hwnd,
+                            &st.cfg,
+                            &st.config_path,
+                            &wid,
+                            wrect,
+                            x,
+                            y,
+                            pt,
+                            &mut *st.runtime,
+                            st.dock_hwnd,
+                            &mut noop,
+                        )
+                    } {
+                        if outcome == WidgetClickOutcome::FocusTyping {
+                            unsafe {
+                                let _ = SetForegroundWindow(hwnd);
+                                let _ = SetFocus(Some(hwnd));
+                            }
+                            st.render(&mut noop);
+                        } else if outcome == WidgetClickOutcome::Repaint {
+                            st.render(&mut noop);
+                        }
                     }
                     break;
                 }

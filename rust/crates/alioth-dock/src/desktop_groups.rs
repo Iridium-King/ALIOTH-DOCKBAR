@@ -30,6 +30,7 @@ use windows::Win32::Graphics::Gdi::{
 use windows::Win32::Graphics::Imaging::{CLSID_WICImagingFactory, IWICImagingFactory};
 use windows::Win32::System::Com::{CoCreateInstance, CLSCTX_INPROC_SERVER};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::UI::Input::KeyboardAndMouse::{TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT};
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, EnumWindows, FindWindowExW, FindWindowW,
     GetCursorPos, GetWindowLongPtrW, LoadCursorW, PostMessageW, RegisterClassExW,
@@ -45,6 +46,7 @@ pub const WM_APP_DESKTOP_GROUP_CLOSE_POPUP: u32 = WM_APP + 45;
 
 const GROUP_CLASS: PCWSTR = w!("AliothDesktopGroupWnd");
 const GROUP_POPUP_CLASS: PCWSTR = w!("AliothDesktopGroupPopupWnd");
+const WM_MOUSELEAVE_MSG: u32 = 0x02A3;
 
 struct FindDesktopLvCtx {
     listview: HWND,
@@ -154,6 +156,17 @@ pub struct DesktopGroupSpec {
     pub grid_origin_x: i32,
     pub grid_origin_y: i32,
     pub dpi: f32,
+    pub tooltip_enabled: bool,
+    pub tooltip_position: String,
+    pub tooltip_font_family: String,
+    pub tooltip_font_size: f32,
+    pub tooltip_bold: bool,
+    pub tooltip_italic: bool,
+    pub tooltip_fg: (u8, u8, u8),
+    pub tooltip_bg: (u8, u8, u8),
+    pub tooltip_bg_opacity: f32,
+    pub tooltip_border: (u8, u8, u8),
+    pub tooltip_radius: f32,
 }
 
 pub struct DesktopGroupsController {
@@ -243,11 +256,15 @@ impl DesktopGroupsController {
             .and_then(|v| v.as_i64())
             .unwrap_or(48)
             .clamp(32, 96) as f32;
-        let icon_scale = dg
+        let raw_scale = dg
             .and_then(|o| o.get("group_icon_scale"))
             .and_then(|v| v.as_f64())
-            .unwrap_or(1.0)
-            .clamp(0.7, 1.6) as f32;
+            .unwrap_or(1.0);
+        let icon_scale = if raw_scale > 3.0 {
+            (raw_scale / 100.0).clamp(0.7, 1.6) as f32
+        } else {
+            raw_scale.clamp(0.7, 1.6) as f32
+        };
         let folder_style = dg
             .and_then(|o| o.get("group_folder_style"))
             .and_then(|v| v.as_str())
@@ -314,6 +331,91 @@ impl DesktopGroupsController {
             .unwrap_or(11.0)
             .clamp(8.0, 18.0) as f32)
             * dpi;
+
+        // Tooltip styling (widgets.desktop_groups.tooltip_* con fallback a folder_tooltip_*)
+        let tooltip_enabled = dg
+            .and_then(|o| o.get("tooltip_enabled"))
+            .and_then(|v| v.as_bool())
+            .unwrap_or(true);
+        let tooltip_position = dg
+            .and_then(|o| o.get("tooltip_position"))
+            .and_then(|v| v.as_str())
+            .unwrap_or("above")
+            .trim()
+            .to_ascii_lowercase();
+        let tooltip_custom = dg
+            .and_then(|o| o.get("tooltip_custom_style"))
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+        let tooltip_font_family = if tooltip_custom {
+            dg.and_then(|o| o.get("tooltip_label_font_family"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("Segoe UI")
+        } else {
+            "Segoe UI"
+        }
+        .to_string();
+        let tooltip_font_size = (dg
+            .and_then(|o| o.get("tooltip_label_font_size"))
+            .or_else(|| dg.and_then(|o| o.get("tooltip_font_size")))
+            .and_then(|v| v.as_f64())
+            .unwrap_or(11.0)
+            .clamp(8.0, 22.0) as f32)
+            * dpi;
+        let tooltip_bold = tooltip_custom
+            && dg
+                .and_then(|o| o.get("tooltip_label_bold"))
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+        let tooltip_italic = tooltip_custom
+            && dg
+                .and_then(|o| o.get("tooltip_label_italic"))
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+        let tooltip_fg_hex = if tooltip_custom {
+            dg.and_then(|o| o.get("tooltip_label_fg"))
+                .or_else(|| dg.and_then(|o| o.get("tooltip_fg_color")))
+                .and_then(|v| v.as_str())
+                .unwrap_or("#ffffff")
+        } else {
+            root.get("folder_tooltip_fg")
+                .and_then(|v| v.as_str())
+                .unwrap_or("#ffffff")
+        };
+        let tooltip_bg_hex = if tooltip_custom {
+            dg.and_then(|o| o.get("tooltip_label_bg"))
+                .or_else(|| dg.and_then(|o| o.get("tooltip_bg_color")))
+                .and_then(|v| v.as_str())
+                .unwrap_or("#121318")
+        } else {
+            root.get("folder_tooltip_bg")
+                .and_then(|v| v.as_str())
+                .unwrap_or("#080a10")
+        };
+        let tooltip_border_hex = dg
+            .and_then(|o| o.get("tooltip_border_color"))
+            .and_then(|v| v.as_str())
+            .or_else(|| root.get("folder_tooltip_border").and_then(|v| v.as_str()))
+            .unwrap_or("#60a5fa");
+        let tooltip_bg_opacity = (if tooltip_custom {
+            dg.and_then(|o| o.get("tooltip_label_bg_opacity"))
+                .and_then(|v| v.as_f64())
+                .unwrap_or(0.92)
+        } else {
+            root.get("folder_tooltip_opacity")
+                .and_then(|v| v.as_f64())
+                .unwrap_or(0.95)
+        })
+        .clamp(0.2, 1.0) as f32;
+        let tooltip_radius = (root
+            .get("folder_tooltip_radius")
+            .and_then(|v| v.as_f64())
+            .unwrap_or(9.0)
+            .clamp(4.0, 20.0) as f32)
+            * dpi;
+        let tooltip_fg = parse_hex_rgb(tooltip_fg_hex);
+        let tooltip_bg = parse_hex_rgb(tooltip_bg_hex);
+        let tooltip_border = parse_hex_rgb(tooltip_border_hex);
 
         let custom_icons = dg
             .and_then(|o| o.get("custom_icons"))
@@ -450,6 +552,17 @@ impl DesktopGroupsController {
                 grid_origin_x,
                 grid_origin_y,
                 dpi,
+                tooltip_enabled,
+                tooltip_position: tooltip_position.clone(),
+                tooltip_font_family: tooltip_font_family.clone(),
+                tooltip_font_size,
+                tooltip_bold,
+                tooltip_italic,
+                tooltip_fg,
+                tooltip_bg,
+                tooltip_bg_opacity,
+                tooltip_border,
+                tooltip_radius,
             });
         }
 
@@ -510,6 +623,17 @@ impl DesktopGroupsController {
                     grid_origin_x,
                     grid_origin_y,
                     dpi,
+                    tooltip_enabled,
+                    tooltip_position: tooltip_position.clone(),
+                    tooltip_font_family: tooltip_font_family.clone(),
+                    tooltip_font_size,
+                    tooltip_bold,
+                    tooltip_italic,
+                    tooltip_fg,
+                    tooltip_bg,
+                    tooltip_bg_opacity,
+                    tooltip_border,
+                    tooltip_radius,
                 });
             }
         }
@@ -708,6 +832,8 @@ struct DesktopGroupCard {
     moved: bool,
     drag_start_cursor: POINT,
     drag_start_win: (i32, i32),
+    hovered: bool,
+    tracking_mouse: bool,
 }
 
 impl Drop for DesktopGroupCard {
@@ -793,6 +919,8 @@ impl DesktopGroupCard {
             moved: false,
             drag_start_cursor: POINT::default(),
             drag_start_win: (x, y),
+            hovered: false,
+            tracking_mouse: false,
         });
         let ptr = (&mut *card as *mut Self) as isize;
         unsafe {
@@ -873,19 +1001,23 @@ impl DesktopGroupCard {
             unsafe {
                 ctx.FillRoundedRectangle(&rr, &self.brush);
             }
-            if self.spec.outline_enabled || self.spec.folder_style == "outline" {
+            if self.spec.outline_enabled || self.spec.folder_style == "outline" || self.hovered {
                 set_rgba(
                     &self.brush,
                     self.spec.outline_rgb.0,
                     self.spec.outline_rgb.1,
                     self.spec.outline_rgb.2,
-                    210,
+                    if self.hovered { 248 } else { 210 },
                 );
                 unsafe {
                     ctx.DrawRoundedRectangle(
                         &rr,
                         &self.brush,
-                        self.spec.outline_width,
+                        if self.hovered {
+                            self.spec.outline_width + 0.6 * d
+                        } else {
+                            self.spec.outline_width
+                        },
                         Some(&self.stroke),
                     );
                 }
@@ -994,6 +1126,8 @@ struct DesktopGroupPopup {
     stroke: ID2D1StrokeStyle,
     w: i32,
     h: i32,
+    hovered_idx: Option<usize>,
+    tracking_mouse: bool,
 }
 
 impl Drop for DesktopGroupPopup {
@@ -1024,7 +1158,9 @@ impl DesktopGroupPopup {
         let cols = count.clamp(2, 4);
         let rows = count.div_ceil(cols).clamp(1, 4);
         let w = (((cols as f32 * 86.0 + 32.0) * d).round() as i32).max((220.0 * d).round() as i32);
-        let h = (((rows as f32 * 78.0 + 54.0) * d).round() as i32).max((150.0 * d).round() as i32);
+        let extra_tip_h = if spec.tooltip_enabled { 40.0 } else { 0.0 };
+        let h = (((rows as f32 * 78.0 + 54.0 + extra_tip_h) * d).round() as i32)
+            .max((150.0 * d).round() as i32);
 
         let pt = POINT {
             x: spec.x,
@@ -1091,6 +1227,8 @@ impl DesktopGroupPopup {
             stroke,
             w,
             h,
+            hovered_idx: None,
+            tracking_mouse: false,
         });
         let ptr = (&mut *pop as *mut Self) as isize;
         let sspec = surface_style_spec(&pop.spec.popup_bg_style, false);
@@ -1165,6 +1303,32 @@ impl DesktopGroupPopup {
             let row = i / cols;
             let x1 = 12.0 * d + (col as f32) * cw;
             let y1 = 44.0 * d + (row as f32) * (76.0 * d);
+            if self.hovered_idx == Some(i) {
+                let cell_r = D2D1_ROUNDED_RECT {
+                    rect: D2D_RECT_F {
+                        left: x1 + 2.0 * d,
+                        top: y1,
+                        right: x1 + cw - 2.0 * d,
+                        bottom: y1 + 70.0 * d,
+                    },
+                    radiusX: 10.0 * d,
+                    radiusY: 10.0 * d,
+                };
+                set_rgba(&self.brush, 255, 255, 255, 28);
+                unsafe {
+                    ctx.FillRoundedRectangle(&cell_r, &self.brush);
+                }
+                set_rgba(
+                    &self.brush,
+                    self.spec.tooltip_border.0,
+                    self.spec.tooltip_border.1,
+                    self.spec.tooltip_border.2,
+                    115,
+                );
+                unsafe {
+                    ctx.DrawRoundedRectangle(&cell_r, &self.brush, 1.0 * d, Some(&self.stroke));
+                }
+            }
             let icon_r = D2D_RECT_F {
                 left: x1 + (cw - ico_sz) * 0.5,
                 top: y1 + 4.0 * d,
@@ -1203,6 +1367,117 @@ impl DesktopGroupPopup {
                         D2D1_DRAW_TEXT_OPTIONS_CLIP,
                         DWRITE_MEASURING_MODE_NATURAL,
                     );
+                }
+            }
+        }
+
+        // Tooltip estilizado al pasar el ratón sobre un elemento del grupo
+        if self.spec.tooltip_enabled {
+            if let Some(hidx) = self.hovered_idx {
+                if let Some(it) = self.spec.items.get(hidx) {
+                    let tip_h = (36.0 * d).max(self.spec.tooltip_font_size + 22.0 * d);
+                    let tip_pad = 10.0 * d;
+                    let hrow = hidx / cols;
+                    let cell_top = 44.0 * d + (hrow as f32) * (76.0 * d);
+                    let tip_top = if self.spec.tooltip_position == "below" {
+                        (cell_top + 72.0 * d).clamp(40.0 * d, (h - tip_h - 8.0 * d).max(40.0 * d))
+                    } else if cell_top >= 40.0 * d + tip_h + 6.0 * d {
+                        cell_top - tip_h - 4.0 * d
+                    } else {
+                        (h - tip_h - 8.0 * d).max(40.0 * d)
+                    };
+                    let tip_rect = D2D_RECT_F {
+                        left: tip_pad,
+                        top: tip_top,
+                        right: w - tip_pad,
+                        bottom: tip_top + tip_h,
+                    };
+                    let tip_rr = D2D1_ROUNDED_RECT {
+                        rect: tip_rect,
+                        radiusX: self.spec.tooltip_radius,
+                        radiusY: self.spec.tooltip_radius,
+                    };
+                    let bg_a = (self.spec.tooltip_bg_opacity * 255.0).round() as u8;
+                    set_rgba(
+                        &self.brush,
+                        self.spec.tooltip_bg.0,
+                        self.spec.tooltip_bg.1,
+                        self.spec.tooltip_bg.2,
+                        bg_a,
+                    );
+                    unsafe {
+                        ctx.FillRoundedRectangle(&tip_rr, &self.brush);
+                    }
+                    set_rgba(
+                        &self.brush,
+                        self.spec.tooltip_border.0,
+                        self.spec.tooltip_border.1,
+                        self.spec.tooltip_border.2,
+                        185,
+                    );
+                    unsafe {
+                        ctx.DrawRoundedRectangle(&tip_rr, &self.brush, 1.1 * d, Some(&self.stroke));
+                    }
+                    if let Ok(tfmt) = gfx.create_text_format(
+                        &self.spec.tooltip_font_family,
+                        self.spec.tooltip_font_size,
+                        self.spec.tooltip_bold,
+                        self.spec.tooltip_italic,
+                    ) {
+                        unsafe {
+                            let _ = tfmt.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING);
+                            let _ = tfmt.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+                            let _ = tfmt.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
+                            set_rgba(
+                                &self.brush,
+                                self.spec.tooltip_fg.0,
+                                self.spec.tooltip_fg.1,
+                                self.spec.tooltip_fg.2,
+                                248,
+                            );
+                            let u16s: Vec<u16> = it.name.encode_utf16().collect();
+                            ctx.DrawText(
+                                &u16s,
+                                &tfmt,
+                                &D2D_RECT_F {
+                                    left: tip_rect.left + 10.0 * d,
+                                    top: tip_rect.top + 2.0 * d,
+                                    right: tip_rect.right - 10.0 * d,
+                                    bottom: tip_rect.top + tip_h * 0.56,
+                                },
+                                &self.brush,
+                                D2D1_DRAW_TEXT_OPTIONS_CLIP,
+                                DWRITE_MEASURING_MODE_NATURAL,
+                            );
+                        }
+                    }
+                    let detail = if it.target.trim().is_empty() {
+                        "Elemento del grupo"
+                    } else {
+                        it.target.trim()
+                    };
+                    if let Ok(dfmt) = gfx.create_text_format("Segoe UI", 9.0 * d, false, false) {
+                        unsafe {
+                            let _ = dfmt.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING);
+                            let _ = dfmt.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+                            let _ = dfmt.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
+                            set_rgba(&self.brush, 148, 163, 184, 230);
+                            let u16s: Vec<u16> = detail.encode_utf16().collect();
+                            ctx.DrawText(
+                                &u16s,
+                                &dfmt,
+                                &D2D_RECT_F {
+                                    left: tip_rect.left + 10.0 * d,
+                                    top: tip_rect.top + tip_h * 0.50,
+                                    right: tip_rect.right - 10.0 * d,
+                                    bottom: tip_rect.bottom - 2.0 * d,
+                                },
+                                &self.brush,
+                                D2D1_DRAW_TEXT_OPTIONS_CLIP,
+                                DWRITE_MEASURING_MODE_NATURAL,
+                            );
+                        }
+                    }
                 }
             }
         }
@@ -1289,6 +1564,22 @@ unsafe extern "system" fn group_card_wndproc(
             windows::Win32::Foundation::LRESULT(0)
         }
         WM_MOUSEMOVE => {
+            if !st.tracking_mouse {
+                let mut tme = TRACKMOUSEEVENT {
+                    cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32,
+                    dwFlags: TME_LEAVE,
+                    hwndTrack: hwnd,
+                    dwHoverTime: 0,
+                };
+                unsafe {
+                    let _ = TrackMouseEvent(&mut tme);
+                }
+                st.tracking_mouse = true;
+            }
+            if !st.hovered {
+                st.hovered = true;
+                st.render(&mut noop);
+            }
             if st.dragging {
                 let mut pt = POINT::default();
                 let _ = unsafe { GetCursorPos(&mut pt) };
@@ -1305,6 +1596,14 @@ unsafe extern "system" fn group_card_wndproc(
                             SetWindowPos(hwnd, None, st.x, st.y, 0, 0, SWP_NOSIZE | SWP_NOACTIVATE);
                     }
                 }
+            }
+            windows::Win32::Foundation::LRESULT(0)
+        }
+        WM_MOUSELEAVE_MSG => {
+            st.tracking_mouse = false;
+            if st.hovered {
+                st.hovered = false;
+                st.render(&mut noop);
             }
             windows::Win32::Foundation::LRESULT(0)
         }
@@ -1426,6 +1725,49 @@ unsafe extern "system" fn group_popup_wndproc(
         WM_PAINT => {
             let _ = unsafe { ValidateRect(Some(hwnd), None) };
             st.render(&mut noop);
+            windows::Win32::Foundation::LRESULT(0)
+        }
+        WM_MOUSEMOVE => {
+            if !st.tracking_mouse {
+                let mut tme = TRACKMOUSEEVENT {
+                    cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32,
+                    dwFlags: TME_LEAVE,
+                    hwndTrack: hwnd,
+                    dwHoverTime: 0,
+                };
+                unsafe {
+                    let _ = TrackMouseEvent(&mut tme);
+                }
+                st.tracking_mouse = true;
+            }
+            let x = (lparam.0 & 0xFFFF) as i16 as f32;
+            let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as f32;
+            let d = st.spec.dpi;
+            let cols = st.spec.items.len().clamp(2, 4);
+            let cw = ((st.w as f32) - 24.0 * d) / (cols as f32);
+            let mut next_hover = None;
+            if y >= 44.0 * d {
+                let col = ((x - 12.0 * d) / cw).floor() as isize;
+                let row = ((y - 44.0 * d) / (76.0 * d)).floor() as isize;
+                if col >= 0 && col < cols as isize && row >= 0 {
+                    let idx = (row as usize) * cols + (col as usize);
+                    if idx < st.spec.items.len() {
+                        next_hover = Some(idx);
+                    }
+                }
+            }
+            if st.hovered_idx != next_hover {
+                st.hovered_idx = next_hover;
+                st.render(&mut noop);
+            }
+            windows::Win32::Foundation::LRESULT(0)
+        }
+        WM_MOUSELEAVE_MSG => {
+            st.tracking_mouse = false;
+            if st.hovered_idx.is_some() {
+                st.hovered_idx = None;
+                st.render(&mut noop);
+            }
             windows::Win32::Foundation::LRESULT(0)
         }
         WM_LBUTTONDOWN => {

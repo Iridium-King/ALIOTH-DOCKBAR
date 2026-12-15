@@ -40,19 +40,25 @@ use windows::Win32::System::SystemInformation::{
     GetLocalTime, GetSystemTime, GlobalMemoryStatusEx, MEMORYSTATUSEX,
 };
 use windows::Win32::System::Threading::GetSystemTimes;
+use windows::Win32::UI::Input::KeyboardAndMouse::{
+    ReleaseCapture, SetCapture, TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT,
+};
 use windows::Win32::UI::Shell::{DragAcceptFiles, DragFinish, DragQueryFileW, HDROP};
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, FindWindowExW, GetClassNameW, GetCursorPos,
     GetTopWindow, GetWindow, GetWindowLongPtrW, GetWindowLongW, IsIconic, IsWindowVisible,
     KillTimer, LoadCursorW, PostMessageW, RegisterClassExW, SetCursor, SetForegroundWindow,
     SetTimer, SetWindowLongPtrW, SetWindowPos, ShowWindow, CS_HREDRAW, CS_VREDRAW, GWLP_USERDATA,
-    GWL_EXSTYLE, GW_HWNDNEXT, HICON, HWND_NOTOPMOST, HWND_TOP, HWND_TOPMOST, IDC_ARROW, IDC_SIZENS,
-    IDC_SIZENWSE, IDC_SIZEWE, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW,
-    SW_SHOWNOACTIVATE, WM_CHAR, WM_DROPFILES, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP,
-    WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_PAINT, WM_RBUTTONUP, WM_SETCURSOR, WM_TIMER, WNDCLASSEXW,
-    WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+    GWL_EXSTYLE, GW_HWNDNEXT, HICON, HWND_NOTOPMOST, HWND_TOP, HWND_TOPMOST, IDC_ARROW,
+    IDC_SIZENESW, IDC_SIZENS, IDC_SIZENWSE, IDC_SIZEWE, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
+    SWP_SHOWWINDOW, SW_SHOWNOACTIVATE, WM_CAPTURECHANGED, WM_CHAR, WM_DROPFILES, WM_KEYDOWN,
+    WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_PAINT, WM_RBUTTONUP,
+    WM_SETCURSOR, WM_TIMER, WNDCLASSEXW, WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP,
+    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
 };
 use windows_numerics::Vector2;
+
+const WM_MOUSELEAVE: u32 = 0x02A3;
 
 const PRIORITY_TAGS: [(&str, &str, (u8, u8, u8)); 5] = [
     ("normal", "Normal", (59, 130, 246)),
@@ -312,6 +318,8 @@ pub struct SharedWidgetRuntime {
     pub sw_laps: Vec<u64>,
     pub todo_input: String,
     pub todo_input_active: bool,
+    pub todo_edit_task_id: Option<String>,
+    pub todo_edit_buf: String,
     pub todo_scroll: usize,
     pub todo_tag_idx: usize,
     pub note_edit_id: Option<String>,
@@ -345,6 +353,8 @@ impl SharedWidgetRuntime {
             sw_laps: Vec::new(),
             todo_input: String::new(),
             todo_input_active: false,
+            todo_edit_task_id: None,
+            todo_edit_buf: String::new(),
             todo_scroll: 0,
             todo_tag_idx: 0,
             note_edit_id: None,
@@ -827,7 +837,7 @@ pub fn draw_widget_card(
         ),
         "notes" => draw_notes_widget(ctx, gfx, brush, wobj, runtime, inner, dpi, font_scale),
         "quick_access" => draw_quick_access_widget(ctx, gfx, brush, wobj, runtime, inner, dpi, log),
-        "pwa_apps" => draw_pwa_widget(ctx, gfx, brush, wobj, inner, dpi),
+        "pwa_apps" => draw_pwa_widget(ctx, gfx, brush, wobj, runtime, inner, dpi, log),
         "desktop_minidock" => draw_minidock_widget(ctx, gfx, brush, cfg, runtime, inner, dpi, log),
         _ => {}
     }
@@ -3513,6 +3523,8 @@ fn draw_todo_widget(
             continue;
         };
         let text = task.get("text").and_then(|v| v.as_str()).unwrap_or("");
+        let tid = task.get("id").and_then(|v| v.as_str()).unwrap_or("");
+        let is_editing_task = !tid.is_empty() && runtime.todo_edit_task_id.as_deref() == Some(tid);
         let done = task.get("done").and_then(|v| v.as_bool()).unwrap_or(false);
         let tag_color_hex = task
             .get("tag_color")
@@ -3586,13 +3598,36 @@ fn draw_todo_widget(
             );
         }
 
+        let disp_txt = if is_editing_task {
+            format!("{}|", runtime.todo_edit_buf)
+        } else {
+            text.to_string()
+        };
+        if is_editing_task {
+            set_rgba(brush, 59, 130, 246, 56);
+            unsafe {
+                ctx.FillRoundedRectangle(
+                    &D2D1_ROUNDED_RECT {
+                        rect: D2D_RECT_F {
+                            left: dot_cx + 4.0 * dpi,
+                            top: y1 + 1.0 * dpi,
+                            right: inner.right - del_w - 2.0 * dpi,
+                            bottom: y2 - 1.0 * dpi,
+                        },
+                        radiusX: 5.0 * dpi,
+                        radiusY: 5.0 * dpi,
+                    },
+                    brush,
+                );
+            }
+        }
         draw_text(
             ctx,
             gfx,
             brush,
-            text,
+            &disp_txt,
             11.0 * dpi * font_scale,
-            false,
+            is_editing_task,
             0,
             false,
             D2D_RECT_F {
@@ -3601,7 +3636,9 @@ fn draw_todo_widget(
                 right: inner.right - del_w - 4.0 * dpi,
                 bottom: y2,
             },
-            if done {
+            if is_editing_task {
+                (255, 255, 255, 255)
+            } else if done {
                 (148, 163, 184, 170)
             } else {
                 (241, 245, 249, 242)
@@ -4145,13 +4182,16 @@ fn draw_quick_access_widget(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn draw_pwa_widget(
     ctx: &ID2D1DeviceContext,
     gfx: &GfxContext,
     brush: &ID2D1SolidColorBrush,
     wobj: Option<&Value>,
+    runtime: &mut SharedWidgetRuntime,
     inner: D2D_RECT_F,
     dpi: f32,
+    log: &mut dyn FnMut(&str),
 ) {
     draw_text(
         ctx,
@@ -4190,36 +4230,98 @@ fn draw_pwa_widget(
         let x1 = inner.left + (col as f32) * cw;
         let y1 = inner.top + 22.0 * dpi + (row as f32) * row_h;
         let name = app.get("name").and_then(|v| v.as_str()).unwrap_or("Web");
+        let target = app
+            .get("target")
+            .or_else(|| app.get("url"))
+            .and_then(|v| v.as_str())
+            .unwrap_or("");
+        let icon_p = app.get("icon_path").and_then(|v| v.as_str()).unwrap_or("");
         let tile = D2D_RECT_F {
             left: x1 + 4.0 * dpi,
             top: y1 + 2.0 * dpi,
             right: x1 + cw - 4.0 * dpi,
             bottom: y1 + row_h - 6.0 * dpi,
         };
-        let c = palette[i % palette.len()];
-        set_rgba(brush, c.0, c.1, c.2, 165);
-        unsafe {
-            ctx.FillRoundedRectangle(
-                &D2D1_ROUNDED_RECT {
-                    rect: tile,
-                    radiusX: 10.0 * dpi,
-                    radiusY: 10.0 * dpi,
-                },
+        let is_local_target =
+            !target.is_empty() && !target.to_ascii_lowercase().starts_with("http");
+        let bmp = if !icon_p.trim().is_empty() || is_local_target {
+            runtime.get_or_load_icon(gfx, target, "", icon_p, (48.0 * dpi) as u32, log)
+        } else {
+            None
+        };
+        if let Some(b) = bmp {
+            set_rgba(brush, 255, 255, 255, 18);
+            unsafe {
+                ctx.FillRoundedRectangle(
+                    &D2D1_ROUNDED_RECT {
+                        rect: tile,
+                        radiusX: 10.0 * dpi,
+                        radiusY: 10.0 * dpi,
+                    },
+                    brush,
+                );
+            }
+            let isz = 22.0 * dpi;
+            let icx = (tile.left + tile.right) * 0.5;
+            let ir = D2D_RECT_F {
+                left: icx - isz * 0.5,
+                top: tile.top + 4.0 * dpi,
+                right: icx + isz * 0.5,
+                bottom: tile.top + 4.0 * dpi + isz,
+            };
+            unsafe {
+                ctx.DrawBitmap(
+                    &b,
+                    Some(&ir),
+                    1.0,
+                    D2D1_INTERPOLATION_MODE_MULTI_SAMPLE_LINEAR,
+                    None,
+                    None,
+                );
+            }
+            draw_text(
+                ctx,
+                gfx,
                 brush,
+                name,
+                9.0 * dpi,
+                true,
+                1,
+                false,
+                D2D_RECT_F {
+                    left: tile.left + 2.0 * dpi,
+                    top: ir.bottom + 1.0 * dpi,
+                    right: tile.right - 2.0 * dpi,
+                    bottom: tile.bottom - 1.0 * dpi,
+                },
+                (241, 245, 249, 240),
+            );
+        } else {
+            let c = palette[i % palette.len()];
+            set_rgba(brush, c.0, c.1, c.2, 165);
+            unsafe {
+                ctx.FillRoundedRectangle(
+                    &D2D1_ROUNDED_RECT {
+                        rect: tile,
+                        radiusX: 10.0 * dpi,
+                        radiusY: 10.0 * dpi,
+                    },
+                    brush,
+                );
+            }
+            draw_text(
+                ctx,
+                gfx,
+                brush,
+                name,
+                10.5 * dpi,
+                true,
+                1,
+                false,
+                tile,
+                (255, 255, 255, 248),
             );
         }
-        draw_text(
-            ctx,
-            gfx,
-            brush,
-            name,
-            10.5 * dpi,
-            true,
-            1,
-            false,
-            tile,
-            (255, 255, 255, 248),
-        );
     }
 }
 
@@ -4793,6 +4895,285 @@ pub fn handle_widget_click(
     WidgetClickOutcome::None
 }
 
+#[allow(clippy::too_many_arguments)]
+pub fn handle_widget_right_click(
+    gfx: &GfxContext,
+    owner_hwnd: HWND,
+    cfg: &Config,
+    config_path: &Path,
+    id: &str,
+    rect: D2D_RECT_F,
+    px: f32,
+    py: f32,
+    screen_pt: POINT,
+    runtime: &mut SharedWidgetRuntime,
+    dock_hwnd: HWND,
+    log: &mut dyn FnMut(&str),
+) -> Option<WidgetClickOutcome> {
+    let dpi = system_dpi_scale();
+    let pad = 12.0 * dpi;
+    let inner = D2D_RECT_F {
+        left: rect.left + pad,
+        top: rect.top + pad,
+        right: rect.right - pad,
+        bottom: rect.bottom - pad,
+    };
+
+    match id {
+        "todo_list" => {
+            let (inp_r, _) = todo_input_and_tag_rects(cfg, inner, dpi);
+            let item_spacing = cfg
+                .raw_data()
+                .pointer("/widgets/todo_list/item_spacing")
+                .and_then(|v| v.as_f64())
+                .unwrap_or(1.0)
+                .clamp(0.55, 2.5) as f32;
+            let row_h = todo_row_height(dpi, item_spacing);
+            let indices = todo_filtered_indices(cfg);
+            let list_top = inp_r.bottom + 8.0 * dpi;
+            if py >= list_top && py <= inner.bottom {
+                let row_i = ((py - list_top) / row_h).floor() as usize;
+                let &task_idx = indices.get(runtime.todo_scroll + row_i)?;
+                let task_obj = cfg
+                    .raw_data()
+                    .pointer(&format!("/widgets/todo_list/tasks/{task_idx}"))?;
+                let tid = task_obj
+                    .get("id")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_string();
+                let ttext = task_obj
+                    .get("text")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_string();
+                let active_nb = cfg
+                    .raw_data()
+                    .pointer("/widgets/todo_list/active_notebook_id")
+                    .and_then(|v| v.as_str())
+                    .map(str::to_string);
+                if tid.is_empty() {
+                    return None;
+                }
+                let entries = vec![
+                    MenuEntry::header("Tarea"),
+                    MenuEntry::action(1, "Editar texto"),
+                    MenuEntry::action(2, "Mover arriba"),
+                    MenuEntry::action(3, "Mover abajo"),
+                    MenuEntry::separator(),
+                    MenuEntry::action(10, "Prioridad: Normal"),
+                    MenuEntry::action(11, "Prioridad: Urgente"),
+                    MenuEntry::action(12, "Prioridad: Importante"),
+                    MenuEntry::action(13, "Prioridad: Enfoque"),
+                    MenuEntry::action(14, "Prioridad: Rápida"),
+                    MenuEntry::separator(),
+                    MenuEntry::danger(20, "Eliminar tarea"),
+                ];
+                let picked = show_context_menu(gfx, owner_hwnd, screen_pt, &entries, 0.88);
+                match picked {
+                    Some(1) => {
+                        runtime.todo_input_active = false;
+                        runtime.todo_edit_task_id = Some(tid);
+                        runtime.todo_edit_buf = ttext;
+                        return Some(WidgetClickOutcome::FocusTyping);
+                    }
+                    Some(2) | Some(3) => {
+                        let move_up = picked == Some(2);
+                        if Config::mutate_file(config_path, |root| {
+                            let todo = &mut root["widgets"]["todo_list"];
+                            todo_store::ensure_todo_structure(todo);
+                            let act_id = todo
+                                .get("active_notebook_id")
+                                .and_then(|v| v.as_str())
+                                .unwrap_or("")
+                                .to_string();
+                            if let Some(nbs) =
+                                todo.get_mut("notebooks").and_then(|v| v.as_array_mut())
+                            {
+                                for nb in nbs.iter_mut() {
+                                    let nid = nb.get("id").and_then(|v| v.as_str()).unwrap_or("");
+                                    if !act_id.is_empty() && nid != act_id {
+                                        continue;
+                                    }
+                                    if let Some(arr) =
+                                        nb.get_mut("tasks").and_then(|v| v.as_array_mut())
+                                    {
+                                        if let Some(pos) = arr.iter().position(|t| {
+                                            t.get("id").and_then(|v| v.as_str())
+                                                == Some(tid.as_str())
+                                        }) {
+                                            if move_up && pos > 0 {
+                                                arr.swap(pos, pos - 1);
+                                            } else if !move_up && pos + 1 < arr.len() {
+                                                arr.swap(pos, pos + 1);
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            todo_store::ensure_todo_structure(todo);
+                            Ok(())
+                        })
+                        .is_ok()
+                        {
+                            post_reload(dock_hwnd);
+                            return Some(WidgetClickOutcome::ReloadConfig);
+                        }
+                    }
+                    Some(code @ 10..=14) => {
+                        let (tag_key, _, _) = PRIORITY_TAGS[code - 10];
+                        let (tag_id, tag_lbl, tag_col) = todo_store::resolve_tag(tag_key);
+                        if Config::mutate_file(config_path, |root| {
+                            let todo = &mut root["widgets"]["todo_list"];
+                            todo_store::ensure_todo_structure(todo);
+                            if let Some(nbs) =
+                                todo.get_mut("notebooks").and_then(|v| v.as_array_mut())
+                            {
+                                for nb in nbs.iter_mut() {
+                                    if let Some(arr) =
+                                        nb.get_mut("tasks").and_then(|v| v.as_array_mut())
+                                    {
+                                        for t in arr.iter_mut() {
+                                            if t.get("id").and_then(|v| v.as_str())
+                                                == Some(tid.as_str())
+                                            {
+                                                t["tag"] = json!(tag_id);
+                                                t["tag_label"] = json!(tag_lbl);
+                                                t["tag_color"] = json!(tag_col);
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            todo_store::ensure_todo_structure(todo);
+                            Ok(())
+                        })
+                        .is_ok()
+                        {
+                            post_reload(dock_hwnd);
+                            return Some(WidgetClickOutcome::ReloadConfig);
+                        }
+                    }
+                    Some(20)
+                        if todo_store::delete_task(config_path, &tid, active_nb.as_deref())
+                            .is_ok() =>
+                    {
+                        post_reload(dock_hwnd);
+                        return Some(WidgetClickOutcome::ReloadConfig);
+                    }
+                    _ => {}
+                }
+                return Some(WidgetClickOutcome::None);
+            }
+        }
+        "quick_access" => {
+            let items = cfg
+                .raw_data()
+                .pointer("/widgets/quick_access/items")
+                .and_then(|v| v.as_array())
+                .map(Vec::as_slice)
+                .unwrap_or(&[]);
+            let cols = 4usize;
+            let cw = (inner.right - inner.left) / (cols as f32);
+            if py >= inner.top + 22.0 * dpi {
+                let col = ((px - inner.left) / cw).floor() as isize;
+                let row = ((py - (inner.top + 22.0 * dpi)) / (58.0 * dpi)).floor() as isize;
+                if col >= 0 && col < cols as isize && row >= 0 {
+                    let idx = (row as usize) * cols + (col as usize);
+                    let it = items.get(idx)?;
+                    let name = it.get("name").and_then(|v| v.as_str()).unwrap_or("Acceso");
+                    let target = it.get("target").and_then(|v| v.as_str()).unwrap_or("");
+                    let args = it.get("args").and_then(|v| v.as_str()).unwrap_or("");
+                    let entries = vec![
+                        MenuEntry::header(name),
+                        MenuEntry::action(1, "Abrir"),
+                        MenuEntry::danger(2, "Quitar acceso rápido"),
+                    ];
+                    match show_context_menu(gfx, owner_hwnd, screen_pt, &entries, 0.88) {
+                        Some(1) if !target.is_empty() => {
+                            let _ = shell_exec("open", target, args, name, log);
+                        }
+                        Some(2)
+                            if Config::mutate_file(config_path, |root| {
+                                if let Some(arr) = root
+                                    .pointer_mut("/widgets/quick_access/items")
+                                    .and_then(|v| v.as_array_mut())
+                                {
+                                    if idx < arr.len() {
+                                        arr.remove(idx);
+                                    }
+                                }
+                                Ok(())
+                            })
+                            .is_ok() =>
+                        {
+                            post_reload(dock_hwnd);
+                            return Some(WidgetClickOutcome::ReloadConfig);
+                        }
+                        _ => {}
+                    }
+                    return Some(WidgetClickOutcome::None);
+                }
+            }
+        }
+        "pwa_apps" => {
+            let apps = cfg
+                .raw_data()
+                .pointer("/widgets/pwa_apps/apps")
+                .and_then(|v| v.as_array())
+                .map(Vec::as_slice)
+                .unwrap_or(&[]);
+            let cols = 3usize;
+            let cw = (inner.right - inner.left) / (cols as f32);
+            if py >= inner.top + 22.0 * dpi {
+                let col = ((px - inner.left) / cw).floor() as isize;
+                let row = ((py - (inner.top + 22.0 * dpi)) / (54.0 * dpi)).floor() as isize;
+                if col >= 0 && col < cols as isize && row >= 0 {
+                    let idx = (row as usize) * cols + (col as usize);
+                    let app = apps.get(idx)?;
+                    let name = app.get("name").and_then(|v| v.as_str()).unwrap_or("Web");
+                    let url = app
+                        .get("target")
+                        .or_else(|| app.get("url"))
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("");
+                    let entries = vec![
+                        MenuEntry::header(name),
+                        MenuEntry::action(1, "Abrir Web App"),
+                        MenuEntry::danger(2, "Quitar Web App"),
+                    ];
+                    match show_context_menu(gfx, owner_hwnd, screen_pt, &entries, 0.88) {
+                        Some(1) if !url.is_empty() => {
+                            let _ = shell_exec("open", url, "", name, log);
+                        }
+                        Some(2)
+                            if Config::mutate_file(config_path, |root| {
+                                if let Some(arr) = root
+                                    .pointer_mut("/widgets/pwa_apps/apps")
+                                    .and_then(|v| v.as_array_mut())
+                                {
+                                    if idx < arr.len() {
+                                        arr.remove(idx);
+                                    }
+                                }
+                                Ok(())
+                            })
+                            .is_ok() =>
+                        {
+                            post_reload(dock_hwnd);
+                            return Some(WidgetClickOutcome::ReloadConfig);
+                        }
+                        _ => {}
+                    }
+                    return Some(WidgetClickOutcome::None);
+                }
+            }
+        }
+        _ => {}
+    }
+    None
+}
+
 pub fn handle_todo_wheel(
     cfg: &Config,
     delta_lines: i32,
@@ -4887,6 +5268,60 @@ pub fn handle_todo_typing(
     runtime: &mut SharedWidgetRuntime,
     dock_hwnd: HWND,
 ) -> Option<bool> {
+    if let Some(edit_tid) = runtime.todo_edit_task_id.clone() {
+        if let Some(code) = vk {
+            if code == 0x08 {
+                runtime.todo_edit_buf.pop();
+                return Some(false);
+            }
+            if code == 0x1B {
+                runtime.todo_edit_task_id = None;
+                runtime.todo_edit_buf.clear();
+                return Some(false);
+            }
+            if code == 0x0D {
+                let new_text = runtime.todo_edit_buf.trim().to_string();
+                runtime.todo_edit_task_id = None;
+                runtime.todo_edit_buf.clear();
+                if !new_text.is_empty()
+                    && Config::mutate_file(config_path, |root| {
+                        let todo = &mut root["widgets"]["todo_list"];
+                        todo_store::ensure_todo_structure(todo);
+                        if let Some(nbs) = todo.get_mut("notebooks").and_then(|v| v.as_array_mut())
+                        {
+                            for nb in nbs.iter_mut() {
+                                if let Some(arr) =
+                                    nb.get_mut("tasks").and_then(|v| v.as_array_mut())
+                                {
+                                    for t in arr.iter_mut() {
+                                        if t.get("id").and_then(|v| v.as_str())
+                                            == Some(edit_tid.as_str())
+                                        {
+                                            t["text"] = json!(new_text);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        todo_store::ensure_todo_structure(todo);
+                        Ok(())
+                    })
+                    .is_ok()
+                {
+                    post_reload(dock_hwnd);
+                    return Some(true);
+                }
+                return Some(false);
+            }
+        }
+        if let Some(ch) = ch_opt {
+            if ch >= ' ' && runtime.todo_edit_buf.len() < 160 {
+                runtime.todo_edit_buf.push(ch);
+                return Some(false);
+            }
+        }
+        return None;
+    }
     if !runtime.todo_input_active {
         return None;
     }
@@ -5215,9 +5650,14 @@ fn clamp_widget_pos(raw_x: i32, raw_y: i32, w: i32, h: i32, y_offset: i32) -> (i
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum ResizeEdge {
     None,
-    Right,
-    Bottom,
-    BottomRight,
+    North,
+    South,
+    East,
+    West,
+    NorthEast,
+    NorthWest,
+    SouthEast,
+    SouthWest,
 }
 
 struct StandaloneWidgetWindow {
@@ -5235,8 +5675,10 @@ struct StandaloneWidgetWindow {
     y: i32,
     w: i32,
     h: i32,
+    full_h: i32,
     locked: bool,
     pinned_to_desktop: bool,
+    hover_expanded: bool,
     y_offset: i32,
     dragging: bool,
     resizing: ResizeEdge,
@@ -5336,8 +5778,10 @@ impl StandaloneWidgetWindow {
             y,
             w,
             h,
+            full_h: h,
             locked,
             pinned_to_desktop,
+            hover_expanded: false,
             y_offset,
             dragging: false,
             resizing: ResizeEdge::None,
@@ -5395,19 +5839,67 @@ impl StandaloneWidgetWindow {
             .unwrap_or(false)
     }
 
+    fn auto_collapse(&self) -> bool {
+        self.cfg
+            .raw_data()
+            .get("widgets")
+            .and_then(|w| w.get(&self.id))
+            .and_then(|o| o.get("auto_collapse"))
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false)
+    }
+
+    fn effective_minimized(&self) -> bool {
+        self.is_minimized() || (self.auto_collapse() && !self.hover_expanded)
+    }
+
+    fn apply_auto_collapse_height(&mut self, log: &mut dyn FnMut(&str)) {
+        let dpi = system_dpi_scale();
+        let want_h = if self.effective_minimized() {
+            (40.0 * dpi).round() as i32
+        } else {
+            self.full_h
+        };
+        if want_h != self.h {
+            self.h = want_h;
+            unsafe {
+                let _ = SetWindowPos(
+                    self.hwnd,
+                    None,
+                    0,
+                    0,
+                    self.w,
+                    self.h,
+                    SWP_NOMOVE | SWP_NOACTIVATE,
+                );
+                let gfx = &*self.gfx;
+                let _ = gfx.resize_surface(&self.surface, self.w as u32, self.h as u32);
+            }
+            self.apply_blur();
+            self.render(log);
+        }
+    }
+
     fn hit_resize_edge(&self, x: f32, y: f32) -> ResizeEdge {
-        if self.locked || self.is_minimized() {
+        if self.locked || self.effective_minimized() {
             return ResizeEdge::None;
         }
-        let m = 10.0 * system_dpi_scale();
+        let m = 9.0 * system_dpi_scale();
         let wf = self.w as f32;
         let hf = self.h as f32;
+        let on_l = x >= 0.0 && x <= m;
         let on_r = x >= wf - m && x <= wf;
+        let on_t = y >= 0.0 && y <= m;
         let on_b = y >= hf - m && y <= hf;
-        match (on_r, on_b) {
-            (true, true) => ResizeEdge::BottomRight,
-            (true, false) => ResizeEdge::Right,
-            (false, true) => ResizeEdge::Bottom,
+        match (on_l, on_r, on_t, on_b) {
+            (true, _, true, _) => ResizeEdge::NorthWest,
+            (_, true, true, _) => ResizeEdge::NorthEast,
+            (true, _, _, true) => ResizeEdge::SouthWest,
+            (_, true, _, true) => ResizeEdge::SouthEast,
+            (true, _, _, _) => ResizeEdge::West,
+            (_, true, _, _) => ResizeEdge::East,
+            (_, _, true, _) => ResizeEdge::North,
+            (_, _, _, true) => ResizeEdge::South,
             _ => ResizeEdge::None,
         }
     }
@@ -5428,15 +5920,21 @@ impl StandaloneWidgetWindow {
         self.cfg = cfg.clone();
         self.locked = locked;
         self.pinned_to_desktop = pinned_to_desktop;
-        let bounds_changed = x != self.x || y != self.y || w != self.w || h != self.h;
-        let size_changed = w != self.w || h != self.h;
+        self.full_h = h;
+        let eff_h = if self.effective_minimized() {
+            (40.0 * system_dpi_scale()).round() as i32
+        } else {
+            h
+        };
+        let bounds_changed = x != self.x || y != self.y || w != self.w || eff_h != self.h;
+        let size_changed = w != self.w || eff_h != self.h;
         self.x = x;
         self.y = y;
         self.w = w;
-        self.h = h;
-        if bounds_changed && !self.dragging {
+        self.h = eff_h;
+        if bounds_changed && !self.dragging && self.resizing == ResizeEdge::None {
             unsafe {
-                let _ = SetWindowPos(self.hwnd, None, x, y, w, h, SWP_NOACTIVATE);
+                let _ = SetWindowPos(self.hwnd, None, x, y, w, eff_h, SWP_NOACTIVATE);
             }
             let mut excl = HashSet::new();
             excl.insert(self.hwnd.0 as isize);
@@ -5446,7 +5944,7 @@ impl StandaloneWidgetWindow {
             apply_widget_zorder(self.hwnd, pinned_to_desktop, false, self.dock_hwnd, &excl);
         }
         if size_changed {
-            let _ = gfx.resize_surface(&self.surface, w as u32, h as u32);
+            let _ = gfx.resize_surface(&self.surface, w as u32, eff_h as u32);
         }
         self.apply_blur();
         self.refresh_timer();
@@ -5536,10 +6034,18 @@ impl StandaloneWidgetWindow {
     }
 
     fn open_context_menu(&mut self, pt: POINT) {
+        let auto_col = self.auto_collapse();
         let entries = vec![
             MenuEntry::header(widget_display_title(&self.id)),
             MenuEntry::checked(1, "Bloquear posición", self.locked),
             MenuEntry::checked(2, "Fijar al fondo del escritorio", self.pinned_to_desktop),
+            MenuEntry::checked(5, "Auto-desplegar al pasar el mouse", auto_col),
+            MenuEntry::separator(),
+            MenuEntry::action(10, "Posición rápida: Arriba-Izquierda"),
+            MenuEntry::action(11, "Posición rápida: Arriba-Derecha"),
+            MenuEntry::action(12, "Posición rápida: Abajo-Izquierda"),
+            MenuEntry::action(13, "Posición rápida: Abajo-Derecha"),
+            MenuEntry::action(14, "Restablecer posición y tamaño"),
             MenuEntry::separator(),
             MenuEntry::accent(3, "Configurar widget..."),
             MenuEntry::danger(4, "Ocultar widget"),
@@ -5562,6 +6068,64 @@ impl StandaloneWidgetWindow {
                 let next = !self.pinned_to_desktop;
                 if Config::mutate_file(&self.config_path, |root| {
                     root["widgets"][&id]["pinned_to_desktop"] = json!(next);
+                    Ok(())
+                })
+                .is_ok()
+                {
+                    post_reload(self.dock_hwnd);
+                }
+            }
+            Some(5) => {
+                let next = !auto_col;
+                if Config::mutate_file(&self.config_path, |root| {
+                    root["widgets"][&id]["auto_collapse"] = json!(next);
+                    Ok(())
+                })
+                .is_ok()
+                {
+                    post_reload(self.dock_hwnd);
+                }
+            }
+            Some(code @ 10..=13) => {
+                let hmon = unsafe { MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST) };
+                let mut mi = MONITORINFO {
+                    cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+                    ..Default::default()
+                };
+                let _ = unsafe { GetMonitorInfoW(hmon, &mut mi) };
+                let work = mi.rcWork;
+                let m = (20.0 * system_dpi_scale()).round() as i32;
+                let (nx, ny) = match code {
+                    10 => (work.left + m, work.top + m),
+                    11 => ((work.right - self.w - m).max(work.left), work.top + m),
+                    12 => (work.left + m, (work.bottom - self.h - m).max(work.top)),
+                    _ => (
+                        (work.right - self.w - m).max(work.left),
+                        (work.bottom - self.h - m).max(work.top),
+                    ),
+                };
+                if Config::mutate_file(&self.config_path, |root| {
+                    root["widgets"][&id]["x"] = json!(nx);
+                    root["widgets"][&id]["y"] = json!(ny);
+                    Ok(())
+                })
+                .is_ok()
+                {
+                    post_reload(self.dock_hwnd);
+                }
+            }
+            Some(14) => {
+                if Config::mutate_file(&self.config_path, |root| {
+                    root["widgets"][&id]["x"] = json!(80);
+                    root["widgets"][&id]["y"] = json!(80);
+                    if let Some(obj) = root
+                        .pointer_mut(&format!("/widgets/{id}"))
+                        .and_then(|v| v.as_object_mut())
+                    {
+                        obj.remove("custom_w");
+                        obj.remove("custom_h");
+                        obj.insert("minimized".to_string(), json!(false));
+                    }
                     Ok(())
                 })
                 .is_ok()
@@ -5650,10 +6214,16 @@ unsafe extern "system" fn widget_wndproc(
             windows::Win32::Foundation::LRESULT(0)
         }
         WM_SETCURSOR => {
-            let cursor_id = match st.hover_edge {
-                ResizeEdge::Right => IDC_SIZEWE,
-                ResizeEdge::Bottom => IDC_SIZENS,
-                ResizeEdge::BottomRight => IDC_SIZENWSE,
+            let edge = if st.resizing != ResizeEdge::None {
+                st.resizing
+            } else {
+                st.hover_edge
+            };
+            let cursor_id = match edge {
+                ResizeEdge::East | ResizeEdge::West => IDC_SIZEWE,
+                ResizeEdge::North | ResizeEdge::South => IDC_SIZENS,
+                ResizeEdge::NorthWest | ResizeEdge::SouthEast => IDC_SIZENWSE,
+                ResizeEdge::NorthEast | ResizeEdge::SouthWest => IDC_SIZENESW,
                 ResizeEdge::None => IDC_ARROW,
             };
             if let Ok(cur) = unsafe { LoadCursorW(None, cursor_id) } {
@@ -5698,17 +6268,21 @@ unsafe extern "system" fn widget_wndproc(
                 }
                 return windows::Win32::Foundation::LRESULT(0);
             }
-            // Redimensionado por borde derecho / inferior / esquina SE
+            // Redimensionado por los 8 bordes y esquinas
             let edge = st.hit_resize_edge(x, y);
             if edge != ResizeEdge::None {
                 let mut cur = POINT::default();
                 let _ = unsafe { GetCursorPos(&mut cur) };
                 st.resizing = edge;
                 st.drag_start_cursor = cur;
+                st.drag_start_win = (st.x, st.y);
                 st.resize_start_size = (st.w, st.h);
+                unsafe {
+                    SetCapture(hwnd);
+                }
                 return windows::Win32::Foundation::LRESULT(0);
             }
-            if !st.is_minimized() {
+            if !st.effective_minimized() {
                 let outcome = unsafe {
                     handle_widget_click(
                         &st.cfg,
@@ -5747,6 +6321,9 @@ unsafe extern "system" fn widget_wndproc(
                 st.dragging = true;
                 st.drag_start_cursor = cur;
                 st.drag_start_win = (st.x, st.y);
+                unsafe {
+                    SetCapture(hwnd);
+                }
             }
             windows::Win32::Foundation::LRESULT(0)
         }
@@ -5759,25 +6336,47 @@ unsafe extern "system" fn widget_wndproc(
                 let dpi = system_dpi_scale();
                 let min_w = (150.0 * dpi).round() as i32;
                 let min_h = (76.0 * dpi).round() as i32;
-                let nw = match st.resizing {
-                    ResizeEdge::Right | ResizeEdge::BottomRight => {
-                        (st.resize_start_size.0 + dx).clamp(min_w, 1200)
+                let (mut nx, mut ny, mut nw, mut nh) = (
+                    st.drag_start_win.0,
+                    st.drag_start_win.1,
+                    st.resize_start_size.0,
+                    st.resize_start_size.1,
+                );
+                match st.resizing {
+                    ResizeEdge::East | ResizeEdge::NorthEast | ResizeEdge::SouthEast => {
+                        nw = (st.resize_start_size.0 + dx).clamp(min_w, 1200);
                     }
-                    _ => st.w,
-                };
-                let nh = match st.resizing {
-                    ResizeEdge::Bottom | ResizeEdge::BottomRight => {
-                        (st.resize_start_size.1 + dy).clamp(min_h, 900)
+                    ResizeEdge::West | ResizeEdge::NorthWest | ResizeEdge::SouthWest => {
+                        let cand_w = (st.resize_start_size.0 - dx).clamp(min_w, 1200);
+                        nx = st.drag_start_win.0 + (st.resize_start_size.0 - cand_w);
+                        nw = cand_w;
                     }
-                    _ => st.h,
-                };
-                if nw != st.w || nh != st.h {
+                    _ => {}
+                }
+                match st.resizing {
+                    ResizeEdge::South | ResizeEdge::SouthEast | ResizeEdge::SouthWest => {
+                        nh = (st.resize_start_size.1 + dy).clamp(min_h, 900);
+                    }
+                    ResizeEdge::North | ResizeEdge::NorthEast | ResizeEdge::NorthWest => {
+                        let cand_h = (st.resize_start_size.1 - dy).clamp(min_h, 900);
+                        ny = st.drag_start_win.1 + (st.resize_start_size.1 - cand_h);
+                        nh = cand_h;
+                    }
+                    _ => {}
+                }
+                if nx != st.x || ny != st.y || nw != st.w || nh != st.h {
+                    let size_changed = nw != st.w || nh != st.h;
+                    st.x = nx;
+                    st.y = ny;
                     st.w = nw;
                     st.h = nh;
+                    st.full_h = nh;
                     unsafe {
-                        let _ = SetWindowPos(hwnd, None, 0, 0, nw, nh, SWP_NOMOVE | SWP_NOACTIVATE);
-                        let gfx = &*st.gfx;
-                        let _ = gfx.resize_surface(&st.surface, nw as u32, nh as u32);
+                        let _ = SetWindowPos(hwnd, None, nx, ny, nw, nh, SWP_NOACTIVATE);
+                        if size_changed {
+                            let gfx = &*st.gfx;
+                            let _ = gfx.resize_surface(&st.surface, nw as u32, nh as u32);
+                        }
                     }
                     st.apply_blur();
                     st.render(&mut noop);
@@ -5793,19 +6392,53 @@ unsafe extern "system" fn widget_wndproc(
                     let _ = SetWindowPos(hwnd, None, nx, ny, 0, 0, SWP_NOSIZE | SWP_NOACTIVATE);
                 }
             } else {
+                let mut tme = TRACKMOUSEEVENT {
+                    cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32,
+                    dwFlags: TME_LEAVE,
+                    hwndTrack: hwnd,
+                    dwHoverTime: 0,
+                };
+                let _ = unsafe { TrackMouseEvent(&mut tme) };
+                if st.auto_collapse() && !st.hover_expanded {
+                    st.hover_expanded = true;
+                    st.apply_auto_collapse_height(&mut noop);
+                }
                 let x = (lparam.0 & 0xFFFF) as i16 as f32;
                 let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as f32;
                 st.hover_edge = st.hit_resize_edge(x, y);
             }
             windows::Win32::Foundation::LRESULT(0)
         }
-        WM_LBUTTONUP => {
+        WM_MOUSELEAVE => {
+            st.hover_edge = ResizeEdge::None;
+            if st.auto_collapse()
+                && st.hover_expanded
+                && !st.dragging
+                && st.resizing == ResizeEdge::None
+            {
+                st.hover_expanded = false;
+                st.apply_auto_collapse_height(&mut noop);
+            }
+            windows::Win32::Foundation::LRESULT(0)
+        }
+        WM_LBUTTONUP | WM_CAPTURECHANGED => {
             if st.resizing != ResizeEdge::None {
                 st.resizing = ResizeEdge::None;
+                unsafe {
+                    let _ = ReleaseCapture();
+                }
                 let id = st.id.clone();
+                let sx = st.x;
+                let sy = if st.y_offset >= 1500 {
+                    st.y - st.y_offset
+                } else {
+                    st.y
+                };
                 let sw = st.w;
                 let sh = st.h;
                 if Config::mutate_file(&st.config_path, |root| {
+                    root["widgets"][&id]["x"] = json!(sx);
+                    root["widgets"][&id]["y"] = json!(sy);
                     root["widgets"][&id]["custom_w"] = json!(sw);
                     root["widgets"][&id]["custom_h"] = json!(sh);
                     Ok(())
@@ -5816,6 +6449,9 @@ unsafe extern "system" fn widget_wndproc(
                 }
             } else if st.dragging {
                 st.dragging = false;
+                unsafe {
+                    let _ = ReleaseCapture();
+                }
                 let save_y = if st.y_offset >= 1500 {
                     st.y - st.y_offset
                 } else {
@@ -5836,8 +6472,44 @@ unsafe extern "system" fn widget_wndproc(
             windows::Win32::Foundation::LRESULT(0)
         }
         WM_RBUTTONUP => {
+            let x = (lparam.0 & 0xFFFF) as i16 as f32;
+            let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as f32;
             let mut pt = POINT::default();
             let _ = unsafe { GetCursorPos(&mut pt) };
+            let rect = D2D_RECT_F {
+                left: 1.0,
+                top: 1.0,
+                right: (st.w as f32) - 1.0,
+                bottom: (st.h as f32) - 1.0,
+            };
+            if !st.effective_minimized() {
+                if let Some(outcome) = unsafe {
+                    handle_widget_right_click(
+                        &*st.gfx,
+                        hwnd,
+                        &st.cfg,
+                        &st.config_path,
+                        &st.id,
+                        rect,
+                        x,
+                        y,
+                        pt,
+                        &mut *st.runtime,
+                        st.dock_hwnd,
+                        &mut noop,
+                    )
+                } {
+                    if outcome == WidgetClickOutcome::FocusTyping {
+                        unsafe {
+                            let _ = SetForegroundWindow(hwnd);
+                        }
+                        st.render(&mut noop);
+                    } else if outcome == WidgetClickOutcome::Repaint {
+                        st.render(&mut noop);
+                    }
+                    return windows::Win32::Foundation::LRESULT(0);
+                }
+            }
             st.open_context_menu(pt);
             windows::Win32::Foundation::LRESULT(0)
         }
