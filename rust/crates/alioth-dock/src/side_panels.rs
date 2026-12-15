@@ -58,8 +58,8 @@ const TIMER_EDGE_HOVER_ID: usize = 92;
 const TIMER_PANEL_WATCH_ID: usize = 93;
 const TIMER_PANEL_SLIDE_ID: usize = 94;
 const TIMER_ZONE_PREVIEW_ID: usize = 95;
-const HEADER_H: f32 = 44.0;
-const TAB_BAR_H: f32 = 30.0;
+const HEADER_H: f32 = 38.0;
+const TAB_BAR_H: f32 = 28.0;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PanelSide {
@@ -1156,19 +1156,22 @@ impl SidePanelDrawer {
         }
         let d = self.dpi;
         let w = (self.bounds.right - self.bounds.left) as f32;
+        let pad_x = self.pad_x();
         let y1 = self.header_h() + 2.0 * d;
-        let y2 = y1 + (TAB_BAR_H - 4.0) * d;
-        let gap = 6.0 * d;
-        let pad_x = 12.0 * d;
-        let avail = (w - pad_x * 2.0).max(120.0);
-        let n = self.sp_cfg.tabs.len() as f32;
-        let pill_w = ((avail - gap * (n - 1.0)) / n).clamp(52.0 * d, 140.0 * d);
+        let y2 = y1 + (TAB_BAR_H - 3.0) * d;
+        let gap = (4.0 * d).max(3.0);
+        let avail = (w - pad_x * 2.0).max(80.0);
+        let count = self.sp_cfg.tabs.len();
+        let n = count as f32;
+        let pill_w = ((avail - gap * (n - 1.0)) / n).max(32.0 * d);
         let mut x = pad_x;
         let mut out = Vec::new();
-        for tab in &self.sp_cfg.tabs {
-            if x + pill_w > w - pad_x + 2.0 {
-                break;
-            }
+        for (i, tab) in self.sp_cfg.tabs.iter().enumerate() {
+            let right = if i + 1 == count {
+                w - pad_x
+            } else {
+                (x + pill_w).min(w - pad_x)
+            };
             out.push((
                 tab.id.clone(),
                 tab.name.clone(),
@@ -1176,11 +1179,11 @@ impl SidePanelDrawer {
                 D2D_RECT_F {
                     left: x,
                     top: y1,
-                    right: x + pill_w,
+                    right,
                     bottom: y2,
                 },
             ));
-            x += pill_w + gap;
+            x = right + gap;
         }
         out
     }
@@ -1367,7 +1370,7 @@ impl SidePanelDrawer {
             draw_panel_header_icon(ctx, &self.brush, &self.stroke, kind, rect, icon_rgb, d);
         }
 
-        // Barra de pestañas (cuando hay 2+ tabs configurados)
+        // Barra de pestañas alineada al 100% del ancho útil (cuando hay 2+ tabs configurados)
         for (i, (tid, tname, (tr, tg, tb), trect)) in self.tab_rects().into_iter().enumerate() {
             let active = tid == self.active_tab_id;
             let hov = self.hover == DrawerHover::Tab(i);
@@ -1377,31 +1380,31 @@ impl SidePanelDrawer {
                 tg,
                 tb,
                 if active {
-                    155
+                    115
                 } else if hov {
-                    78
+                    58
                 } else {
-                    30
+                    24
                 },
             );
             unsafe {
                 ctx.FillRoundedRectangle(
                     &D2D1_ROUNDED_RECT {
                         rect: trect,
-                        radiusX: 8.0 * d,
-                        radiusY: 8.0 * d,
+                        radiusX: 7.0 * d,
+                        radiusY: 7.0 * d,
                     },
                     &self.brush,
                 );
             }
             if active {
-                set_rgba(&self.brush, 255, 255, 255, 110);
+                set_rgba(&self.brush, tr, tg, tb, 185);
                 unsafe {
                     ctx.DrawRoundedRectangle(
                         &D2D1_ROUNDED_RECT {
                             rect: trect,
-                            radiusX: 8.0 * d,
-                            radiusY: 8.0 * d,
+                            radiusX: 7.0 * d,
+                            radiusY: 7.0 * d,
                         },
                         &self.brush,
                         1.0 * d,
@@ -1409,7 +1412,7 @@ impl SidePanelDrawer {
                     );
                 }
             }
-            set_rgba(&self.brush, 248, 250, 252, if active { 255 } else { 215 });
+            set_rgba(&self.brush, 241, 245, 249, if active { 255 } else { 215 });
             let u16s: Vec<u16> = tname.encode_utf16().collect();
             unsafe {
                 ctx.DrawText(

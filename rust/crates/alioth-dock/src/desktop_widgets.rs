@@ -572,13 +572,25 @@ pub fn widget_natural_size(cfg: &Config, id: &str, panel_inner_w: Option<f32>) -
             }
         }
         "todo_list" => {
-            let tasks = todo_filtered_indices(cfg).len();
-            let has_tabs = todo_notebooks_list(cfg).len() > 1;
-            let base_h = if has_tabs { 136.0 } else { 108.0 };
-            let auto_h = (base_h + (tasks.clamp(2, 10) as f32) * 32.0) * dpi;
+            let font_scale = get_f("font_scale", 1.0).clamp(0.60, 1.85);
+            let item_spacing = get_f("item_spacing", 1.0).clamp(0.55, 2.5);
+            let card_w = panel_inner_w.unwrap_or(320.0 * size_scale * dpi);
+            let pad = 12.0 * dpi;
+            let virt_inner = D2D_RECT_F {
+                left: pad,
+                top: pad,
+                right: (card_w - pad).max(pad + 160.0 * dpi),
+                bottom: 2400.0 * dpi,
+            };
+            let (inp_r, _) = todo_input_and_tag_rects(cfg, virt_inner, dpi);
+            let (_, total_list_h) =
+                todo_compute_rows(cfg, virt_inner, dpi, font_scale, item_spacing, 0, false);
+            let min_list_h = 56.0 * dpi;
+            let auto_h = (inp_r.bottom + 14.0 * dpi + total_list_h.max(min_list_h) + pad)
+                .clamp(200.0 * dpi, 760.0 * dpi);
             let auto_grow = get_b("auto_grow", false);
             if panel_inner_w.is_some() {
-                (320.0 * dpi, auto_h.clamp(200.0 * dpi, 460.0 * dpi))
+                (card_w, auto_h.clamp(200.0 * dpi, 680.0 * dpi))
             } else if has_custom {
                 let h = if auto_grow {
                     ch.max(auto_h).clamp(200.0, 860.0)
@@ -589,7 +601,7 @@ pub fn widget_natural_size(cfg: &Config, id: &str, panel_inner_w: Option<f32>) -
             } else {
                 (
                     320.0 * size_scale * dpi,
-                    auto_h.clamp(240.0 * dpi, 460.0 * dpi),
+                    auto_h.clamp(240.0 * dpi, 540.0 * dpi),
                 )
             }
         }
@@ -828,6 +840,7 @@ pub fn draw_widget_card(
             ctx,
             gfx,
             brush,
+            stroke,
             cfg,
             runtime,
             inner,
@@ -3275,8 +3288,230 @@ fn todo_header_action_rects(inner: D2D_RECT_F, dpi: f32) -> (D2D_RECT_F, D2D_REC
     (clear, toggle)
 }
 
-fn todo_row_height(dpi: f32, item_spacing: f32) -> f32 {
-    (30.0 * item_spacing).clamp(24.0, 48.0) * dpi
+fn parse_optional_hex_rgb(hex: &str) -> Option<(u8, u8, u8)> {
+    let s = hex.trim().trim_start_matches('#');
+    if s.len() != 6 || !s.chars().all(|c| c.is_ascii_hexdigit()) {
+        return None;
+    }
+    let r = u8::from_str_radix(&s[0..2], 16).ok()?;
+    let g = u8::from_str_radix(&s[2..4], 16).ok()?;
+    let b = u8::from_str_radix(&s[4..6], 16).ok()?;
+    Some((r, g, b))
+}
+
+fn todo_wrap_lines(text: &str, max_chars: usize, max_lines: usize) -> Vec<String> {
+    let cap = max_chars.max(8);
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return vec![String::new()];
+    }
+    let mut lines: Vec<String> = Vec::new();
+    let mut cur = String::new();
+    let mut cur_len = 0usize;
+    let mut overflowed = false;
+
+    for word in trimmed.split_whitespace() {
+        let wlen = word.chars().count();
+        if cur_len == 0 {
+            if wlen <= cap {
+                cur.push_str(word);
+                cur_len = wlen;
+            } else {
+                // Palabra más larga que la línea: partir por caracteres
+                let chars: Vec<char> = word.chars().collect();
+                let mut pos = 0;
+                while pos < chars.len() {
+                    let end = (pos + cap).min(chars.len());
+                    let chunk: String = chars[pos..end].iter().collect();
+                    if end < chars.len() {
+                        if lines.len() + 1 >= max_lines {
+                            cur = chunk;
+                            overflowed = true;
+                            break;
+                        }
+                        lines.push(chunk);
+                    } else {
+                        cur = chunk;
+                        cur_len = end - pos;
+                    }
+                    pos = end;
+                }
+                if overflowed {
+                    break;
+                }
+            }
+        } else if cur_len + 1 + wlen <= cap {
+            cur.push(' ');
+            cur.push_str(word);
+            cur_len += 1 + wlen;
+        } else if lines.len() + 1 >= max_lines {
+            overflowed = true;
+            break;
+        } else {
+            lines.push(std::mem::take(&mut cur));
+            if wlen <= cap {
+                cur.push_str(word);
+                cur_len = wlen;
+            } else {
+                let chars: Vec<char> = word.chars().collect();
+                let take = cap.min(chars.len());
+                cur = chars[..take].iter().collect();
+                cur_len = take;
+                if take < chars.len() && lines.len() + 1 >= max_lines {
+                    overflowed = true;
+                    break;
+                }
+            }
+        }
+    }
+    if !cur.is_empty() {
+        if overflowed {
+            let mut chars: Vec<char> = cur.chars().collect();
+            if chars.len() >= cap {
+                chars.truncate(cap.saturating_sub(1));
+            }
+            let mut last: String = chars.into_iter().collect();
+            last = last.trim_end().to_string();
+            last.push('…');
+            lines.push(last);
+        } else {
+            lines.push(cur);
+        }
+    }
+    if lines.is_empty() {
+        lines.push(String::new());
+    }
+    lines
+}
+
+struct TodoRowLayout {
+    task_idx: usize,
+    y1: f32,
+    y2: f32,
+    lines: Vec<String>,
+    line_h: f32,
+    chk_rect: D2D_RECT_F,
+    del_rect: D2D_RECT_F,
+    tag_rgb: Option<(u8, u8, u8)>,
+    tag_label: String,
+    tag_pill_rect: Option<D2D_RECT_F>,
+    text_left: f32,
+    text_right: f32,
+}
+
+fn todo_compute_rows(
+    cfg: &Config,
+    inner: D2D_RECT_F,
+    dpi: f32,
+    font_scale: f32,
+    item_spacing: f32,
+    scroll: usize,
+    respect_bottom: bool,
+) -> (Vec<TodoRowLayout>, f32) {
+    let indices = todo_filtered_indices(cfg);
+    let tasks = cfg
+        .raw_data()
+        .pointer("/widgets/todo_list/tasks")
+        .and_then(|v| v.as_array())
+        .map(Vec::as_slice)
+        .unwrap_or(&[]);
+    let (inp_r, _) = todo_input_and_tag_rects(cfg, inner, dpi);
+    let list_top = inp_r.bottom + 12.0 * dpi;
+
+    let fs = font_scale.clamp(0.75, 1.45);
+    let chk_sz = (15.0 * dpi).max(13.0);
+    let del_w = 20.0 * dpi;
+    let base_row_h = (28.0 * item_spacing).clamp(24.0, 44.0) * dpi;
+    let line_h = (15.5 * dpi * fs).max(13.5 * dpi);
+    let row_pad_v = (8.0 * item_spacing).clamp(5.0, 14.0) * dpi;
+    // Ancho promedio conservador por carácter (incluyendo mayúsculas) para evitar cortes horizontales
+    let char_w = (6.6 * dpi * fs).max(5.2 * dpi);
+
+    let mut rows = Vec::new();
+    let mut cur_y = list_top;
+    for &task_idx in indices.iter().skip(scroll) {
+        let Some(task) = tasks.get(task_idx) else {
+            continue;
+        };
+        let text = task.get("text").and_then(|v| v.as_str()).unwrap_or("");
+        let tag_color_raw = task.get("tag_color").and_then(|v| v.as_str()).unwrap_or("");
+        let tag_rgb = parse_optional_hex_rgb(tag_color_raw);
+        let tag_label = task
+            .get("tag_label")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .trim()
+            .to_string();
+        let show_pill =
+            tag_rgb.is_some() && !tag_label.is_empty() && !tag_label.eq_ignore_ascii_case("normal");
+
+        let chk_left = inner.left + 4.0 * dpi;
+        let chk_right = chk_left + chk_sz;
+        let mut text_left = chk_right + 9.0 * dpi;
+        let pill_w = if show_pill {
+            ((tag_label.chars().count() as f32) * 5.8 * dpi + 12.0 * dpi)
+                .clamp(38.0 * dpi, 86.0 * dpi)
+        } else {
+            0.0
+        };
+        if show_pill {
+            text_left += pill_w + 6.0 * dpi;
+        }
+        let text_right = (inner.right - del_w - 4.0 * dpi).max(text_left + 42.0 * dpi);
+        let max_chars = ((text_right - text_left) / char_w).floor().max(10.0) as usize;
+        let lines = todo_wrap_lines(text, max_chars, 3);
+        let rh = base_row_h.max((lines.len() as f32) * line_h + row_pad_v);
+        if respect_bottom && !rows.is_empty() && cur_y + rh > inner.bottom + 2.0 * dpi {
+            break;
+        }
+        let y1 = cur_y;
+        let y2 = cur_y + rh;
+        let first_line_cy = if lines.len() <= 1 {
+            y1 + rh * 0.5
+        } else {
+            y1 + row_pad_v * 0.5 + line_h * 0.5
+        };
+        let chk_rect = D2D_RECT_F {
+            left: chk_left,
+            top: first_line_cy - chk_sz * 0.5,
+            right: chk_right,
+            bottom: first_line_cy + chk_sz * 0.5,
+        };
+        let del_rect = D2D_RECT_F {
+            left: inner.right - del_w,
+            top: first_line_cy - 10.0 * dpi,
+            right: inner.right,
+            bottom: first_line_cy + 10.0 * dpi,
+        };
+        let tag_pill_rect = if show_pill {
+            let ph = (15.0 * dpi).max(13.0);
+            Some(D2D_RECT_F {
+                left: chk_right + 9.0 * dpi,
+                top: first_line_cy - ph * 0.5,
+                right: chk_right + 9.0 * dpi + pill_w,
+                bottom: first_line_cy + ph * 0.5,
+            })
+        } else {
+            None
+        };
+        rows.push(TodoRowLayout {
+            task_idx,
+            y1,
+            y2,
+            lines,
+            line_h,
+            chk_rect,
+            del_rect,
+            tag_rgb,
+            tag_label,
+            tag_pill_rect,
+            text_left,
+            text_right,
+        });
+        cur_y = y2 + 2.0 * dpi;
+    }
+    let total_h = (cur_y - list_top).max(0.0);
+    (rows, total_h)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -3284,6 +3519,7 @@ fn draw_todo_widget(
     ctx: &ID2D1DeviceContext,
     gfx: &GfxContext,
     brush: &ID2D1SolidColorBrush,
+    stroke: &ID2D1StrokeStyle,
     cfg: &Config,
     runtime: &SharedWidgetRuntime,
     inner: D2D_RECT_F,
@@ -3365,11 +3601,15 @@ fn draw_todo_widget(
 
     // Barra de cuadernos (notebooks) + botón '+'
     let (nb_pills, plus_opt, _) = todo_notebook_rects(cfg, inner, dpi);
+    let mut active_nb_rgb = (59u8, 130u8, 246u8);
     for (nb, r) in &nb_pills {
         let is_active = nb.id == active_nb
             || (active_nb.is_empty()
                 && nb_pills.first().map(|x| x.0.id.as_str()) == Some(nb.id.as_str()));
         let (cr, cg, cb) = nb.color_rgb;
+        if is_active {
+            active_nb_rgb = (cr, cg, cb);
+        }
         set_rgba(brush, cr, cg, cb, if is_active { 185 } else { 42 });
         unsafe {
             ctx.FillRoundedRectangle(
@@ -3510,141 +3750,259 @@ fn draw_todo_widget(
         (255, 255, 255, 250),
     );
 
-    let list_top = inp_r.bottom + 8.0 * dpi;
-    let row_h = todo_row_height(dpi, item_spacing);
-    let del_w = 20.0 * dpi;
-    for (row_i, &task_idx) in indices.iter().skip(runtime.todo_scroll).enumerate() {
-        let y1 = list_top + (row_i as f32) * row_h;
-        let y2 = y1 + row_h - 2.0 * dpi;
-        if y2 > inner.bottom {
-            break;
-        }
-        let Some(task) = tasks.get(task_idx) else {
+    // Divisor sutil coloreado por el cuaderno activo (igual que Python)
+    let div_y = inp_r.bottom + 6.0 * dpi;
+    set_rgba(brush, active_nb_rgb.0, active_nb_rgb.1, active_nb_rgb.2, 72);
+    unsafe {
+        ctx.DrawLine(
+            Vector2 {
+                x: inner.left,
+                y: div_y,
+            },
+            Vector2 {
+                x: inner.right,
+                y: div_y,
+            },
+            brush,
+            1.0 * dpi,
+            None,
+        );
+    }
+
+    let (rows, _) = todo_compute_rows(
+        cfg,
+        inner,
+        dpi,
+        font_scale,
+        item_spacing,
+        runtime.todo_scroll,
+        true,
+    );
+    for row in &rows {
+        let Some(task) = tasks.get(row.task_idx) else {
             continue;
         };
-        let text = task.get("text").and_then(|v| v.as_str()).unwrap_or("");
         let tid = task.get("id").and_then(|v| v.as_str()).unwrap_or("");
         let is_editing_task = !tid.is_empty() && runtime.todo_edit_task_id.as_deref() == Some(tid);
         let done = task.get("done").and_then(|v| v.as_bool()).unwrap_or(false);
-        let tag_color_hex = task
-            .get("tag_color")
-            .and_then(|v| v.as_str())
-            .unwrap_or("#3b82f6");
-        let (pr, pg, pb) = parse_hex_rgb(tag_color_hex);
 
-        let chk_sz = 15.0 * dpi;
-        let chk_top = y1 + (row_h - chk_sz) * 0.5;
-        let chk = D2D_RECT_F {
-            left: inner.left + 2.0 * dpi,
-            top: chk_top,
-            right: inner.left + 2.0 * dpi + chk_sz,
-            bottom: chk_top + chk_sz,
-        };
+        // Barrita vertical de acento si tiene etiqueta real (sin punto fantasma)
+        if let Some((er, eg, eb)) = row.tag_rgb {
+            let bar_r = D2D_RECT_F {
+                left: inner.left - 2.0 * dpi,
+                top: row.y1 + 4.0 * dpi,
+                right: inner.left + 1.0 * dpi,
+                bottom: (row.y2 - 4.0 * dpi).max(row.y1 + 12.0 * dpi),
+            };
+            set_rgba(brush, er, eg, eb, if done { 120 } else { 240 });
+            unsafe {
+                ctx.FillRoundedRectangle(
+                    &D2D1_ROUNDED_RECT {
+                        rect: bar_r,
+                        radiusX: 1.5 * dpi,
+                        radiusY: 1.5 * dpi,
+                    },
+                    brush,
+                );
+            }
+        }
+
+        // Casilla de verificación (nítida y siempre visible, igual que desktop_widgets.py)
+        let chk = row.chk_rect;
+        let chk_rad = (4.0 * dpi).max(3.0);
         if done {
-            set_rgba(brush, 16, 185, 129, 220);
+            set_rgba(brush, 16, 185, 129, 235);
             unsafe {
                 ctx.FillRoundedRectangle(
                     &D2D1_ROUNDED_RECT {
                         rect: chk,
-                        radiusX: 4.0 * dpi,
-                        radiusY: 4.0 * dpi,
+                        radiusX: chk_rad,
+                        radiusY: chk_rad,
                     },
                     brush,
+                );
+                // Palomita vectorial Direct2D centrada
+                let cw = chk.right - chk.left;
+                let ch = chk.bottom - chk.top;
+                let p1 = Vector2 {
+                    x: chk.left + cw * 0.22,
+                    y: chk.top + ch * 0.52,
+                };
+                let p2 = Vector2 {
+                    x: chk.left + cw * 0.44,
+                    y: chk.top + ch * 0.74,
+                };
+                let p3 = Vector2 {
+                    x: chk.left + cw * 0.78,
+                    y: chk.top + ch * 0.28,
+                };
+                set_rgba(brush, 255, 255, 255, 255);
+                let sw = (1.9 * dpi).max(1.5);
+                ctx.DrawLine(p1, p2, brush, sw, Some(stroke));
+                ctx.DrawLine(p2, p3, brush, sw, Some(stroke));
+            }
+        } else {
+            set_rgba(brush, 22, 30, 46, 220);
+            unsafe {
+                ctx.FillRoundedRectangle(
+                    &D2D1_ROUNDED_RECT {
+                        rect: chk,
+                        radiusX: chk_rad,
+                        radiusY: chk_rad,
+                    },
+                    brush,
+                );
+            }
+            let (or, og, ob, oa) = match row.tag_rgb {
+                Some((er, eg, eb)) => (er, eg, eb, 230),
+                None => (148, 163, 184, 215),
+            };
+            set_rgba(brush, or, og, ob, oa);
+            unsafe {
+                ctx.DrawRoundedRectangle(
+                    &D2D1_ROUNDED_RECT {
+                        rect: chk,
+                        radiusX: chk_rad,
+                        radiusY: chk_rad,
+                    },
+                    brush,
+                    (1.4 * dpi).max(1.2),
+                    None,
+                );
+            }
+        }
+
+        // Píldora de etiqueta de prioridad (solo cuando tiene etiqueta real)
+        if let (Some(pr), Some((er, eg, eb))) = (row.tag_pill_rect, row.tag_rgb) {
+            let ph = (pr.bottom - pr.top) * 0.5;
+            set_rgba(brush, er, eg, eb, if done { 40 } else { 74 });
+            unsafe {
+                ctx.FillRoundedRectangle(
+                    &D2D1_ROUNDED_RECT {
+                        rect: pr,
+                        radiusX: ph,
+                        radiusY: ph,
+                    },
+                    brush,
+                );
+            }
+            set_rgba(brush, er, eg, eb, if done { 115 } else { 220 });
+            unsafe {
+                ctx.DrawRoundedRectangle(
+                    &D2D1_ROUNDED_RECT {
+                        rect: pr,
+                        radiusX: ph,
+                        radiusY: ph,
+                    },
+                    brush,
+                    1.0 * dpi,
+                    None,
                 );
             }
             draw_text(
                 ctx,
                 gfx,
                 brush,
-                "✓",
-                10.0 * dpi,
+                &row.tag_label,
+                8.5 * dpi,
                 true,
                 1,
                 false,
-                chk,
-                (255, 255, 255, 250),
-            );
-        } else {
-            set_rgba(brush, pr, pg, pb, 215);
-            unsafe {
-                ctx.DrawRoundedRectangle(
-                    &D2D1_ROUNDED_RECT {
-                        rect: chk,
-                        radiusX: 4.0 * dpi,
-                        radiusY: 4.0 * dpi,
-                    },
-                    brush,
-                    1.4 * dpi,
-                    None,
-                );
-            }
-        }
-        // Punto de color de prioridad
-        let dot_r = 3.0 * dpi;
-        let dot_cx = chk.right + 7.0 * dpi;
-        let dot_cy = (y1 + y2) * 0.5;
-        set_rgba(brush, pr, pg, pb, if done { 110 } else { 230 });
-        unsafe {
-            ctx.FillEllipse(
-                &D2D1_ELLIPSE {
-                    point: Vector2 {
-                        x: dot_cx,
-                        y: dot_cy,
-                    },
-                    radiusX: dot_r,
-                    radiusY: dot_r,
-                },
-                brush,
+                pr,
+                (248, 250, 252, if done { 165 } else { 250 }),
             );
         }
 
-        let disp_txt = if is_editing_task {
-            format!("{}|", runtime.todo_edit_buf)
-        } else {
-            text.to_string()
-        };
+        let txt_sz = 11.0 * dpi * font_scale.clamp(0.75, 1.45);
         if is_editing_task {
-            set_rgba(brush, 59, 130, 246, 56);
+            let edit_r = D2D_RECT_F {
+                left: row.text_left - 4.0 * dpi,
+                top: row.y1 + 2.0 * dpi,
+                right: row.text_right,
+                bottom: row.y2 - 2.0 * dpi,
+            };
+            set_rgba(brush, 59, 130, 246, 62);
             unsafe {
                 ctx.FillRoundedRectangle(
                     &D2D1_ROUNDED_RECT {
-                        rect: D2D_RECT_F {
-                            left: dot_cx + 4.0 * dpi,
-                            top: y1 + 1.0 * dpi,
-                            right: inner.right - del_w - 2.0 * dpi,
-                            bottom: y2 - 1.0 * dpi,
-                        },
+                        rect: edit_r,
                         radiusX: 5.0 * dpi,
                         radiusY: 5.0 * dpi,
                     },
                     brush,
                 );
             }
-        }
-        draw_text(
-            ctx,
-            gfx,
-            brush,
-            &disp_txt,
-            11.0 * dpi * font_scale,
-            is_editing_task,
-            0,
-            false,
-            D2D_RECT_F {
-                left: dot_cx + 7.0 * dpi,
-                top: y1,
-                right: inner.right - del_w - 4.0 * dpi,
-                bottom: y2,
-            },
-            if is_editing_task {
-                (255, 255, 255, 255)
-            } else if done {
-                (148, 163, 184, 170)
+            let disp_txt = format!("{}|", runtime.todo_edit_buf);
+            draw_text(
+                ctx,
+                gfx,
+                brush,
+                &disp_txt,
+                txt_sz,
+                true,
+                0,
+                true,
+                D2D_RECT_F {
+                    left: row.text_left,
+                    top: row.y1 + 2.0 * dpi,
+                    right: row.text_right - 2.0 * dpi,
+                    bottom: row.y2 - 2.0 * dpi,
+                },
+                (255, 255, 255, 255),
+            );
+        } else {
+            let total_txt_h = (row.lines.len() as f32) * row.line_h;
+            let block_y0 = row.y1 + ((row.y2 - row.y1) - total_txt_h) * 0.5;
+            let txt_col = if done {
+                (148, 163, 184, 180)
             } else {
-                (241, 245, 249, 242)
-            },
-        );
-        // Botón eliminar ×
+                (241, 245, 249, 248)
+            };
+            for (li, line) in row.lines.iter().enumerate() {
+                let ly1 = block_y0 + (li as f32) * row.line_h;
+                let ly2 = ly1 + row.line_h;
+                draw_text(
+                    ctx,
+                    gfx,
+                    brush,
+                    line,
+                    txt_sz,
+                    false,
+                    0,
+                    false,
+                    D2D_RECT_F {
+                        left: row.text_left,
+                        top: ly1,
+                        right: row.text_right,
+                        bottom: ly2,
+                    },
+                    txt_col,
+                );
+                if done && !line.is_empty() {
+                    let est_w = ((line.chars().count() as f32) * 6.0 * dpi * font_scale)
+                        .min(row.text_right - row.text_left);
+                    let sy = (ly1 + ly2) * 0.5;
+                    set_rgba(brush, 148, 163, 184, 175);
+                    unsafe {
+                        ctx.DrawLine(
+                            Vector2 {
+                                x: row.text_left,
+                                y: sy,
+                            },
+                            Vector2 {
+                                x: row.text_left + est_w,
+                                y: sy,
+                            },
+                            brush,
+                            1.1 * dpi,
+                            None,
+                        );
+                    }
+                }
+            }
+        }
+
+        // Botón eliminar × alineado con la primera línea
         draw_text(
             ctx,
             gfx,
@@ -3654,13 +4012,8 @@ fn draw_todo_widget(
             false,
             1,
             false,
-            D2D_RECT_F {
-                left: inner.right - del_w,
-                top: y1,
-                right: inner.right,
-                bottom: y2,
-            },
-            (148, 163, 184, 175),
+            row.del_rect,
+            (148, 163, 184, 185),
         );
     }
 }
@@ -4543,49 +4896,52 @@ pub fn handle_widget_click(
             }
             runtime.todo_input_active = false;
 
+            let font_scale = cfg
+                .raw_data()
+                .pointer("/widgets/todo_list/font_scale")
+                .and_then(|v| v.as_f64())
+                .unwrap_or(1.0)
+                .clamp(0.60, 1.85) as f32;
             let item_spacing = cfg
                 .raw_data()
                 .pointer("/widgets/todo_list/item_spacing")
                 .and_then(|v| v.as_f64())
                 .unwrap_or(1.0)
                 .clamp(0.55, 2.5) as f32;
-            let row_h = todo_row_height(dpi, item_spacing);
-            let del_w = 20.0 * dpi;
-            let indices = todo_filtered_indices(cfg);
-            let list_top = inp_r.bottom + 8.0 * dpi;
-            if py >= list_top && py <= inner.bottom {
-                let row_i = ((py - list_top) / row_h).floor() as usize;
-                if let Some(&task_idx) = indices.get(runtime.todo_scroll + row_i) {
-                    if let Some(task_obj) = cfg
+            let (rows, _) = todo_compute_rows(
+                cfg,
+                inner,
+                dpi,
+                font_scale,
+                item_spacing,
+                runtime.todo_scroll,
+                true,
+            );
+            if let Some(row) = rows.iter().find(|r| py >= r.y1 && py <= r.y2) {
+                if let Some(task_obj) = cfg
+                    .raw_data()
+                    .pointer(&format!("/widgets/todo_list/tasks/{}", row.task_idx))
+                {
+                    let tid = task_obj.get("id").and_then(|v| v.as_str()).unwrap_or("");
+                    let cur_done = task_obj
+                        .get("done")
+                        .and_then(|v| v.as_bool())
+                        .unwrap_or(false);
+                    let active_nb = cfg
                         .raw_data()
-                        .pointer(&format!("/widgets/todo_list/tasks/{task_idx}"))
-                    {
-                        let tid = task_obj.get("id").and_then(|v| v.as_str()).unwrap_or("");
-                        let cur_done = task_obj
-                            .get("done")
-                            .and_then(|v| v.as_bool())
-                            .unwrap_or(false);
-                        let active_nb = cfg
-                            .raw_data()
-                            .pointer("/widgets/todo_list/active_notebook_id")
-                            .and_then(|v| v.as_str());
-                        if !tid.is_empty() {
-                            if px >= inner.right - del_w {
-                                if todo_store::delete_task(config_path, tid, active_nb).is_ok() {
-                                    post_reload(dock_hwnd);
-                                    return WidgetClickOutcome::ReloadConfig;
-                                }
-                            } else if todo_store::set_task_done(
-                                config_path,
-                                tid,
-                                !cur_done,
-                                active_nb,
-                            )
-                            .is_ok()
-                            {
+                        .pointer("/widgets/todo_list/active_notebook_id")
+                        .and_then(|v| v.as_str());
+                    if !tid.is_empty() {
+                        if px >= row.del_rect.left - 2.0 * dpi {
+                            if todo_store::delete_task(config_path, tid, active_nb).is_ok() {
                                 post_reload(dock_hwnd);
                                 return WidgetClickOutcome::ReloadConfig;
                             }
+                        } else if todo_store::set_task_done(config_path, tid, !cur_done, active_nb)
+                            .is_ok()
+                        {
+                            post_reload(dock_hwnd);
+                            return WidgetClickOutcome::ReloadConfig;
                         }
                     }
                 }
@@ -4921,19 +5277,29 @@ pub fn handle_widget_right_click(
 
     match id {
         "todo_list" => {
-            let (inp_r, _) = todo_input_and_tag_rects(cfg, inner, dpi);
+            let font_scale = cfg
+                .raw_data()
+                .pointer("/widgets/todo_list/font_scale")
+                .and_then(|v| v.as_f64())
+                .unwrap_or(1.0)
+                .clamp(0.60, 1.85) as f32;
             let item_spacing = cfg
                 .raw_data()
                 .pointer("/widgets/todo_list/item_spacing")
                 .and_then(|v| v.as_f64())
                 .unwrap_or(1.0)
                 .clamp(0.55, 2.5) as f32;
-            let row_h = todo_row_height(dpi, item_spacing);
-            let indices = todo_filtered_indices(cfg);
-            let list_top = inp_r.bottom + 8.0 * dpi;
-            if py >= list_top && py <= inner.bottom {
-                let row_i = ((py - list_top) / row_h).floor() as usize;
-                let &task_idx = indices.get(runtime.todo_scroll + row_i)?;
+            let (rows, _) = todo_compute_rows(
+                cfg,
+                inner,
+                dpi,
+                font_scale,
+                item_spacing,
+                runtime.todo_scroll,
+                true,
+            );
+            if let Some(row) = rows.iter().find(|r| py >= r.y1 && py <= r.y2) {
+                let task_idx = row.task_idx;
                 let task_obj = cfg
                     .raw_data()
                     .pointer(&format!("/widgets/todo_list/tasks/{task_idx}"))?;
