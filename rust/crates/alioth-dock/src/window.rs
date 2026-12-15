@@ -40,8 +40,8 @@ use crate::settings_server::{
     self, WM_APP_OPEN_SETTINGS, WM_APP_PREVIEW_EFFECT, WM_APP_RELOAD_CONFIG, WM_APP_REVEAL_DOCK,
 };
 use crate::side_panels::{
-    PanelSide, SidePanelsController, WM_APP_SIDE_PANEL_CLOSE, WM_APP_SIDE_PANEL_LEFT_TRIGGER,
-    WM_APP_SIDE_PANEL_RIGHT_TRIGGER, WM_APP_TEST_SIDE_PANEL,
+    PanelSide, SidePanelsController, WM_APP_PREVIEW_SIDE_PANEL_ZONE, WM_APP_SIDE_PANEL_CLOSE,
+    WM_APP_SIDE_PANEL_LEFT_TRIGGER, WM_APP_SIDE_PANEL_RIGHT_TRIGGER, WM_APP_TEST_SIDE_PANEL,
 };
 use crate::spotlight::{SpotlightController, WM_APP_SPOTLIGHT_CLOSE, WM_APP_SPOTLIGHT_ICON};
 use crate::wallpaper_layer::WallpaperController;
@@ -566,6 +566,7 @@ struct WindowInputState {
     side_panel_trigger: Option<PanelSide>,
     side_panel_close: Option<PanelSide>,
     side_panel_test: Option<PanelSide>,
+    side_panel_preview: Option<PanelSide>,
     group_popup_open: Option<usize>,
     group_popup_close: bool,
     pending_shell_hook: Option<usize>,
@@ -693,6 +694,7 @@ pub fn run_dock(
         side_panel_trigger: None,
         side_panel_close: None,
         side_panel_test: None,
+        side_panel_preview: None,
         group_popup_open: None,
         group_popup_close: false,
         pending_shell_hook: None,
@@ -1237,6 +1239,10 @@ pub fn run_dock(
                 y_offset,
                 log,
             );
+        }
+
+        if let Some(side) = input.side_panel_preview.take() {
+            side_panels.preview_zone(&gfx, &cfg, side, y_offset, log);
         }
         if let Some(gidx) = input.group_popup_open.take() {
             desktop_groups.open_popup_by_index(
@@ -4545,6 +4551,10 @@ unsafe extern "system" fn wnd_proc(
             }
             WM_APP_TEST_SIDE_PANEL => {
                 state.side_panel_test = Some(PanelSide::from_wparam(wparam.0));
+                return LRESULT(0);
+            }
+            WM_APP_PREVIEW_SIDE_PANEL_ZONE => {
+                state.side_panel_preview = Some(PanelSide::from_wparam(wparam.0));
                 return LRESULT(0);
             }
             WM_APP_DESKTOP_GROUP_OPEN_POPUP => {

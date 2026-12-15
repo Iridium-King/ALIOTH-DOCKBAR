@@ -1,10 +1,11 @@
 use crate::desktop_widgets::{
-    draw_widget_card, handle_todo_typing, handle_widget_click, widget_natural_size,
-    SharedWidgetRuntime, WidgetClickOutcome,
+    draw_widget_card, handle_todo_typing, handle_todo_wheel, handle_widget_click,
+    widget_natural_size, SharedWidgetRuntime, WidgetClickOutcome,
 };
 use crate::effects::set_rgba;
 use crate::gfx::{parse_hex_rgb, GfxContext, WindowSurface};
 use crate::settings_server::{self, WM_APP_RELOAD_CONFIG};
+use crate::surface::{paint_surface_d2d, set_native_blur, surface_style_spec, system_dpi_scale};
 use alioth_core::config::Config;
 use serde_json::json;
 use std::collections::HashSet;
@@ -33,22 +34,27 @@ use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, GetCursorPos, GetWindowLongPtrW, KillTimer,
     LoadCursorW, PostMessageW, RegisterClassExW, SetForegroundWindow, SetTimer, SetWindowLongPtrW,
     SetWindowPos, ShowWindow, CS_HREDRAW, CS_VREDRAW, GWLP_USERDATA, HICON, IDC_ARROW,
-    SWP_NOACTIVATE, SW_SHOWNOACTIVATE, WM_APP, WM_CHAR, WM_KEYDOWN, WM_LBUTTONDOWN, WM_MOUSEMOVE,
-    WM_MOUSEWHEEL, WM_PAINT, WM_TIMER, WNDCLASSEXW, WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP,
-    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+    SWP_NOACTIVATE, SWP_NOSIZE, SW_SHOWNOACTIVATE, WM_APP, WM_CHAR, WM_KEYDOWN, WM_LBUTTONDOWN,
+    WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_PAINT, WM_TIMER, WNDCLASSEXW, WS_EX_NOACTIVATE,
+    WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
 };
 
 pub const WM_APP_SIDE_PANEL_LEFT_TRIGGER: u32 = WM_APP + 40;
 pub const WM_APP_SIDE_PANEL_RIGHT_TRIGGER: u32 = WM_APP + 41;
 pub const WM_APP_SIDE_PANEL_CLOSE: u32 = WM_APP + 42;
 pub const WM_APP_TEST_SIDE_PANEL: u32 = WM_APP + 43;
+pub const WM_APP_PREVIEW_SIDE_PANEL_ZONE: u32 = WM_APP + 46;
 
 const EDGE_CLASS: PCWSTR = w!("AliothSidePanelEdgeWnd");
 const PANEL_CLASS: PCWSTR = w!("AliothSidePanelWnd");
+const PREVIEW_CLASS: PCWSTR = w!("AliothZonePreviewWnd");
 const WM_MOUSELEAVE: u32 = 0x02A3;
 const TIMER_EDGE_HOVER_ID: usize = 92;
 const TIMER_PANEL_WATCH_ID: usize = 93;
+const TIMER_PANEL_SLIDE_ID: usize = 94;
+const TIMER_ZONE_PREVIEW_ID: usize = 95;
 const HEADER_H: f32 = 44.0;
+const TAB_BAR_H: f32 = 30.0;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PanelSide {
@@ -74,6 +80,14 @@ impl PanelSide {
 }
 
 #[derive(Clone, Debug, PartialEq)]
+pub struct SidePanelTab {
+    pub id: String,
+    pub name: String,
+    pub color: String,
+    pub widgets: Vec<String>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
 pub struct SidePanelConfig {
     pub enabled: bool,
     pub act_start_pct: f32,
@@ -86,11 +100,16 @@ pub struct SidePanelConfig {
     pub guide_width_px: i32,
     pub panel_width: i32,
     pub panel_opacity: f32,
+    pub widget_opacity: f32,
     pub panel_style: String,
     pub panel_color: String,
+    pub panel_bg_image: String,
+    pub panel_bg_image_dim: f32,
     pub pinned_open: bool,
     pub widget_gap: f32,
     pub widgets: Vec<String>,
+    pub tabs: Vec<SidePanelTab>,
+    pub active_tab: String,
 }
 
 impl SidePanelConfig {
@@ -121,7 +140,7 @@ impl SidePanelConfig {
                 .trim()
                 .to_string()
         };
-        let widgets = p
+        let widgets: Vec<String> = p
             .and_then(|o| o.get("widgets"))
             .and_then(|v| v.as_array())
             .map(|arr| {
@@ -132,6 +151,73 @@ impl SidePanelConfig {
                     .collect()
             })
             .unwrap_or_default();
+
+        let mut tabs: Vec<SidePanelTab> = p
+            .and_then(|o| o.get("tabs"))
+            .and_then(|v| v.as_array())
+            .map(|arr| {
+                arr.iter()
+                    .take(8)
+                    .enumerate()
+                    .filter_map(|(i, item)| {
+                        let obj = item.as_object()?;
+                        let id = obj
+                            .get("id")
+                            .and_then(|v| v.as_str())
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(str::to_string)
+                            .unwrap_or_else(|| format!("tab_{}", i + 1));
+                        let name = obj
+                            .get("name")
+                            .and_then(|v| v.as_str())
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(str::to_string)
+                            .unwrap_or_else(|| format!("Pestaña {}", i + 1));
+                        let color = obj
+                            .get("color")
+                            .and_then(|v| v.as_str())
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .unwrap_or("#60a5fa")
+                            .to_string();
+                        let tw: Vec<String> = obj
+                            .get("widgets")
+                            .and_then(|v| v.as_array())
+                            .map(|warr| {
+                                warr.iter()
+                                    .filter_map(|x| x.as_str())
+                                    .map(|s| s.trim().to_string())
+                                    .filter(|s| !s.is_empty())
+                                    .collect()
+                            })
+                            .unwrap_or_default();
+                        Some(SidePanelTab {
+                            id,
+                            name,
+                            color,
+                            widgets: tw,
+                        })
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+
+        if tabs.is_empty() {
+            tabs.push(SidePanelTab {
+                id: "general".to_string(),
+                name: "General".to_string(),
+                color: "#60a5fa".to_string(),
+                widgets: widgets.clone(),
+            });
+        }
+        let raw_active = get_s("active_tab", "");
+        let active_tab = if tabs.iter().any(|t| t.id == raw_active) {
+            raw_active
+        } else {
+            tabs[0].id.clone()
+        };
 
         let start_p = get_f("act_start_pct", 20.0).clamp(0.0, 90.0);
         let end_p = get_f("act_end_pct", 80.0).clamp(start_p + 5.0, 100.0);
@@ -145,14 +231,29 @@ impl SidePanelConfig {
             guide_color: get_s("guide_color", "#38bdf8"),
             guide_opacity: get_f("guide_opacity", 0.35).clamp(0.0, 1.0),
             guide_width_px: get_i("guide_width_px", 4).clamp(1, 12),
-            panel_width: get_i("panel_width", 360).clamp(240, 640),
-            panel_opacity: get_f("panel_opacity", 0.90).clamp(0.35, 1.0),
+            panel_width: get_i("panel_width", 380).clamp(240, 820),
+            panel_opacity: get_f("panel_opacity", 0.90).clamp(0.20, 1.0),
+            widget_opacity: get_f("widget_opacity", 0.78).clamp(0.15, 1.0),
             panel_style: get_s("panel_style", "cristal").to_ascii_lowercase(),
             panel_color: get_s("panel_color", ""),
+            panel_bg_image: get_s("panel_bg_image", ""),
+            panel_bg_image_dim: get_f("panel_bg_image_dim", 0.42).clamp(0.0, 0.9),
             pinned_open: get_b("pinned_open", false),
-            widget_gap: get_f("widget_gap", 8.0).clamp(4.0, 28.0),
+            widget_gap: get_f("widget_gap", 10.0).clamp(4.0, 32.0),
             widgets,
+            tabs,
+            active_tab,
         }
+    }
+
+    pub fn active_widgets(&self, selected_tab_id: &str) -> &[String] {
+        if let Some(tab) = self.tabs.iter().find(|t| t.id == selected_tab_id) {
+            return &tab.widgets;
+        }
+        if let Some(tab) = self.tabs.first() {
+            return &tab.widgets;
+        }
+        &self.widgets
     }
 }
 
@@ -163,6 +264,7 @@ pub struct SidePanelsController {
     right_edge: Option<Box<EdgeTriggerWindow>>,
     left_drawer: Option<Box<SidePanelDrawer>>,
     right_drawer: Option<Box<SidePanelDrawer>>,
+    zone_preview: Option<Box<ZonePreviewWindow>>,
 }
 
 impl Default for SidePanelsController {
@@ -183,13 +285,18 @@ impl SidePanelsController {
             guide_color: "#38bdf8".into(),
             guide_opacity: 0.0,
             guide_width_px: 4,
-            panel_width: 360,
+            panel_width: 380,
             panel_opacity: 0.9,
+            widget_opacity: 0.78,
             panel_style: "cristal".into(),
             panel_color: String::new(),
+            panel_bg_image: String::new(),
+            panel_bg_image_dim: 0.42,
             pinned_open: false,
-            widget_gap: 8.0,
+            widget_gap: 10.0,
             widgets: Vec::new(),
+            tabs: Vec::new(),
+            active_tab: String::new(),
         };
         Self {
             left_cfg: empty.clone(),
@@ -198,6 +305,7 @@ impl SidePanelsController {
             right_edge: None,
             left_drawer: None,
             right_drawer: None,
+            zone_preview: None,
         }
     }
 
@@ -206,21 +314,61 @@ impl SidePanelsController {
         self.right_drawer = None;
         self.left_edge = None;
         self.right_edge = None;
+        self.zone_preview = None;
     }
 
     pub fn hosted_widget_ids(&self) -> HashSet<String> {
         let mut set = HashSet::new();
-        if self.left_cfg.enabled {
-            for w in &self.left_cfg.widgets {
+        for sp in [&self.left_cfg, &self.right_cfg] {
+            if !sp.enabled {
+                continue;
+            }
+            for w in &sp.widgets {
                 set.insert(w.clone());
             }
-        }
-        if self.right_cfg.enabled {
-            for w in &self.right_cfg.widgets {
-                set.insert(w.clone());
+            for t in &sp.tabs {
+                for w in &t.widgets {
+                    set.insert(w.clone());
+                }
             }
         }
         set
+    }
+
+    pub fn preview_zone(
+        &mut self,
+        gfx: &GfxContext,
+        cfg: &Config,
+        side: PanelSide,
+        y_offset: i32,
+        log: &mut dyn FnMut(&str),
+    ) {
+        let sp = SidePanelConfig::from_config(cfg, side);
+        let work = primary_work_area();
+        let work_h = (work.bottom - work.top).max(400) as f32;
+        let top = work.top + ((sp.act_start_pct / 100.0) * work_h).round() as i32 + y_offset;
+        let bot = work.top + ((sp.act_end_pct / 100.0) * work_h).round() as i32 + y_offset;
+        let thick = ((sp.act_thickness_px as f32).max(12.0) * system_dpi_scale()).round() as i32;
+        let bounds = match side {
+            PanelSide::Left => RECT {
+                left: work.left,
+                top,
+                right: work.left + thick,
+                bottom: bot.max(top + 40),
+            },
+            PanelSide::Right => RECT {
+                left: work.right - thick,
+                top,
+                right: work.right,
+                bottom: bot.max(top + 40),
+            },
+        };
+        let color = parse_hex_rgb(&sp.guide_color);
+        self.zone_preview = None;
+        match ZonePreviewWindow::create(gfx, bounds, color) {
+            Ok(w) => self.zone_preview = Some(w),
+            Err(e) => log(&format!("[SIDEPANEL] Error creando zone preview: {e}")),
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -625,6 +773,7 @@ struct SidePanelDrawer {
     cfg: Config,
     side: PanelSide,
     sp_cfg: SidePanelConfig,
+    active_tab_id: String,
     runtime: *mut SharedWidgetRuntime,
     bounds: RECT,
     edge_bounds: RECT,
@@ -632,10 +781,14 @@ struct SidePanelDrawer {
     brush: ID2D1SolidColorBrush,
     stroke: ID2D1StrokeStyle,
     title_fmt: IDWriteTextFormat,
+    tab_fmt: IDWriteTextFormat,
     btn_fmt: IDWriteTextFormat,
+    dpi: f32,
     scroll_y: f32,
     outside_since: Option<Instant>,
     last_refresh_at: Instant,
+    slide_started_at: Option<Instant>,
+    slide_from_x: i32,
 }
 
 impl Drop for SidePanelDrawer {
@@ -643,6 +796,7 @@ impl Drop for SidePanelDrawer {
         if !self.hwnd.0.is_null() {
             unsafe {
                 let _ = KillTimer(Some(self.hwnd), TIMER_PANEL_WATCH_ID);
+                let _ = KillTimer(Some(self.hwnd), TIMER_PANEL_SLIDE_ID);
                 SetWindowLongPtrW(self.hwnd, GWLP_USERDATA, 0);
                 let _ = DestroyWindow(self.hwnd);
             }
@@ -665,10 +819,20 @@ impl SidePanelDrawer {
         log: &mut dyn FnMut(&str),
     ) -> Result<Box<Self>, String> {
         ensure_panel_class()?;
+        let dpi = system_dpi_scale();
         let hinst =
             unsafe { GetModuleHandleW(None) }.map_err(|e| format!("GetModuleHandleW: {e}"))?;
         let w = (bounds.right - bounds.left).max(240);
         let h = (bounds.bottom - bounds.top).max(260);
+        let animate_slide = bounds.top < 1400;
+        let start_x = if animate_slide {
+            match side {
+                PanelSide::Left => bounds.left - (w / 3).min(120),
+                PanelSide::Right => bounds.left + (w / 3).min(120),
+            }
+        } else {
+            bounds.left
+        };
 
         let hwnd = unsafe {
             CreateWindowExW(
@@ -676,7 +840,7 @@ impl SidePanelDrawer {
                 PANEL_CLASS,
                 w!("Alioth Side Panel"),
                 WS_POPUP,
-                bounds.left,
+                start_x,
                 bounds.top,
                 w,
                 h,
@@ -702,16 +866,21 @@ impl SidePanelDrawer {
         }
         .map_err(|e| format!("CreateSolidColorBrush(sidepanel): {e}"))?;
         let stroke = gfx.create_round_stroke_style()?;
-        let title_fmt = gfx.create_text_format("Segoe UI", 13.0, true, false)?;
-        let btn_fmt = gfx.create_text_format("Segoe UI Symbol", 12.5, true, false)?;
+        let title_fmt = gfx.create_text_format("Segoe UI", 13.5 * dpi, true, false)?;
+        let tab_fmt = gfx.create_text_format("Segoe UI", 10.5 * dpi, true, false)?;
+        let btn_fmt = gfx.create_text_format("Segoe UI Symbol", 12.5 * dpi, true, false)?;
         unsafe {
             let _ = title_fmt.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING);
             let _ = title_fmt.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
             let _ = title_fmt.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
+            let _ = tab_fmt.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
+            let _ = tab_fmt.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+            let _ = tab_fmt.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
             let _ = btn_fmt.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
             let _ = btn_fmt.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
         }
 
+        let active_tab_id = sp_cfg.active_tab.clone();
         let mut win = Box::new(Self {
             hwnd,
             dock_hwnd,
@@ -720,6 +889,7 @@ impl SidePanelDrawer {
             cfg: cfg.clone(),
             side,
             sp_cfg,
+            active_tab_id,
             runtime,
             bounds,
             edge_bounds,
@@ -727,19 +897,40 @@ impl SidePanelDrawer {
             brush,
             stroke,
             title_fmt,
+            tab_fmt,
             btn_fmt,
+            dpi,
             scroll_y: 0.0,
             outside_since: None,
             last_refresh_at: Instant::now(),
+            slide_started_at: if animate_slide {
+                Some(Instant::now())
+            } else {
+                None
+            },
+            slide_from_x: start_x,
         });
         let ptr = (&mut *win as *mut Self) as isize;
+        win.apply_blur();
         unsafe {
             SetWindowLongPtrW(hwnd, GWLP_USERDATA, ptr);
             let _ = SetTimer(Some(hwnd), TIMER_PANEL_WATCH_ID, 150, None);
+            if animate_slide {
+                let _ = SetTimer(Some(hwnd), TIMER_PANEL_SLIDE_ID, 16, None);
+            }
             let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
         }
         win.render(log);
         Ok(win)
+    }
+
+    fn apply_blur(&self) {
+        let w = (self.bounds.right - self.bounds.left).max(240);
+        let h = (self.bounds.bottom - self.bounds.top).max(260);
+        let spec = surface_style_spec(&self.sp_cfg.panel_style, true);
+        let enable = spec.wants_blur && self.sp_cfg.panel_opacity > 0.02;
+        let rad = (spec.radius * self.dpi).round() as i32;
+        set_native_blur(self.hwnd, enable, Some((w, h, rad)));
     }
 
     fn sync_props(
@@ -752,6 +943,9 @@ impl SidePanelDrawer {
         log: &mut dyn FnMut(&str),
     ) {
         self.cfg = cfg.clone();
+        if !sp_cfg.tabs.iter().any(|t| t.id == self.active_tab_id) {
+            self.active_tab_id = sp_cfg.active_tab.clone();
+        }
         self.sp_cfg = sp_cfg;
         self.edge_bounds = edge_bounds;
         let bounds_changed = self.bounds != bounds;
@@ -776,55 +970,111 @@ impl SidePanelDrawer {
                 let _ = gfx.resize_surface(&self.surface, w as u32, h as u32);
             }
         }
+        self.apply_blur();
         self.render(log);
     }
 
-    fn header_buttons(&self) -> (D2D_RECT_F, D2D_RECT_F, D2D_RECT_F) {
+    fn header_h(&self) -> f32 {
+        HEADER_H * self.dpi
+    }
+
+    fn tabs_bottom(&self) -> f32 {
+        if self.sp_cfg.tabs.len() > 1 {
+            self.header_h() + TAB_BAR_H * self.dpi + 6.0 * self.dpi
+        } else {
+            self.header_h()
+        }
+    }
+
+    #[allow(clippy::type_complexity)]
+    fn tab_rects(&self) -> Vec<(String, String, (u8, u8, u8), D2D_RECT_F)> {
+        if self.sp_cfg.tabs.len() <= 1 {
+            return Vec::new();
+        }
+        let d = self.dpi;
         let w = (self.bounds.right - self.bounds.left) as f32;
+        let y1 = self.header_h() + 2.0 * d;
+        let y2 = y1 + (TAB_BAR_H - 4.0) * d;
+        let gap = 6.0 * d;
+        let pad_x = 12.0 * d;
+        let avail = (w - pad_x * 2.0).max(120.0);
+        let n = self.sp_cfg.tabs.len() as f32;
+        let pill_w = ((avail - gap * (n - 1.0)) / n).clamp(52.0 * d, 140.0 * d);
+        let mut x = pad_x;
+        let mut out = Vec::new();
+        for tab in &self.sp_cfg.tabs {
+            if x + pill_w > w - pad_x + 2.0 {
+                break;
+            }
+            out.push((
+                tab.id.clone(),
+                tab.name.clone(),
+                parse_hex_rgb(&tab.color),
+                D2D_RECT_F {
+                    left: x,
+                    top: y1,
+                    right: x + pill_w,
+                    bottom: y2,
+                },
+            ));
+            x += pill_w + gap;
+        }
+        out
+    }
+
+    fn header_buttons(&self) -> (D2D_RECT_F, D2D_RECT_F, D2D_RECT_F) {
+        let d = self.dpi;
+        let w = (self.bounds.right - self.bounds.left) as f32;
+        let btn = 26.0 * d;
+        let top = (self.header_h() - btn) * 0.5;
+        let gap = 6.0 * d;
         let close_r = D2D_RECT_F {
-            left: w - 34.0,
-            top: 9.0,
-            right: w - 10.0,
-            bottom: 35.0,
+            left: w - 10.0 * d - btn,
+            top,
+            right: w - 10.0 * d,
+            bottom: top + btn,
         };
         let gear_r = D2D_RECT_F {
-            left: w - 64.0,
-            top: 9.0,
-            right: w - 40.0,
-            bottom: 35.0,
+            left: close_r.left - gap - btn,
+            top,
+            right: close_r.left - gap,
+            bottom: top + btn,
         };
         let pin_r = D2D_RECT_F {
-            left: w - 94.0,
-            top: 9.0,
-            right: w - 70.0,
-            bottom: 35.0,
+            left: gear_r.left - gap - btn,
+            top,
+            right: gear_r.left - gap,
+            bottom: top + btn,
         };
         (pin_r, gear_r, close_r)
     }
 
     fn stacked_widget_rects(&self) -> (Vec<(String, D2D_RECT_F)>, f32) {
+        let d = self.dpi;
         let w = (self.bounds.right - self.bounds.left) as f32;
         let h = (self.bounds.bottom - self.bounds.top) as f32;
-        let inner_w = (w - 24.0).max(200.0);
-        let gap = self.sp_cfg.widget_gap;
-        let mut cur_y = HEADER_H + 8.0 - self.scroll_y;
+        let pad_x = 12.0 * d;
+        let inner_w = (w - pad_x * 2.0).max(200.0);
+        let gap = self.sp_cfg.widget_gap * d;
+        let content_top = self.tabs_bottom() + 6.0 * d;
+        let mut cur_y = content_top - self.scroll_y;
         let mut out = Vec::new();
         let mut total_h = 0.0f32;
-        for wid in &self.sp_cfg.widgets {
+        for wid in self.sp_cfg.active_widgets(&self.active_tab_id) {
             let (_, wh) = widget_natural_size(&self.cfg, wid, Some(inner_w));
             out.push((
                 wid.clone(),
                 D2D_RECT_F {
-                    left: 12.0,
+                    left: pad_x,
                     top: cur_y,
-                    right: 12.0 + inner_w,
+                    right: pad_x + inner_w,
                     bottom: cur_y + wh,
                 },
             ));
             cur_y += wh + gap;
             total_h += wh + gap;
         }
-        let view_h = (h - HEADER_H - 16.0).max(100.0);
+        let view_h = (h - content_top - 12.0 * d).max(100.0);
         let max_scroll = (total_h - view_h).max(0.0);
         (out, max_scroll)
     }
@@ -832,41 +1082,40 @@ impl SidePanelDrawer {
     fn render(&mut self, log: &mut dyn FnMut(&str)) {
         self.surface.begin_draw();
         let ctx = &self.surface.d2d_ctx;
+        let d = self.dpi;
         let w = (self.bounds.right - self.bounds.left) as f32;
         let h = (self.bounds.bottom - self.bounds.top) as f32;
-        let alpha = (self.sp_cfg.panel_opacity * 250.0)
-            .round()
-            .clamp(90.0, 252.0) as u8;
-        let (br, bg, bb) = if !self.sp_cfg.panel_color.is_empty() {
-            parse_hex_rgb(&self.sp_cfg.panel_color)
-        } else {
-            (15, 20, 32)
+        let panel_rect = D2D_RECT_F {
+            left: 1.0,
+            top: 1.0,
+            right: w - 1.0,
+            bottom: h - 1.0,
         };
-
-        let panel = D2D1_ROUNDED_RECT {
-            rect: D2D_RECT_F {
-                left: 1.0,
-                top: 1.0,
-                right: w - 1.0,
-                bottom: h - 1.0,
-            },
-            radiusX: 18.0,
-            radiusY: 18.0,
+        let bg_bmp = unsafe {
+            let gfx = &*self.gfx;
+            let rt = &mut *self.runtime;
+            rt.get_or_load_bg_image(gfx, &self.sp_cfg.panel_bg_image, log)
         };
-        set_rgba(&self.brush, br, bg, bb, alpha);
-        unsafe {
-            ctx.FillRoundedRectangle(&panel, &self.brush);
-        }
-        set_rgba(&self.brush, 255, 255, 255, 46);
-        unsafe {
-            ctx.DrawRoundedRectangle(&panel, &self.brush, 1.0, Some(&self.stroke));
-        }
+        paint_surface_d2d(
+            ctx,
+            &self.brush,
+            &self.stroke,
+            panel_rect,
+            &self.sp_cfg.panel_style,
+            self.sp_cfg.panel_opacity,
+            &self.sp_cfg.panel_color,
+            bg_bmp.as_ref(),
+            self.sp_cfg.panel_bg_image_dim,
+            true,
+            d,
+        );
 
         // Header
         let title = match self.side {
             PanelSide::Left => "Panel Izquierdo",
             PanelSide::Right => "Panel Derecho",
         };
+        let (pin_r, gear_r, close_r) = self.header_buttons();
         set_rgba(&self.brush, 248, 250, 252, 240);
         let t_u16: Vec<u16> = title.encode_utf16().collect();
         unsafe {
@@ -874,10 +1123,10 @@ impl SidePanelDrawer {
                 &t_u16,
                 &self.title_fmt,
                 &D2D_RECT_F {
-                    left: 16.0,
-                    top: 6.0,
-                    right: w - 102.0,
-                    bottom: HEADER_H,
+                    left: 16.0 * d,
+                    top: 4.0 * d,
+                    right: pin_r.left - 8.0 * d,
+                    bottom: self.header_h(),
                 },
                 &self.brush,
                 D2D1_DRAW_TEXT_OPTIONS_CLIP,
@@ -885,7 +1134,6 @@ impl SidePanelDrawer {
             );
         }
 
-        let (pin_r, gear_r, close_r) = self.header_buttons();
         for (rect, glyph, active) in [
             (pin_r, "📌", self.sp_cfg.pinned_open),
             (gear_r, "⚙", false),
@@ -900,8 +1148,8 @@ impl SidePanelDrawer {
                 ctx.FillRoundedRectangle(
                     &D2D1_ROUNDED_RECT {
                         rect,
-                        radiusX: 7.0,
-                        radiusY: 7.0,
+                        radiusX: 7.0 * d,
+                        radiusY: 7.0 * d,
                     },
                     &self.brush,
                 );
@@ -920,12 +1168,55 @@ impl SidePanelDrawer {
             }
         }
 
+        // Barra de pestañas (cuando hay 2+ tabs configurados)
+        for (tid, tname, (tr, tg, tb), trect) in self.tab_rects() {
+            let active = tid == self.active_tab_id;
+            set_rgba(&self.brush, tr, tg, tb, if active { 185 } else { 36 });
+            unsafe {
+                ctx.FillRoundedRectangle(
+                    &D2D1_ROUNDED_RECT {
+                        rect: trect,
+                        radiusX: 11.0 * d,
+                        radiusY: 11.0 * d,
+                    },
+                    &self.brush,
+                );
+            }
+            if active {
+                set_rgba(&self.brush, 255, 255, 255, 115);
+                unsafe {
+                    ctx.DrawRoundedRectangle(
+                        &D2D1_ROUNDED_RECT {
+                            rect: trect,
+                            radiusX: 11.0 * d,
+                            radiusY: 11.0 * d,
+                        },
+                        &self.brush,
+                        1.0 * d,
+                        None,
+                    );
+                }
+            }
+            set_rgba(&self.brush, 248, 250, 252, if active { 255 } else { 210 });
+            let u16s: Vec<u16> = tname.encode_utf16().collect();
+            unsafe {
+                ctx.DrawText(
+                    &u16s,
+                    &self.tab_fmt,
+                    &trect,
+                    &self.brush,
+                    D2D1_DRAW_TEXT_OPTIONS_CLIP,
+                    DWRITE_MEASURING_MODE_NATURAL,
+                );
+            }
+        }
+
         // Widgets alojados con clip estricto
         let clip_r = D2D_RECT_F {
-            left: 4.0,
-            top: HEADER_H + 2.0,
-            right: w - 4.0,
-            bottom: h - 8.0,
+            left: 4.0 * d,
+            top: self.tabs_bottom() + 2.0 * d,
+            right: w - 4.0 * d,
+            bottom: h - 8.0 * d,
         };
         let (stacked, _) = self.stacked_widget_rects();
         unsafe {
@@ -945,7 +1236,7 @@ impl SidePanelDrawer {
                     wid,
                     *wrect,
                     rt,
-                    Some(0.62),
+                    Some(self.sp_cfg.widget_opacity),
                     log,
                 );
             }
@@ -1107,13 +1398,40 @@ unsafe extern "system" fn panel_wndproc(
             windows::Win32::Foundation::LRESULT(0)
         }
         WM_TIMER => {
+            if wparam.0 == TIMER_PANEL_SLIDE_ID {
+                if let Some(t0) = st.slide_started_at {
+                    let frac = (t0.elapsed().as_secs_f32() / 0.16).clamp(0.0, 1.0);
+                    let ease = 1.0 - (1.0 - frac).powi(3);
+                    let cur_x = st.slide_from_x
+                        + (((st.bounds.left - st.slide_from_x) as f32) * ease).round() as i32;
+                    unsafe {
+                        let _ = SetWindowPos(
+                            hwnd,
+                            None,
+                            cur_x,
+                            st.bounds.top,
+                            0,
+                            0,
+                            SWP_NOSIZE | SWP_NOACTIVATE,
+                        );
+                    }
+                    if frac >= 1.0 {
+                        st.slide_started_at = None;
+                        unsafe {
+                            let _ = KillTimer(Some(hwnd), TIMER_PANEL_SLIDE_ID);
+                        }
+                    }
+                }
+                return windows::Win32::Foundation::LRESULT(0);
+            }
             if wparam.0 == TIMER_PANEL_WATCH_ID {
                 let mut need_repaint = false;
                 let rt = unsafe { &*st.runtime };
-                if st.sp_cfg.widgets.iter().any(|w| w == "stopwatch") && rt.sw_running {
+                let active_widgets = st.sp_cfg.active_widgets(&st.active_tab_id);
+                if active_widgets.iter().any(|w| w == "stopwatch") && rt.sw_running {
                     need_repaint = true;
                 } else if st.last_refresh_at.elapsed() >= Duration::from_secs(2) {
-                    if st.sp_cfg.widgets.iter().any(|w| {
+                    if active_widgets.iter().any(|w| {
                         w == "clock"
                             || w == "world_clock"
                             || w == "system_monitor"
@@ -1143,9 +1461,25 @@ unsafe extern "system" fn panel_wndproc(
             windows::Win32::Foundation::LRESULT(0)
         }
         WM_MOUSEWHEEL => {
-            let delta = ((wparam.0 >> 16) as u16) as i16 as f32;
-            let (_, max_scroll) = st.stacked_widget_rects();
-            let next = (st.scroll_y - (delta / 120.0) * 60.0).clamp(0.0, max_scroll);
+            let delta = ((wparam.0 >> 16) as u16) as i16;
+            let (stacked, max_scroll) = st.stacked_widget_rects();
+            // Si el panel no necesita scroll o el cursor está sobre todo_list, scroll a todo_list
+            let mut pt = POINT::default();
+            let _ = unsafe { GetCursorPos(&mut pt) };
+            let lx = (pt.x - st.bounds.left) as f32;
+            let ly = (pt.y - st.bounds.top) as f32;
+            let over_todo = stacked
+                .iter()
+                .any(|(wid, r)| wid == "todo_list" && pt_in_f(lx, ly, *r));
+            if over_todo && max_scroll < 2.0 {
+                let lines = i32::from(delta) / 120;
+                if lines != 0 && unsafe { handle_todo_wheel(&st.cfg, lines, &mut *st.runtime) } {
+                    st.render(&mut noop);
+                    return windows::Win32::Foundation::LRESULT(0);
+                }
+            }
+            let next =
+                (st.scroll_y - (f32::from(delta) / 120.0) * (60.0 * st.dpi)).clamp(0.0, max_scroll);
             if (next - st.scroll_y).abs() > 0.5 {
                 st.scroll_y = next;
                 st.render(&mut noop);
@@ -1190,6 +1524,23 @@ unsafe extern "system" fn panel_wndproc(
                     }
                 }
                 return windows::Win32::Foundation::LRESULT(0);
+            }
+
+            // Click en pestañas del panel lateral
+            for (tid, _, _, trect) in st.tab_rects() {
+                if pt_in_f(x, y, trect) {
+                    if tid != st.active_tab_id {
+                        st.active_tab_id = tid.clone();
+                        st.scroll_y = 0.0;
+                        let sk = st.side.key();
+                        let _ = Config::mutate_file(&st.config_path, |root| {
+                            root["side_panels"][sk]["active_tab"] = json!(tid);
+                            Ok(())
+                        });
+                        st.render(&mut noop);
+                    }
+                    return windows::Win32::Foundation::LRESULT(0);
+                }
             }
 
             let (stacked, _) = st.stacked_widget_rects();
@@ -1260,6 +1611,161 @@ unsafe extern "system" fn panel_wndproc(
                 }
             }
             unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+        }
+        _ => unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) },
+    }
+}
+
+struct ZonePreviewWindow {
+    hwnd: HWND,
+    bounds: RECT,
+    color: (u8, u8, u8),
+    surface: WindowSurface,
+    brush: ID2D1SolidColorBrush,
+}
+
+impl Drop for ZonePreviewWindow {
+    fn drop(&mut self) {
+        if !self.hwnd.0.is_null() {
+            unsafe {
+                let _ = KillTimer(Some(self.hwnd), TIMER_ZONE_PREVIEW_ID);
+                SetWindowLongPtrW(self.hwnd, GWLP_USERDATA, 0);
+                let _ = DestroyWindow(self.hwnd);
+            }
+        }
+    }
+}
+
+impl ZonePreviewWindow {
+    fn create(gfx: &GfxContext, bounds: RECT, color: (u8, u8, u8)) -> Result<Box<Self>, String> {
+        ensure_preview_class()?;
+        let hinst =
+            unsafe { GetModuleHandleW(None) }.map_err(|e| format!("GetModuleHandleW: {e}"))?;
+        let w = (bounds.right - bounds.left).max(8);
+        let h = (bounds.bottom - bounds.top).max(40);
+        let hwnd = unsafe {
+            CreateWindowExW(
+                WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_NOREDIRECTIONBITMAP,
+                PREVIEW_CLASS,
+                w!("Alioth Zone Preview"),
+                WS_POPUP,
+                bounds.left,
+                bounds.top,
+                w,
+                h,
+                None,
+                None,
+                Some(hinst.into()),
+                None,
+            )
+        }
+        .map_err(|e| format!("CreateWindowExW(zone_preview): {e}"))?;
+        let surface = gfx.create_window_surface(hwnd, w as u32, h as u32)?;
+        let brush = unsafe {
+            surface.d2d_ctx.CreateSolidColorBrush(
+                &windows::Win32::Graphics::Direct2D::Common::D2D1_COLOR_F {
+                    r: 1.0,
+                    g: 1.0,
+                    b: 1.0,
+                    a: 1.0,
+                },
+                None,
+            )
+        }
+        .map_err(|e| format!("CreateSolidColorBrush(zone_preview): {e}"))?;
+        let mut win = Box::new(Self {
+            hwnd,
+            bounds,
+            color,
+            surface,
+            brush,
+        });
+        let ptr = (&mut *win as *mut Self) as isize;
+        unsafe {
+            SetWindowLongPtrW(hwnd, GWLP_USERDATA, ptr);
+            let _ = SetTimer(Some(hwnd), TIMER_ZONE_PREVIEW_ID, 2500, None);
+            let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+        }
+        win.render();
+        Ok(win)
+    }
+
+    fn render(&self) {
+        self.surface.begin_draw();
+        let ctx = &self.surface.d2d_ctx;
+        let w = (self.bounds.right - self.bounds.left).max(8) as f32;
+        let h = (self.bounds.bottom - self.bounds.top).max(40) as f32;
+        let (r, g, b) = self.color;
+        set_rgba(&self.brush, r, g, b, 210);
+        unsafe {
+            ctx.FillRoundedRectangle(
+                &D2D1_ROUNDED_RECT {
+                    rect: D2D_RECT_F {
+                        left: 1.0,
+                        top: 2.0,
+                        right: w - 1.0,
+                        bottom: h - 2.0,
+                    },
+                    radiusX: (w * 0.5).min(8.0),
+                    radiusY: (w * 0.5).min(8.0),
+                },
+                &self.brush,
+            );
+        }
+        let _ = self.surface.end_draw_and_present();
+    }
+}
+
+fn ensure_preview_class() -> Result<(), String> {
+    static INIT: OnceLock<Result<(), String>> = OnceLock::new();
+    INIT.get_or_init(|| {
+        let hinst =
+            unsafe { GetModuleHandleW(None) }.map_err(|e| format!("GetModuleHandleW: {e}"))?;
+        let cursor =
+            unsafe { LoadCursorW(None, IDC_ARROW) }.map_err(|e| format!("LoadCursorW: {e}"))?;
+        let wc = WNDCLASSEXW {
+            cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
+            style: CS_HREDRAW | CS_VREDRAW,
+            lpfnWndProc: Some(preview_wndproc),
+            hInstance: hinst.into(),
+            hIcon: HICON::default(),
+            hCursor: cursor,
+            lpszClassName: PREVIEW_CLASS,
+            ..Default::default()
+        };
+        if unsafe { RegisterClassExW(&wc) } == 0 {
+            return Err("RegisterClassExW(AliothZonePreviewWnd) falló".to_string());
+        }
+        Ok(())
+    })
+    .clone()
+}
+
+unsafe extern "system" fn preview_wndproc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> windows::Win32::Foundation::LRESULT {
+    let ptr = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) } as *mut ZonePreviewWindow;
+    if ptr.is_null() {
+        return unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) };
+    }
+    let st = unsafe { &mut *ptr };
+    match msg {
+        WM_PAINT => {
+            let _ = unsafe { ValidateRect(Some(hwnd), None) };
+            st.render();
+            windows::Win32::Foundation::LRESULT(0)
+        }
+        WM_TIMER => {
+            if wparam.0 == TIMER_ZONE_PREVIEW_ID {
+                unsafe {
+                    let _ = KillTimer(Some(hwnd), TIMER_ZONE_PREVIEW_ID);
+                    let _ = ShowWindow(hwnd, windows::Win32::UI::WindowsAndMessaging::SW_HIDE);
+                }
+            }
+            windows::Win32::Foundation::LRESULT(0)
         }
         _ => unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) },
     }

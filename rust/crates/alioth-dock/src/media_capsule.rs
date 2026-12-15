@@ -1,12 +1,13 @@
 use crate::effects::set_rgba;
 use crate::gfx::{parse_hex_rgb, GfxContext, WindowSurface};
 use crate::layout::DockPosition;
+use crate::surface::{paint_surface_d2d, set_native_blur, surface_style_spec, system_dpi_scale};
 use alioth_core::config::Config;
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc, Mutex, OnceLock};
 use std::thread::JoinHandle;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use windows::core::{w, PCWSTR};
 use windows::Media::Control::{
     GlobalSystemMediaTransportControlsSessionManager,
@@ -15,12 +16,12 @@ use windows::Media::Control::{
 use windows::Win32::Foundation::{HWND, LPARAM, RECT, WPARAM};
 use windows::Win32::Graphics::Direct2D::Common::D2D_RECT_F;
 use windows::Win32::Graphics::Direct2D::{
-    ID2D1SolidColorBrush, ID2D1StrokeStyle, D2D1_DRAW_TEXT_OPTIONS_CLIP, D2D1_ROUNDED_RECT,
+    ID2D1DeviceContext, ID2D1SolidColorBrush, ID2D1StrokeStyle, D2D1_DRAW_TEXT_OPTIONS_CLIP,
+    D2D1_ELLIPSE, D2D1_ROUNDED_RECT,
 };
 use windows::Win32::Graphics::DirectWrite::{
     IDWriteTextFormat, DWRITE_MEASURING_MODE_NATURAL, DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
-    DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_TEXT_ALIGNMENT_TRAILING,
-    DWRITE_WORD_WRAPPING_NO_WRAP,
+    DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_WORD_WRAPPING_NO_WRAP,
 };
 use windows::Win32::Graphics::Gdi::{
     GetMonitorInfoW, MonitorFromPoint, ValidateRect, MONITORINFO, MONITOR_DEFAULTTONEAREST,
@@ -36,16 +37,19 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     TME_LEAVE, TRACKMOUSEEVENT, VIRTUAL_KEY,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, GetWindowLongPtrW, LoadCursorW, PostMessageW,
-    RegisterClassExW, SetWindowLongPtrW, SetWindowPos, ShowWindow, CS_HREDRAW, CS_VREDRAW,
-    GWLP_USERDATA, HICON, IDC_ARROW, SWP_NOACTIVATE, SW_HIDE, SW_SHOWNOACTIVATE, WM_APP,
-    WM_LBUTTONDOWN, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_PAINT, WNDCLASSEXW, WS_EX_NOACTIVATE,
-    WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+    CreateWindowExW, DefWindowProcW, DestroyWindow, GetWindowLongPtrW, KillTimer, LoadCursorW,
+    PostMessageW, RegisterClassExW, SetTimer, SetWindowLongPtrW, SetWindowPos, ShowWindow,
+    CS_HREDRAW, CS_VREDRAW, GWLP_USERDATA, HICON, IDC_ARROW, SWP_NOACTIVATE, SW_HIDE,
+    SW_SHOWNOACTIVATE, WM_APP, WM_LBUTTONDOWN, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_PAINT, WM_TIMER,
+    WNDCLASSEXW, WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
+    WS_POPUP,
 };
+use windows_numerics::Vector2;
 
 pub const WM_APP_MEDIA_UPDATE: u32 = WM_APP + 6;
 const MEDIA_CLASS: PCWSTR = w!("AliothMediaCapsuleWnd");
 const WM_MOUSELEAVE: u32 = 0x02A3;
+const TIMER_EQ_ID: usize = 96;
 
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct MediaSnapshot {
@@ -96,6 +100,7 @@ enum MediaCmd {
 pub struct MediaCapsuleConfig {
     pub enabled: bool,
     pub auto_hide_idle: bool,
+    pub keep_audio_on_blur: bool,
     pub style: String,
     pub btn_pos: String,
     pub btn_style: String,
@@ -106,6 +111,8 @@ pub struct MediaCapsuleConfig {
     pub offset_y: i32,
     pub bg_color: String,
     pub title_color: String,
+    pub artist_color: String,
+    pub accent_color: String,
     pub font_family: String,
     pub font_size: f32,
 }
@@ -115,6 +122,7 @@ impl MediaCapsuleConfig {
         Self {
             enabled: cfg.get_bool("general", "media_capsule_enabled", false),
             auto_hide_idle: cfg.get_bool("general", "media_capsule_auto_hide_idle", true),
+            keep_audio_on_blur: cfg.get_bool("general", "media_capsule_keep_audio_on_blur", false),
             style: cfg
                 .get_str("general", "media_capsule_style", "cristal")
                 .trim()
@@ -138,7 +146,7 @@ impl MediaCapsuleConfig {
                 .clamp(240, 560) as i32,
             opacity: cfg
                 .get_f64("general", "media_capsule_opacity", 0.90)
-                .clamp(0.35, 1.0) as f32,
+                .clamp(0.25, 1.0) as f32,
             offset_y: cfg
                 .get_i64("general", "media_capsule_offset_y", 10)
                 .clamp(-40, 80) as i32,
@@ -148,6 +156,14 @@ impl MediaCapsuleConfig {
                 .to_string(),
             title_color: cfg
                 .get_str("general", "media_capsule_title_color", "#f8fafc")
+                .trim()
+                .to_string(),
+            artist_color: cfg
+                .get_str("general", "media_capsule_artist_color", "#94a3b8")
+                .trim()
+                .to_string(),
+            accent_color: cfg
+                .get_str("general", "media_capsule_accent_color", "#60a5fa")
                 .trim()
                 .to_string(),
             font_family: cfg
@@ -180,6 +196,7 @@ impl Drop for WorkerHandle {
 pub struct MediaCapsuleController {
     cfg: MediaCapsuleConfig,
     snapshot: Arc<Mutex<MediaSnapshot>>,
+    last_active_snap: Option<(MediaSnapshot, Instant)>,
     worker: Option<WorkerHandle>,
     window: Option<Box<MediaCapsuleWindow>>,
     dismissed_title: Option<String>,
@@ -198,6 +215,7 @@ impl MediaCapsuleController {
             cfg: MediaCapsuleConfig {
                 enabled: false,
                 auto_hide_idle: true,
+                keep_audio_on_blur: false,
                 style: "cristal".into(),
                 btn_pos: "right".into(),
                 btn_style: "clasico".into(),
@@ -208,10 +226,13 @@ impl MediaCapsuleController {
                 offset_y: 10,
                 bg_color: String::new(),
                 title_color: "#f8fafc".into(),
+                artist_color: "#94a3b8".into(),
+                accent_color: "#60a5fa".into(),
                 font_family: "Segoe UI".into(),
                 font_size: 11.0,
             },
             snapshot: Arc::new(Mutex::new(MediaSnapshot::default())),
+            last_active_snap: None,
             worker: None,
             window: None,
             dismissed_title: None,
@@ -300,13 +321,35 @@ impl MediaCapsuleController {
         recreate: bool,
         log: &mut dyn FnMut(&str),
     ) {
+        let effective_snap = if snap.has_session {
+            self.last_active_snap = Some((snap.clone(), Instant::now()));
+            snap.clone()
+        } else if self.cfg.keep_audio_on_blur {
+            if let Some((ref prev, at)) = self.last_active_snap {
+                if at.elapsed() < Duration::from_secs(8) {
+                    let mut held = prev.clone();
+                    held.playing = false;
+                    held.volume = snap.volume;
+                    held.muted = snap.muted;
+                    held
+                } else {
+                    snap.clone()
+                }
+            } else {
+                snap.clone()
+            }
+        } else {
+            snap.clone()
+        };
+
         let is_dismissed = self
             .dismissed_title
             .as_ref()
-            .map(|d| d == &snap.title || (!snap.has_session && d == "__idle__"))
+            .map(|d| d == &effective_snap.title || (!effective_snap.has_session && d == "__idle__"))
             .unwrap_or(false);
-        let should_show =
-            self.cfg.enabled && !is_dismissed && (!self.cfg.auto_hide_idle || snap.has_session);
+        let should_show = self.cfg.enabled
+            && !is_dismissed
+            && (!self.cfg.auto_hide_idle || effective_snap.has_session);
 
         if !should_show {
             if let Some(w) = self.window.as_mut() {
@@ -325,7 +368,7 @@ impl MediaCapsuleController {
                 match MediaCapsuleWindow::create(
                     gfx,
                     self.cfg.clone(),
-                    snap.clone(),
+                    effective_snap.clone(),
                     tx,
                     x,
                     y,
@@ -342,13 +385,15 @@ impl MediaCapsuleController {
         }
 
         if let Some(win) = self.window.as_mut() {
-            win.update_bounds_and_snapshot(gfx, &self.cfg, snap, x, y, w, h);
+            win.update_bounds_and_snapshot(gfx, &self.cfg, &effective_snap, x, y, w, h);
             if win.consume_dismiss() {
-                self.dismissed_title = Some(if snap.has_session && !snap.title.is_empty() {
-                    snap.title.clone()
-                } else {
-                    "__idle__".to_string()
-                });
+                self.dismissed_title = Some(
+                    if effective_snap.has_session && !effective_snap.title.is_empty() {
+                        effective_snap.title.clone()
+                    } else {
+                        "__idle__".to_string()
+                    },
+                );
                 win.hide();
             }
         }
@@ -574,9 +619,19 @@ fn compute_capsule_rect(
     dock_pos: DockPosition,
     y_offset: i32,
 ) -> (i32, i32, i32, i32) {
-    let w = ((cfg.width as f32) * cfg.scale).round().clamp(220.0, 680.0) as i32;
-    let base_h = if cfg.btn_pos == "bottom" { 88.0 } else { 68.0 };
-    let h = (base_h * cfg.scale).round().clamp(54.0, 128.0) as i32;
+    let dpi = system_dpi_scale();
+    let w = ((cfg.width as f32) * cfg.scale * dpi)
+        .round()
+        .clamp(220.0 * dpi, 760.0 * dpi) as i32;
+    let base_h = if cfg.btn_pos == "bottom" || cfg.btn_pos == "center" {
+        92.0
+    } else {
+        70.0
+    };
+    let h = (base_h * cfg.scale * dpi)
+        .round()
+        .clamp(56.0 * dpi, 148.0 * dpi) as i32;
+    let off_y = ((cfg.offset_y as f32) * dpi).round() as i32;
 
     let dock_cx = (dock_rect.left + dock_rect.right) / 2;
     let dock_cy = (dock_rect.top + dock_rect.bottom) / 2;
@@ -597,10 +652,10 @@ fn compute_capsule_rect(
     let work = mi.rcWork;
 
     let (mut x, mut y) = match dock_pos {
-        DockPosition::Bottom => (dock_cx - w / 2, dock_rect.top - h - cfg.offset_y),
-        DockPosition::Top => (dock_cx - w / 2, dock_rect.bottom + cfg.offset_y),
-        DockPosition::Left => (dock_rect.right + cfg.offset_y, dock_cy - h / 2),
-        DockPosition::Right => (dock_rect.left - w - cfg.offset_y, dock_cy - h / 2),
+        DockPosition::Bottom => (dock_cx - w / 2, dock_rect.top - h - off_y),
+        DockPosition::Top => (dock_cx - w / 2, dock_rect.bottom + off_y),
+        DockPosition::Left => (dock_rect.right + off_y, dock_cy - h / 2),
+        DockPosition::Right => (dock_rect.left - w - off_y, dock_cy - h / 2),
     };
 
     x = x.clamp(work.left + 8, (work.right - w - 8).max(work.left + 8));
@@ -627,10 +682,10 @@ struct MediaCapsuleWindow {
     stroke: ID2D1StrokeStyle,
     title_fmt: IDWriteTextFormat,
     sub_fmt: IDWriteTextFormat,
-    icon_fmt: IDWriteTextFormat,
     cfg: MediaCapsuleConfig,
     snap: MediaSnapshot,
     cmd_tx: mpsc::Sender<MediaCmd>,
+    dpi: f32,
     x: i32,
     y: i32,
     w: i32,
@@ -638,12 +693,17 @@ struct MediaCapsuleWindow {
     visible: bool,
     hovered: Option<CapsuleHit>,
     dismiss_requested: bool,
+    eq_phase: u32,
+    eq_timer_on: bool,
 }
 
 impl Drop for MediaCapsuleWindow {
     fn drop(&mut self) {
         if !self.hwnd.0.is_null() {
             unsafe {
+                if self.eq_timer_on {
+                    let _ = KillTimer(Some(self.hwnd), TIMER_EQ_ID);
+                }
                 SetWindowLongPtrW(self.hwnd, GWLP_USERDATA, 0);
                 let _ = DestroyWindow(self.hwnd);
             }
@@ -664,6 +724,7 @@ impl MediaCapsuleWindow {
         h: i32,
     ) -> Result<Box<Self>, String> {
         ensure_media_class()?;
+        let dpi = system_dpi_scale();
         let hinst =
             unsafe { GetModuleHandleW(None) }.map_err(|e| format!("GetModuleHandleW: {e}"))?;
         let hwnd = unsafe {
@@ -700,31 +761,29 @@ impl MediaCapsuleWindow {
         let stroke = gfx.create_round_stroke_style()?;
         let title_fmt = gfx.create_text_format(
             &cfg.font_family,
-            (cfg.font_size * cfg.scale).clamp(10.0, 22.0),
+            (cfg.font_size * cfg.scale * dpi).clamp(10.0 * dpi, 24.0 * dpi),
             true,
             false,
         )?;
         let sub_fmt = gfx.create_text_format(
             &cfg.font_family,
-            ((cfg.font_size - 1.5) * cfg.scale).clamp(9.0, 18.0),
+            ((cfg.font_size - 1.5) * cfg.scale * dpi).clamp(9.0 * dpi, 20.0 * dpi),
             false,
-            false,
-        )?;
-        let icon_fmt = gfx.create_text_format(
-            "Segoe UI Symbol",
-            (13.0 * cfg.scale * cfg.btn_scale).clamp(10.0, 24.0),
-            true,
             false,
         )?;
 
+        let align = if cfg.btn_pos == "center" || cfg.btn_pos == "bottom" || cfg.btn_pos == "split"
+        {
+            DWRITE_TEXT_ALIGNMENT_CENTER
+        } else {
+            DWRITE_TEXT_ALIGNMENT_LEADING
+        };
         unsafe {
             for fmt in [&title_fmt, &sub_fmt] {
-                let _ = fmt.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING);
+                let _ = fmt.SetTextAlignment(align);
                 let _ = fmt.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
                 let _ = fmt.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
             }
-            let _ = icon_fmt.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
-            let _ = icon_fmt.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
         }
 
         let mut win = Box::new(Self {
@@ -734,10 +793,10 @@ impl MediaCapsuleWindow {
             stroke,
             title_fmt,
             sub_fmt,
-            icon_fmt,
             cfg,
             snap,
             cmd_tx,
+            dpi,
             x,
             y,
             w,
@@ -745,19 +804,46 @@ impl MediaCapsuleWindow {
             visible: true,
             hovered: None,
             dismiss_requested: false,
+            eq_phase: 0,
+            eq_timer_on: false,
         });
         let ptr = (&mut *win as *mut Self) as isize;
+        win.apply_blur();
         unsafe {
             SetWindowLongPtrW(hwnd, GWLP_USERDATA, ptr);
             let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
         }
+        win.sync_eq_timer();
         let _ = win.render();
         Ok(win)
+    }
+
+    fn apply_blur(&self) {
+        let spec = surface_style_spec(&self.cfg.style, false);
+        let enable = spec.wants_blur && self.cfg.opacity > 0.02;
+        let rad = (spec.radius * self.dpi).round() as i32;
+        set_native_blur(self.hwnd, enable, Some((self.w, self.h, rad)));
+    }
+
+    fn sync_eq_timer(&mut self) {
+        let want = self.visible && self.snap.playing;
+        if want && !self.eq_timer_on {
+            unsafe {
+                let _ = SetTimer(Some(self.hwnd), TIMER_EQ_ID, 180, None);
+            }
+            self.eq_timer_on = true;
+        } else if !want && self.eq_timer_on {
+            unsafe {
+                let _ = KillTimer(Some(self.hwnd), TIMER_EQ_ID);
+            }
+            self.eq_timer_on = false;
+        }
     }
 
     fn hide(&mut self) {
         if self.visible {
             self.visible = false;
+            self.sync_eq_timer();
             unsafe {
                 let _ = ShowWindow(self.hwnd, SW_HIDE);
             }
@@ -797,12 +883,14 @@ impl MediaCapsuleWindow {
         if size_changed {
             let _ = gfx.resize_surface(&self.surface, w as u32, h as u32);
         }
+        self.apply_blur();
         if !self.visible {
             self.visible = true;
             unsafe {
                 let _ = ShowWindow(self.hwnd, SW_SHOWNOACTIVATE);
             }
         }
+        self.sync_eq_timer();
         let _ = self.render();
     }
 
@@ -818,24 +906,59 @@ impl MediaCapsuleWindow {
     ) {
         let w = self.w as f32;
         let h = self.h as f32;
-        let s = self.cfg.scale;
-        let bs = (26.0 * s * self.cfg.btn_scale).clamp(20.0, 38.0);
+        let s = self.cfg.scale * self.dpi;
+        let bs = (26.0 * s * self.cfg.btn_scale).clamp(20.0 * self.dpi, 42.0 * self.dpi);
         let gap = 6.0 * s;
 
         let close_r = D2D_RECT_F {
-            left: w - 24.0 * s,
+            left: w - 22.0 * s,
             top: 6.0 * s,
             right: w - 6.0 * s,
-            bottom: 24.0 * s,
+            bottom: 22.0 * s,
         };
+        let seek_r = D2D_RECT_F {
+            left: 14.0 * s,
+            top: h - 10.0 * s,
+            right: w - 14.0 * s,
+            bottom: h - 5.0 * s,
+        };
+
+        if self.cfg.btn_pos == "split" {
+            let by = (h - bs) * 0.5 - 3.0 * s;
+            let prev_r = D2D_RECT_F {
+                left: 12.0 * s,
+                top: by,
+                right: 12.0 * s + bs,
+                bottom: by + bs,
+            };
+            let play_r = D2D_RECT_F {
+                left: prev_r.right + gap,
+                top: by,
+                right: prev_r.right + gap + bs,
+                bottom: by + bs,
+            };
+            let next_r = D2D_RECT_F {
+                left: play_r.right + gap,
+                top: by,
+                right: play_r.right + gap + bs,
+                bottom: by + bs,
+            };
+            let mute_r = D2D_RECT_F {
+                left: close_r.left - gap - bs * 0.9,
+                top: by,
+                right: close_r.left - gap,
+                bottom: by + bs,
+            };
+            return (prev_r, play_r, next_r, mute_r, close_r, seek_r);
+        }
 
         let (bx_start, by) = if self.cfg.btn_pos == "left" {
             (12.0 * s, (h - bs) * 0.5 - 3.0 * s)
-        } else if self.cfg.btn_pos == "bottom" {
-            let total = bs * 3.0 + gap * 2.0 + 26.0 * s;
-            ((w - total) * 0.5, h - bs - 12.0 * s)
+        } else if self.cfg.btn_pos == "bottom" || self.cfg.btn_pos == "center" {
+            let total = bs * 3.0 + gap * 3.0 + bs * 0.88;
+            ((w - total) * 0.5, h - bs - 13.0 * s)
         } else {
-            let total = bs * 3.0 + gap * 2.0 + 30.0 * s;
+            let total = bs * 3.0 + gap * 3.0 + bs * 0.88;
             (w - total - 24.0 * s, (h - bs) * 0.5 - 2.0 * s)
         };
 
@@ -863,12 +986,6 @@ impl MediaCapsuleWindow {
             right: next_r.right + gap + bs * 0.88,
             bottom: by + bs,
         };
-        let seek_r = D2D_RECT_F {
-            left: 14.0 * s,
-            top: h - 10.0 * s,
-            right: w - 14.0 * s,
-            bottom: h - 5.0 * s,
-        };
         (prev_r, play_r, next_r, mute_r, close_r, seek_r)
     }
 
@@ -884,8 +1001,8 @@ impl MediaCapsuleWindow {
             Some(CapsuleHit::Next)
         } else if pt_in(x, y, mute_r) {
             Some(CapsuleHit::Mute)
-        } else if y >= seek_r.top - 5.0
-            && y <= seek_r.bottom + 5.0
+        } else if y >= seek_r.top - 5.0 * self.dpi
+            && y <= seek_r.bottom + 5.0 * self.dpi
             && x >= seek_r.left
             && x <= seek_r.right
         {
@@ -900,74 +1017,130 @@ impl MediaCapsuleWindow {
         let ctx = &self.surface.d2d_ctx;
         let w = self.w as f32;
         let h = self.h as f32;
-        let s = self.cfg.scale;
-        let alpha = (self.cfg.opacity * 255.0).round().clamp(90.0, 252.0) as u8;
+        let d = self.dpi;
+        let s = self.cfg.scale * d;
 
-        let (br, bg, bb) = if !self.cfg.bg_color.is_empty() {
-            parse_hex_rgb(&self.cfg.bg_color)
-        } else {
-            match self.cfg.style.as_str() {
-                "solido" => (22, 25, 34),
-                "neon" => (14, 18, 30),
-                "minimal" => (18, 20, 26),
-                _ => (24, 28, 38),
-            }
+        let panel_rect = D2D_RECT_F {
+            left: 1.0,
+            top: 1.0,
+            right: w - 1.0,
+            bottom: h - 1.0,
         };
+        paint_surface_d2d(
+            ctx,
+            &self.brush,
+            &self.stroke,
+            panel_rect,
+            &self.cfg.style,
+            self.cfg.opacity,
+            &self.cfg.bg_color,
+            None,
+            0.0,
+            false,
+            d,
+        );
 
-        let panel = D2D1_ROUNDED_RECT {
-            rect: D2D_RECT_F {
-                left: 1.0,
-                top: 1.0,
-                right: w - 1.0,
-                bottom: h - 1.0,
-            },
-            radiusX: 16.0 * s,
-            radiusY: 16.0 * s,
-        };
-        set_rgba(&self.brush, br, bg, bb, alpha);
-        unsafe {
-            ctx.FillRoundedRectangle(&panel, &self.brush);
-        }
-
-        if self.cfg.style == "neon" {
-            set_rgba(&self.brush, 56, 189, 248, 175);
-            unsafe {
-                ctx.DrawRoundedRectangle(&panel, &self.brush, 1.4, Some(&self.stroke));
-            }
-        } else if self.cfg.style != "minimal" {
-            set_rgba(&self.brush, 255, 255, 255, 42);
-            unsafe {
-                ctx.DrawRoundedRectangle(&panel, &self.brush, 1.0, Some(&self.stroke));
-            }
-        }
-
+        let (ar, ag, ab) = parse_hex_rgb(&self.cfg.accent_color);
         let (prev_r, play_r, next_r, mute_r, close_r, seek_r) = self.button_rects();
 
-        // Área de texto título / artista
-        let (tx_left, tx_right, tx_top, tx_mid, tx_bot) = if self.cfg.btn_pos == "left" {
-            (
+        // Insignia animada de ecualizador 3 barras (o nota musical en pausa) cuando hay espacio a la izq.
+        let show_eq_badge = self.cfg.btn_pos == "right";
+        let eq_w = if show_eq_badge { 32.0 * s } else { 0.0 };
+        if show_eq_badge {
+            let b_sz = 28.0 * s;
+            let bx = 12.0 * s;
+            let by = (h - b_sz) * 0.5 - 3.0 * s;
+            let badge = D2D_RECT_F {
+                left: bx,
+                top: by,
+                right: bx + b_sz,
+                bottom: by + b_sz,
+            };
+            set_rgba(
+                &self.brush,
+                ar,
+                ag,
+                ab,
+                if self.snap.playing { 52 } else { 26 },
+            );
+            unsafe {
+                ctx.FillRoundedRectangle(
+                    &D2D1_ROUNDED_RECT {
+                        rect: badge,
+                        radiusX: 8.0 * s,
+                        radiusY: 8.0 * s,
+                    },
+                    &self.brush,
+                );
+            }
+            let bar_w = 3.2 * s;
+            let bar_gap = 3.0 * s;
+            let total_bw = bar_w * 3.0 + bar_gap * 2.0;
+            let ox = bx + (b_sz - total_bw) * 0.5;
+            let base_y = badge.bottom - 6.0 * s;
+            let max_bh = b_sz - 12.0 * s;
+            let p = self.eq_phase;
+            let heights = if self.snap.playing {
+                [
+                    0.35 + 0.55 * (((p as f32) * 0.9).sin() * 0.5 + 0.5),
+                    0.35 + 0.62 * (((p as f32) * 1.3 + 1.4).sin() * 0.5 + 0.5),
+                    0.30 + 0.58 * (((p as f32) * 1.1 + 2.7).sin() * 0.5 + 0.5),
+                ]
+            } else {
+                [0.32, 0.55, 0.38]
+            };
+            set_rgba(&self.brush, ar, ag, ab, 240);
+            for (i, hf) in heights.iter().enumerate() {
+                let bh = (max_bh * hf).max(3.0 * s);
+                let x1 = ox + (i as f32) * (bar_w + bar_gap);
+                unsafe {
+                    ctx.FillRoundedRectangle(
+                        &D2D1_ROUNDED_RECT {
+                            rect: D2D_RECT_F {
+                                left: x1,
+                                top: base_y - bh,
+                                right: x1 + bar_w,
+                                bottom: base_y,
+                            },
+                            radiusX: 1.5 * s,
+                            radiusY: 1.5 * s,
+                        },
+                        &self.brush,
+                    );
+                }
+            }
+        }
+
+        // Área de texto título / artista según btn_pos (right, left, center/bottom, split)
+        let (tx_left, tx_right, tx_top, tx_mid, tx_bot) = match self.cfg.btn_pos.as_str() {
+            "left" => (
                 mute_r.right + 10.0 * s,
                 close_r.left - 4.0 * s,
-                10.0 * s,
+                9.0 * s,
                 32.0 * s,
                 h - 14.0 * s,
-            )
-        } else if self.cfg.btn_pos == "bottom" {
-            (
+            ),
+            "bottom" | "center" => (
                 14.0 * s,
                 close_r.left - 4.0 * s,
                 8.0 * s,
                 28.0 * s,
                 46.0 * s,
-            )
-        } else {
-            (
-                14.0 * s,
-                prev_r.left - 8.0 * s,
-                10.0 * s,
+            ),
+            "split" => (
+                next_r.right + 8.0 * s,
+                mute_r.left - 8.0 * s,
+                9.0 * s,
                 32.0 * s,
                 h - 14.0 * s,
-            )
+            ),
+            _ => (
+                14.0 * s + eq_w,
+                prev_r.left - 8.0 * s,
+                9.0 * s,
+                32.0 * s,
+                h - 14.0 * s,
+            ),
         };
 
         let title = if self.snap.title.trim().is_empty() {
@@ -986,7 +1159,7 @@ impl MediaCapsuleWindow {
         };
 
         let (tr, tg, tb) = parse_hex_rgb(&self.cfg.title_color);
-        set_rgba(&self.brush, tr, tg, tb, 245);
+        set_rgba(&self.brush, tr, tg, tb, 248);
         let t_u16: Vec<u16> = title.encode_utf16().collect();
         unsafe {
             ctx.DrawText(
@@ -995,7 +1168,7 @@ impl MediaCapsuleWindow {
                 &D2D_RECT_F {
                     left: tx_left,
                     top: tx_top,
-                    right: tx_right.max(tx_left + 20.0),
+                    right: tx_right.max(tx_left + 20.0 * d),
                     bottom: tx_mid,
                 },
                 &self.brush,
@@ -1004,7 +1177,8 @@ impl MediaCapsuleWindow {
             );
         }
 
-        set_rgba(&self.brush, 148, 163, 184, 215);
+        let (sr, sg, sb) = parse_hex_rgb(&self.cfg.artist_color);
+        set_rgba(&self.brush, sr, sg, sb, 220);
         let s_u16: Vec<u16> = sub.encode_utf16().collect();
         unsafe {
             ctx.DrawText(
@@ -1012,9 +1186,9 @@ impl MediaCapsuleWindow {
                 &self.sub_fmt,
                 &D2D_RECT_F {
                     left: tx_left,
-                    top: tx_mid - 2.0,
-                    right: tx_right.max(tx_left + 20.0),
-                    bottom: tx_bot.max(tx_mid + 12.0),
+                    top: tx_mid - 2.0 * d,
+                    right: tx_right.max(tx_left + 20.0 * d),
+                    bottom: tx_bot.max(tx_mid + 12.0 * d),
                 },
                 &self.brush,
                 D2D1_DRAW_TEXT_OPTIONS_CLIP,
@@ -1022,90 +1196,91 @@ impl MediaCapsuleWindow {
             );
         }
 
-        // Botones multimedia
-        let buttons = [
-            (CapsuleHit::Prev, prev_r, "⏮"),
-            (
-                CapsuleHit::PlayPause,
-                play_r,
-                if self.snap.playing { "⏸" } else { "▶" },
-            ),
-            (CapsuleHit::Next, next_r, "⏭"),
-            (
-                CapsuleHit::Mute,
-                mute_r,
-                if self.snap.muted { "🔇" } else { "🔊" },
-            ),
-        ];
-        for (hit, rect, glyph) in buttons {
+        // 6 estilos de botón con iconos 100% vectoriales Direct2D
+        for (hit, rect) in [
+            (CapsuleHit::Prev, prev_r),
+            (CapsuleHit::PlayPause, play_r),
+            (CapsuleHit::Next, next_r),
+            (CapsuleHit::Mute, mute_r),
+        ] {
             let hov = self.hovered == Some(hit);
             let is_play = hit == CapsuleHit::PlayPause;
-            if self.cfg.btn_style != "minimal" || hov || is_play {
-                let rad = if self.cfg.btn_style == "pill" || is_play {
-                    (rect.right - rect.left) * 0.5
-                } else {
-                    8.0 * s
-                };
-                let rr = D2D1_ROUNDED_RECT {
-                    rect,
-                    radiusX: rad,
-                    radiusY: rad,
-                };
-                if is_play {
-                    set_rgba(&self.brush, 59, 130, 246, if hov { 225 } else { 185 });
-                } else {
-                    set_rgba(&self.brush, 255, 255, 255, if hov { 45 } else { 20 });
-                }
-                unsafe {
-                    ctx.FillRoundedRectangle(&rr, &self.brush);
-                }
-            }
-            set_rgba(&self.brush, 248, 250, 252, 245);
-            let g_u16: Vec<u16> = glyph.encode_utf16().collect();
-            unsafe {
-                ctx.DrawText(
-                    &g_u16,
-                    &self.icon_fmt,
-                    &rect,
-                    &self.brush,
-                    D2D1_DRAW_TEXT_OPTIONS_CLIP,
-                    DWRITE_MEASURING_MODE_NATURAL,
-                );
-            }
+            draw_styled_media_btn_bg(
+                ctx,
+                &self.brush,
+                &self.stroke,
+                rect,
+                &self.cfg.btn_style,
+                (ar, ag, ab),
+                is_play,
+                hov,
+                d,
+            );
+            draw_vector_media_icon(
+                ctx,
+                &self.brush,
+                &self.stroke,
+                hit,
+                rect,
+                self.snap.playing,
+                self.snap.muted,
+                d,
+            );
         }
 
-        // Botón cerrar ×
+        // Botón cerrar vectorial ×
         if self.hovered == Some(CapsuleHit::Close) {
             set_rgba(&self.brush, 255, 255, 255, 36);
             unsafe {
                 ctx.FillRoundedRectangle(
                     &D2D1_ROUNDED_RECT {
                         rect: close_r,
-                        radiusX: 9.0 * s,
-                        radiusY: 9.0 * s,
+                        radiusX: (close_r.right - close_r.left) * 0.5,
+                        radiusY: (close_r.bottom - close_r.top) * 0.5,
                     },
                     &self.brush,
                 );
             }
         }
-        set_rgba(&self.brush, 203, 213, 225, 210);
-        let close_u16: Vec<u16> = "×".encode_utf16().collect();
+        let ccx = (close_r.left + close_r.right) * 0.5;
+        let ccy = (close_r.top + close_r.bottom) * 0.5;
+        let cr = 3.5 * d;
+        set_rgba(&self.brush, 203, 213, 225, 225);
         unsafe {
-            ctx.DrawText(
-                &close_u16,
-                &self.icon_fmt,
-                &close_r,
+            ctx.DrawLine(
+                Vector2 {
+                    x: ccx - cr,
+                    y: ccy - cr,
+                },
+                Vector2 {
+                    x: ccx + cr,
+                    y: ccy + cr,
+                },
                 &self.brush,
-                D2D1_DRAW_TEXT_OPTIONS_CLIP,
-                DWRITE_MEASURING_MODE_NATURAL,
+                1.5 * d,
+                Some(&self.stroke),
+            );
+            ctx.DrawLine(
+                Vector2 {
+                    x: ccx + cr,
+                    y: ccy - cr,
+                },
+                Vector2 {
+                    x: ccx - cr,
+                    y: ccy + cr,
+                },
+                &self.brush,
+                1.5 * d,
+                Some(&self.stroke),
             );
         }
 
-        // Barra de progreso / seek
+        // Barra de progreso / seek con color accent
+        let track_r = 2.5 * d;
         let track = D2D1_ROUNDED_RECT {
             rect: seek_r,
-            radiusX: 2.5,
-            radiusY: 2.5,
+            radiusX: track_r,
+            radiusY: track_r,
         };
         set_rgba(&self.brush, 255, 255, 255, 30);
         unsafe {
@@ -1125,20 +1300,385 @@ impl MediaCapsuleWindow {
                     right: seek_r.left + fill_w,
                     bottom: seek_r.bottom,
                 },
-                radiusX: 2.5,
-                radiusY: 2.5,
+                radiusX: track_r,
+                radiusY: track_r,
             };
-            set_rgba(&self.brush, 96, 165, 250, 230);
+            set_rgba(&self.brush, ar, ag, ab, 238);
             unsafe {
                 ctx.FillRoundedRectangle(&fill, &self.brush);
             }
         }
 
-        // Mantener unused alignment constant lint-free
-        let _ = DWRITE_TEXT_ALIGNMENT_TRAILING;
-        let _ = DWRITE_TEXT_ALIGNMENT_CENTER;
         let _ = self.surface.end_draw_and_present()?;
         Ok(())
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_styled_media_btn_bg(
+    ctx: &ID2D1DeviceContext,
+    brush: &ID2D1SolidColorBrush,
+    stroke: &ID2D1StrokeStyle,
+    rect: D2D_RECT_F,
+    style: &str,
+    accent: (u8, u8, u8),
+    is_play: bool,
+    hov: bool,
+    dpi: f32,
+) {
+    let bw = rect.right - rect.left;
+    let rad = match style {
+        "cuadrado" | "square" => 6.0 * dpi,
+        _ => bw * 0.5,
+    };
+    let rr = D2D1_ROUNDED_RECT {
+        rect,
+        radiusX: rad,
+        radiusY: rad,
+    };
+    let (ar, ag, ab) = accent;
+    match style {
+        "outline" => {
+            if hov {
+                set_rgba(brush, ar, ag, ab, 45);
+                unsafe {
+                    ctx.FillRoundedRectangle(&rr, brush);
+                }
+            }
+            if is_play {
+                set_rgba(brush, ar, ag, ab, 235);
+            } else {
+                set_rgba(brush, 255, 255, 255, if hov { 180 } else { 95 });
+            }
+            unsafe {
+                ctx.DrawRoundedRectangle(&rr, brush, 1.4 * dpi, Some(stroke));
+            }
+        }
+        "vidrio" | "glass" => {
+            if is_play {
+                set_rgba(brush, ar, ag, ab, if hov { 155 } else { 115 });
+            } else {
+                set_rgba(brush, 255, 255, 255, if hov { 52 } else { 26 });
+            }
+            unsafe {
+                ctx.FillRoundedRectangle(&rr, brush);
+            }
+            set_rgba(brush, 255, 255, 255, 90);
+            unsafe {
+                ctx.DrawRoundedRectangle(&rr, brush, 1.0 * dpi, None);
+            }
+        }
+        "neon" => {
+            if is_play || hov {
+                set_rgba(brush, ar, ag, ab, 55);
+                unsafe {
+                    ctx.FillRoundedRectangle(&rr, brush);
+                }
+                set_rgba(brush, ar, ag, ab, 235);
+                unsafe {
+                    ctx.DrawRoundedRectangle(&rr, brush, 1.8 * dpi, Some(stroke));
+                }
+            } else {
+                set_rgba(brush, ar, ag, ab, 110);
+                unsafe {
+                    ctx.DrawRoundedRectangle(&rr, brush, 1.1 * dpi, Some(stroke));
+                }
+            }
+        }
+        "minimal" => {
+            if hov || is_play {
+                set_rgba(
+                    brush,
+                    if is_play { ar } else { 255 },
+                    if is_play { ag } else { 255 },
+                    if is_play { ab } else { 255 },
+                    if is_play { 165 } else { 32 },
+                );
+                unsafe {
+                    ctx.FillRoundedRectangle(&rr, brush);
+                }
+            }
+        }
+        _ => {
+            // "clasico", "cuadrado" y fallback
+            if is_play {
+                set_rgba(brush, ar, ag, ab, if hov { 238 } else { 205 });
+            } else {
+                set_rgba(brush, 255, 255, 255, if hov { 48 } else { 22 });
+            }
+            unsafe {
+                ctx.FillRoundedRectangle(&rr, brush);
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_vector_media_icon(
+    ctx: &ID2D1DeviceContext,
+    brush: &ID2D1SolidColorBrush,
+    stroke: &ID2D1StrokeStyle,
+    hit: CapsuleHit,
+    rect: D2D_RECT_F,
+    playing: bool,
+    muted: bool,
+    dpi: f32,
+) {
+    let cx = (rect.left + rect.right) * 0.5;
+    let cy = (rect.top + rect.bottom) * 0.5;
+    let r = ((rect.right - rect.left).min(rect.bottom - rect.top) * 0.24).max(3.5 * dpi);
+    let sw = (1.9 * dpi).max(1.4);
+    set_rgba(brush, 248, 250, 252, 248);
+
+    match hit {
+        CapsuleHit::PlayPause => {
+            if playing {
+                let bw = (r * 0.42).max(2.0 * dpi);
+                let bh = r * 1.85;
+                let gap = r * 0.36;
+                unsafe {
+                    ctx.FillRoundedRectangle(
+                        &D2D1_ROUNDED_RECT {
+                            rect: D2D_RECT_F {
+                                left: cx - gap - bw,
+                                top: cy - bh * 0.5,
+                                right: cx - gap,
+                                bottom: cy + bh * 0.5,
+                            },
+                            radiusX: 1.0 * dpi,
+                            radiusY: 1.0 * dpi,
+                        },
+                        brush,
+                    );
+                    ctx.FillRoundedRectangle(
+                        &D2D1_ROUNDED_RECT {
+                            rect: D2D_RECT_F {
+                                left: cx + gap,
+                                top: cy - bh * 0.5,
+                                right: cx + gap + bw,
+                                bottom: cy + bh * 0.5,
+                            },
+                            radiusX: 1.0 * dpi,
+                            radiusY: 1.0 * dpi,
+                        },
+                        brush,
+                    );
+                }
+            } else {
+                // Triángulo Play sólido por líneas horizontales + contorno nítido
+                let x0 = cx - r * 0.65;
+                let x1 = cx + r * 0.95;
+                let y0 = cy - r * 0.95;
+                let y1 = cy + r * 0.95;
+                let steps = ((y1 - y0).ceil() as i32).clamp(4, 32);
+                for i in 0..=steps {
+                    let t = (i as f32) / (steps as f32);
+                    let y = y0 + (y1 - y0) * t;
+                    let w_frac = 1.0 - (2.0 * t - 1.0).abs();
+                    unsafe {
+                        ctx.DrawLine(
+                            Vector2 { x: x0, y },
+                            Vector2 {
+                                x: x0 + (x1 - x0) * w_frac,
+                                y,
+                            },
+                            brush,
+                            1.2,
+                            None,
+                        );
+                    }
+                }
+            }
+        }
+        CapsuleHit::Prev => {
+            let bx = cx - r * 0.85;
+            unsafe {
+                ctx.DrawLine(
+                    Vector2 {
+                        x: bx,
+                        y: cy - r * 0.85,
+                    },
+                    Vector2 {
+                        x: bx,
+                        y: cy + r * 0.85,
+                    },
+                    brush,
+                    sw,
+                    Some(stroke),
+                );
+                // Flecha apuntando izquierda
+                ctx.DrawLine(
+                    Vector2 {
+                        x: cx + r * 0.75,
+                        y: cy - r * 0.78,
+                    },
+                    Vector2 {
+                        x: bx + r * 0.35,
+                        y: cy,
+                    },
+                    brush,
+                    sw,
+                    Some(stroke),
+                );
+                ctx.DrawLine(
+                    Vector2 {
+                        x: bx + r * 0.35,
+                        y: cy,
+                    },
+                    Vector2 {
+                        x: cx + r * 0.75,
+                        y: cy + r * 0.78,
+                    },
+                    brush,
+                    sw,
+                    Some(stroke),
+                );
+            }
+        }
+        CapsuleHit::Next => {
+            let bx = cx + r * 0.85;
+            unsafe {
+                ctx.DrawLine(
+                    Vector2 {
+                        x: bx,
+                        y: cy - r * 0.85,
+                    },
+                    Vector2 {
+                        x: bx,
+                        y: cy + r * 0.85,
+                    },
+                    brush,
+                    sw,
+                    Some(stroke),
+                );
+                // Flecha apuntando derecha
+                ctx.DrawLine(
+                    Vector2 {
+                        x: cx - r * 0.75,
+                        y: cy - r * 0.78,
+                    },
+                    Vector2 {
+                        x: bx - r * 0.35,
+                        y: cy,
+                    },
+                    brush,
+                    sw,
+                    Some(stroke),
+                );
+                ctx.DrawLine(
+                    Vector2 {
+                        x: bx - r * 0.35,
+                        y: cy,
+                    },
+                    Vector2 {
+                        x: cx - r * 0.75,
+                        y: cy + r * 0.78,
+                    },
+                    brush,
+                    sw,
+                    Some(stroke),
+                );
+            }
+        }
+        CapsuleHit::Mute => {
+            // Altavoz vectorial + ondas o X si está silenciado
+            let box_r = D2D_RECT_F {
+                left: cx - r * 0.95,
+                top: cy - r * 0.42,
+                right: cx - r * 0.25,
+                bottom: cy + r * 0.42,
+            };
+            unsafe {
+                ctx.FillRectangle(&box_r, brush);
+                ctx.DrawLine(
+                    Vector2 {
+                        x: box_r.right,
+                        y: box_r.top,
+                    },
+                    Vector2 {
+                        x: cx + r * 0.15,
+                        y: cy - r * 0.85,
+                    },
+                    brush,
+                    sw,
+                    Some(stroke),
+                );
+                ctx.DrawLine(
+                    Vector2 {
+                        x: cx + r * 0.15,
+                        y: cy - r * 0.85,
+                    },
+                    Vector2 {
+                        x: cx + r * 0.15,
+                        y: cy + r * 0.85,
+                    },
+                    brush,
+                    sw,
+                    Some(stroke),
+                );
+                ctx.DrawLine(
+                    Vector2 {
+                        x: box_r.right,
+                        y: box_r.bottom,
+                    },
+                    Vector2 {
+                        x: cx + r * 0.15,
+                        y: cy + r * 0.85,
+                    },
+                    brush,
+                    sw,
+                    Some(stroke),
+                );
+            }
+            if muted {
+                set_rgba(brush, 248, 113, 113, 245);
+                unsafe {
+                    ctx.DrawLine(
+                        Vector2 {
+                            x: cx + r * 0.45,
+                            y: cy - r * 0.45,
+                        },
+                        Vector2 {
+                            x: cx + r * 1.05,
+                            y: cy + r * 0.45,
+                        },
+                        brush,
+                        sw,
+                        Some(stroke),
+                    );
+                    ctx.DrawLine(
+                        Vector2 {
+                            x: cx + r * 1.05,
+                            y: cy - r * 0.45,
+                        },
+                        Vector2 {
+                            x: cx + r * 0.45,
+                            y: cy + r * 0.45,
+                        },
+                        brush,
+                        sw,
+                        Some(stroke),
+                    );
+                }
+            } else {
+                unsafe {
+                    ctx.DrawEllipse(
+                        &D2D1_ELLIPSE {
+                            point: Vector2 {
+                                x: cx + r * 0.65,
+                                y: cy,
+                            },
+                            radiusX: r * 0.25,
+                            radiusY: r * 0.48,
+                        },
+                        brush,
+                        1.4 * dpi,
+                        None,
+                    );
+                }
+            }
+        }
+        _ => {}
     }
 }
 
@@ -1189,6 +1729,13 @@ unsafe extern "system" fn media_wndproc(
         WM_PAINT => {
             let _ = unsafe { ValidateRect(Some(hwnd), None) };
             let _ = st.render();
+            windows::Win32::Foundation::LRESULT(0)
+        }
+        WM_TIMER => {
+            if wparam.0 == TIMER_EQ_ID {
+                st.eq_phase = st.eq_phase.wrapping_add(1);
+                let _ = st.render();
+            }
             windows::Win32::Foundation::LRESULT(0)
         }
         WM_MOUSEMOVE => {

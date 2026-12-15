@@ -219,13 +219,17 @@ impl SettingsServer {
         Ok(())
     }
 
-    fn notify_hwnd_msg(&self, msg: u32) {
+    fn notify_hwnd_msg_wparam(&self, msg: u32, wp: usize) {
         if self.notify_hwnd != 0 {
             let hwnd = HWND(self.notify_hwnd as *mut c_void);
             unsafe {
-                let _ = PostMessageW(Some(hwnd), msg, WPARAM(0), LPARAM(0));
+                let _ = PostMessageW(Some(hwnd), msg, WPARAM(wp), LPARAM(0));
             }
         }
+    }
+
+    fn notify_hwnd_msg(&self, msg: u32) {
+        self.notify_hwnd_msg_wparam(msg, 0);
     }
 
     fn notify_dock_reload(&self) {
@@ -1590,7 +1594,17 @@ fn handle_post(
             srv.notify_hwnd_msg(WM_APP_PREVIEW_EFFECT);
             send_json(stream, 200, &json!({"status": "ok"}))
         }
-        "/api/preview_side_panel_zone" => send_json(stream, 200, &json!({"status": "ok"})),
+        "/api/preview_side_panel_zone" => {
+            let side_str = payload
+                .get("side")
+                .and_then(|v| v.as_str())
+                .unwrap_or("left")
+                .trim()
+                .to_ascii_lowercase();
+            let wp = if side_str == "right" { 1 } else { 0 };
+            srv.notify_hwnd_msg_wparam(crate::side_panels::WM_APP_PREVIEW_SIDE_PANEL_ZONE, wp);
+            send_json(stream, 200, &json!({"status": "ok"}))
+        }
         "/api/todo/ingest" => send_json(stream, 200, &json!({"added": 0})),
         "/api/todo/add" => {
             let text = payload
