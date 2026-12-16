@@ -1,6 +1,7 @@
 use crate::effects::set_rgba;
 use crate::gfx::{parse_hex_rgb, GfxContext, WindowSurface};
 use std::ffi::c_void;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Instant;
 use windows::core::{w, PCWSTR};
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
@@ -30,6 +31,26 @@ use windows_numerics::Vector2;
 
 const MENU_CLASS: PCWSTR = w!("AliothCustomMenuWnd");
 const TIMER_MENU_POLL_ID: usize = 71;
+static MENU_ACTIVE_COUNT: AtomicUsize = AtomicUsize::new(0);
+
+pub fn is_menu_active() -> bool {
+    MENU_ACTIVE_COUNT.load(Ordering::Relaxed) > 0
+}
+
+struct MenuActiveGuard;
+
+impl MenuActiveGuard {
+    fn new() -> Self {
+        MENU_ACTIVE_COUNT.fetch_add(1, Ordering::Relaxed);
+        Self
+    }
+}
+
+impl Drop for MenuActiveGuard {
+    fn drop(&mut self) {
+        MENU_ACTIVE_COUNT.fetch_sub(1, Ordering::Relaxed);
+    }
+}
 
 #[derive(Clone)]
 pub enum MenuEntry {
@@ -72,6 +93,23 @@ impl MenuEntry {
             accent: false,
             disabled: false,
             swatch: None,
+        }
+    }
+
+    pub fn checked_swatch(
+        id: usize,
+        label: impl Into<String>,
+        checked: bool,
+        swatch: Option<&str>,
+    ) -> Self {
+        Self::Action {
+            id,
+            label: label.into(),
+            checked,
+            danger: false,
+            accent: false,
+            disabled: false,
+            swatch: swatch.filter(|s| !s.trim().is_empty()).map(str::to_string),
         }
     }
 
@@ -684,6 +722,7 @@ pub fn show_context_menu(
     if entries.is_empty() {
         return None;
     }
+    let _menu_guard = MenuActiveGuard::new();
     let dpi = unsafe { GetDpiForSystem() };
     let scale = (f32::from(dpi as u16) / 96.0).max(1.0);
     // Mantiene la transparencia elegante estilo CustomMenu aunque la dockbar esté muy opaca o muy tenue.

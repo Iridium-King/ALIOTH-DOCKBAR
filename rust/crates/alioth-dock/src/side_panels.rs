@@ -1,10 +1,12 @@
 use crate::desktop_widgets::{
-    draw_widget_card, handle_notes_typing, handle_todo_typing, handle_todo_wheel,
-    handle_widget_click, handle_widget_right_click, widget_natural_size, SharedWidgetRuntime,
-    WidgetClickOutcome,
+    commit_all_inline_edits, draw_widget_card, handle_notes_typing, handle_todo_typing,
+    handle_todo_wheel, handle_widget_click, handle_widget_lbuttonup, handle_widget_mousemove,
+    handle_widget_right_click, sync_todo_tooltip, widget_natural_size, SharedWidgetRuntime,
+    WidgetClickOutcome, WidgetMoveOutcome,
 };
 use crate::effects::set_rgba;
 use crate::gfx::{parse_hex_rgb, GfxContext, WindowSurface};
+use crate::menu::is_menu_active;
 use crate::settings_server::{self, WM_APP_RELOAD_CONFIG};
 use crate::surface::{
     paint_surface_d2d, set_native_blur_box, surface_style_spec, system_dpi_scale,
@@ -31,16 +33,18 @@ use windows::Win32::Graphics::Gdi::{
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    ReleaseCapture, SetCapture, SetFocus, TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT,
+    GetAsyncKeyState, ReleaseCapture, SetCapture, SetFocus, TrackMouseEvent, TME_LEAVE,
+    TRACKMOUSEEVENT,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, GetCursorPos, GetWindowLongPtrW, KillTimer,
-    LoadCursorW, PostMessageW, RegisterClassExW, SetCursor, SetForegroundWindow, SetTimer,
-    SetWindowLongPtrW, SetWindowPos, ShowWindow, CS_HREDRAW, CS_VREDRAW, GWLP_USERDATA, HICON,
-    IDC_ARROW, IDC_HAND, IDC_SIZEWE, SWP_NOACTIVATE, SWP_NOSIZE, SW_SHOWNOACTIVATE, WM_APP,
-    WM_CAPTURECHANGED, WM_CHAR, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE,
-    WM_MOUSEWHEEL, WM_PAINT, WM_RBUTTONUP, WM_SETCURSOR, WM_TIMER, WNDCLASSEXW, WS_EX_NOACTIVATE,
-    WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+    CreateWindowExW, DefWindowProcW, DestroyWindow, GetCursorPos, GetForegroundWindow,
+    GetWindowLongPtrW, KillTimer, LoadCursorW, PostMessageW, RegisterClassExW, SetCursor,
+    SetForegroundWindow, SetTimer, SetWindowLongPtrW, SetWindowPos, ShowWindow, CS_HREDRAW,
+    CS_VREDRAW, GWLP_USERDATA, HICON, IDC_ARROW, IDC_HAND, IDC_SIZENS, IDC_SIZEWE, SWP_NOACTIVATE,
+    SWP_NOSIZE, SW_HIDE, SW_SHOWNOACTIVATE, WM_ACTIVATE, WM_APP, WM_CAPTURECHANGED, WM_CHAR,
+    WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_PAINT, WM_RBUTTONUP,
+    WM_SETCURSOR, WM_TIMER, WNDCLASSEXW, WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP,
+    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
 };
 use windows_numerics::Vector2;
 
@@ -456,7 +460,7 @@ impl SidePanelsController {
         if should_open {
             let p_bounds = compute_panel_bounds(sp_cfg, side, y_offset);
             if let Some(drw) = drawer_slot.as_mut() {
-                drw.sync_props(gfx, cfg, sp_cfg.clone(), p_bounds, edge_bounds, log);
+                drw.sync_props(gfx, cfg, sp_cfg.clone(), p_bounds, log);
             } else {
                 match SidePanelDrawer::create(
                     gfx,
@@ -467,13 +471,15 @@ impl SidePanelsController {
                     sp_cfg.clone(),
                     runtime as *mut SharedWidgetRuntime,
                     p_bounds,
-                    edge_bounds,
                     log,
                 ) {
                     Ok(d) => *drawer_slot = Some(d),
                     Err(e) => log(&format!("[SIDEPANEL:{:?}] Error abriendo panel: {e}", side)),
                 }
             }
+        }
+        if let Some(edge) = edge_slot.as_mut() {
+            edge.set_visible(drawer_slot.is_none());
         }
     }
 
@@ -490,9 +496,13 @@ impl SidePanelsController {
         y_offset: i32,
         log: &mut dyn FnMut(&str),
     ) {
-        let (sp_cfg, drawer_slot) = match side {
-            PanelSide::Left => (&self.left_cfg, &mut self.left_drawer),
-            PanelSide::Right => (&self.right_cfg, &mut self.right_drawer),
+        let (sp_cfg, drawer_slot, edge_slot) = match side {
+            PanelSide::Left => (&self.left_cfg, &mut self.left_drawer, &mut self.left_edge),
+            PanelSide::Right => (
+                &self.right_cfg,
+                &mut self.right_drawer,
+                &mut self.right_edge,
+            ),
         };
         if !sp_cfg.enabled {
             return;
@@ -501,12 +511,17 @@ impl SidePanelsController {
             .and_then(|i| sp_cfg.tabs.get(i))
             .map(|t| t.id.clone());
         if let Some(drw) = drawer_slot.as_mut() {
+            if drw.is_closing {
+                drw.cancel_closing();
+            }
             if let Some(tid) = target_tab_id {
                 drw.switch_to_tab(&tid, log);
             }
+            if let Some(edge) = edge_slot.as_mut() {
+                edge.set_visible(false);
+            }
             return;
         }
-        let edge_bounds = compute_edge_bounds(sp_cfg, side, y_offset);
         let p_bounds = compute_panel_bounds(sp_cfg, side, y_offset);
         let mut launch_cfg = sp_cfg.clone();
         if let Some(tid) = target_tab_id {
@@ -521,10 +536,14 @@ impl SidePanelsController {
             launch_cfg,
             runtime as *mut SharedWidgetRuntime,
             p_bounds,
-            edge_bounds,
             log,
         ) {
-            Ok(d) => *drawer_slot = Some(d),
+            Ok(d) => {
+                *drawer_slot = Some(d);
+                if let Some(edge) = edge_slot.as_mut() {
+                    edge.set_visible(false);
+                }
+            }
             Err(e) => log(&format!("[SIDEPANEL:{:?}] Error abriendo panel: {e}", side)),
         }
     }
@@ -564,8 +583,18 @@ impl SidePanelsController {
 
     pub fn close_side(&mut self, side: PanelSide) {
         match side {
-            PanelSide::Left => self.left_drawer = None,
-            PanelSide::Right => self.right_drawer = None,
+            PanelSide::Left => {
+                self.left_drawer = None;
+                if let Some(edge) = self.left_edge.as_mut() {
+                    edge.set_visible(true);
+                }
+            }
+            PanelSide::Right => {
+                self.right_drawer = None;
+                if let Some(edge) = self.right_edge.as_mut() {
+                    edge.set_visible(true);
+                }
+            }
         }
     }
 }
@@ -726,6 +755,18 @@ impl EdgeTriggerWindow {
         Ok(win)
     }
 
+    fn set_visible(&mut self, vis: bool) {
+        if !vis && self.hover_armed {
+            self.hover_armed = false;
+            unsafe {
+                let _ = KillTimer(Some(self.hwnd), TIMER_EDGE_HOVER_ID);
+            }
+        }
+        unsafe {
+            let _ = ShowWindow(self.hwnd, if vis { SW_SHOWNOACTIVATE } else { SW_HIDE });
+        }
+    }
+
     fn update(&mut self, cfg: SidePanelConfig, bounds: RECT) {
         let changed = self.cfg != cfg || self.bounds != bounds;
         self.cfg = cfg;
@@ -829,7 +870,6 @@ struct SidePanelDrawer {
     active_tab_id: String,
     runtime: *mut SharedWidgetRuntime,
     bounds: RECT,
-    edge_bounds: RECT,
     surface: WindowSurface,
     brush: ID2D1SolidColorBrush,
     stroke: ID2D1StrokeStyle,
@@ -841,6 +881,9 @@ struct SidePanelDrawer {
     last_refresh_at: Instant,
     slide_started_at: Option<Instant>,
     slide_from_x: i32,
+    is_closing: bool,
+    close_started_at: Option<Instant>,
+    close_from_x: i32,
     hover: DrawerHover,
     is_resizing: bool,
     resize_start_x: i32,
@@ -852,6 +895,17 @@ struct SidePanelDrawer {
 
 impl Drop for SidePanelDrawer {
     fn drop(&mut self) {
+        if !self.runtime.is_null() {
+            let rt = unsafe { &mut *self.runtime };
+            rt.hide_todo_tooltip();
+            rt.todo_drag_task_id = None;
+            rt.todo_drag_active = false;
+            rt.todo_drag_target_slot = None;
+            rt.todo_hover_zone = None;
+            if rt.has_active_inline_edit() {
+                let _ = commit_all_inline_edits(&self.config_path, rt, self.dock_hwnd);
+            }
+        }
         if !self.hwnd.0.is_null() {
             unsafe {
                 let _ = KillTimer(Some(self.hwnd), TIMER_PANEL_WATCH_ID);
@@ -874,7 +928,6 @@ impl SidePanelDrawer {
         sp_cfg: SidePanelConfig,
         runtime: *mut SharedWidgetRuntime,
         bounds: RECT,
-        edge_bounds: RECT,
         log: &mut dyn FnMut(&str),
     ) -> Result<Box<Self>, String> {
         ensure_panel_class()?;
@@ -948,7 +1001,6 @@ impl SidePanelDrawer {
             active_tab_id,
             runtime,
             bounds,
-            edge_bounds,
             surface,
             brush,
             stroke,
@@ -964,6 +1016,9 @@ impl SidePanelDrawer {
                 None
             },
             slide_from_x: start_x,
+            is_closing: false,
+            close_started_at: None,
+            close_from_x: bounds.left,
             hover: DrawerHover::None,
             is_resizing: false,
             resize_start_x: 0,
@@ -976,7 +1031,7 @@ impl SidePanelDrawer {
         win.apply_blur();
         unsafe {
             SetWindowLongPtrW(hwnd, GWLP_USERDATA, ptr);
-            let _ = SetTimer(Some(hwnd), TIMER_PANEL_WATCH_ID, 150, None);
+            let _ = SetTimer(Some(hwnd), TIMER_PANEL_WATCH_ID, 60, None);
             if animate_slide {
                 let _ = SetTimer(Some(hwnd), TIMER_PANEL_SLIDE_ID, 16, None);
             }
@@ -1098,7 +1153,6 @@ impl SidePanelDrawer {
         cfg: &Config,
         sp_cfg: SidePanelConfig,
         bounds: RECT,
-        edge_bounds: RECT,
         log: &mut dyn FnMut(&str),
     ) {
         self.cfg = cfg.clone();
@@ -1106,7 +1160,6 @@ impl SidePanelDrawer {
             self.active_tab_id = sp_cfg.active_tab.clone();
         }
         self.sp_cfg = sp_cfg;
-        self.edge_bounds = edge_bounds;
         if self.is_resizing {
             self.render(log);
             return;
@@ -1496,6 +1549,49 @@ impl SidePanelDrawer {
         let _ = self.surface.end_draw_and_present();
     }
 
+    fn start_closing(&mut self) {
+        if self.is_closing {
+            return;
+        }
+        if !self.runtime.is_null() {
+            let rt = unsafe { &mut *self.runtime };
+            rt.hide_todo_tooltip();
+            rt.todo_drag_task_id = None;
+            rt.todo_drag_active = false;
+            rt.todo_drag_target_slot = None;
+            if rt.has_active_inline_edit() {
+                let _ = commit_all_inline_edits(&self.config_path, rt, self.dock_hwnd);
+            }
+        }
+        if self.bounds.top >= 1400 {
+            self.request_close();
+            return;
+        }
+        self.is_closing = true;
+        self.slide_started_at = None;
+        self.close_started_at = Some(Instant::now());
+        self.close_from_x = self.bounds.left;
+        unsafe {
+            let _ = SetTimer(Some(self.hwnd), TIMER_PANEL_SLIDE_ID, 16, None);
+        }
+    }
+
+    fn cancel_closing(&mut self) {
+        if !self.is_closing {
+            return;
+        }
+        self.is_closing = false;
+        self.close_started_at = None;
+        let mut wr = RECT::default();
+        let _ =
+            unsafe { windows::Win32::UI::WindowsAndMessaging::GetWindowRect(self.hwnd, &mut wr) };
+        self.slide_from_x = wr.left;
+        self.slide_started_at = Some(Instant::now());
+        unsafe {
+            let _ = SetTimer(Some(self.hwnd), TIMER_PANEL_SLIDE_ID, 16, None);
+        }
+    }
+
     fn request_close(&self) {
         if !self.dock_hwnd.0.is_null() {
             unsafe {
@@ -1690,8 +1786,8 @@ fn pt_in_f(x: f32, y: f32, r: D2D_RECT_F) -> bool {
     x >= r.left && x <= r.right && y >= r.top && y <= r.bottom
 }
 
-fn pt_in_rect_i(pt: POINT, r: RECT) -> bool {
-    pt.x >= r.left && pt.x <= r.right && pt.y >= r.top && pt.y <= r.bottom
+fn pt_in_rect_margin(pt: POINT, r: RECT, m: i32) -> bool {
+    pt.x >= r.left - m && pt.x <= r.right + m && pt.y >= r.top - m && pt.y <= r.bottom + m
 }
 
 fn ensure_edge_class() -> Result<(), String> {
@@ -1835,8 +1931,40 @@ unsafe extern "system" fn panel_wndproc(
         }
         WM_TIMER => {
             if wparam.0 == TIMER_PANEL_SLIDE_ID {
+                if st.is_closing {
+                    if let Some(t0) = st.close_started_at {
+                        let frac = (t0.elapsed().as_secs_f32() / 0.115).clamp(0.0, 1.0);
+                        let ease = frac * frac;
+                        let w = (st.bounds.right - st.bounds.left).max(220);
+                        let target_x = match st.side {
+                            PanelSide::Left => st.bounds.left - w - 12,
+                            PanelSide::Right => st.bounds.right + 12,
+                        };
+                        let cur_x = st.close_from_x
+                            + (((target_x - st.close_from_x) as f32) * ease).round() as i32;
+                        unsafe {
+                            let _ = SetWindowPos(
+                                hwnd,
+                                None,
+                                cur_x,
+                                st.bounds.top,
+                                0,
+                                0,
+                                SWP_NOSIZE | SWP_NOACTIVATE,
+                            );
+                        }
+                        if frac >= 1.0 {
+                            st.close_started_at = None;
+                            unsafe {
+                                let _ = KillTimer(Some(hwnd), TIMER_PANEL_SLIDE_ID);
+                            }
+                            st.request_close();
+                        }
+                    }
+                    return windows::Win32::Foundation::LRESULT(0);
+                }
                 if let Some(t0) = st.slide_started_at {
-                    let frac = (t0.elapsed().as_secs_f32() / 0.16).clamp(0.0, 1.0);
+                    let frac = (t0.elapsed().as_secs_f32() / 0.14).clamp(0.0, 1.0);
                     let ease = 1.0 - (1.0 - frac).powi(3);
                     let cur_x = st.slide_from_x
                         + (((st.bounds.left - st.slide_from_x) as f32) * ease).round() as i32;
@@ -1862,8 +1990,72 @@ unsafe extern "system" fn panel_wndproc(
             }
             if wparam.0 == TIMER_PANEL_WATCH_ID {
                 let mut need_repaint = false;
-                let rt = unsafe { &*st.runtime };
+                let rt = unsafe { &mut *st.runtime };
+                let lmb_down = (unsafe { GetAsyncKeyState(0x01) } as u16 & 0x8000) != 0;
+
+                // Autoliberar estados de arrastre/scroll/resize si LMB ya no está presionado
+                if !lmb_down {
+                    if st.is_scrolling {
+                        st.is_scrolling = false;
+                        unsafe {
+                            let _ = ReleaseCapture();
+                        }
+                        need_repaint = true;
+                    }
+                    if st.is_resizing {
+                        st.is_resizing = false;
+                        unsafe {
+                            let _ = ReleaseCapture();
+                        }
+                        let final_w = (st.bounds.right - st.bounds.left).max(220) as f32;
+                        let logical_w = (final_w / st.dpi).round().clamp(220.0, 640.0) as i32;
+                        st.sp_cfg.panel_width = logical_w;
+                        let sk = st.side.key();
+                        if Config::mutate_file(&st.config_path, |root| {
+                            root["side_panels"][sk]["panel_width"] = json!(logical_w);
+                            Ok(())
+                        })
+                        .is_ok()
+                            && !st.dock_hwnd.0.is_null()
+                        {
+                            unsafe {
+                                let _ = PostMessageW(
+                                    Some(st.dock_hwnd),
+                                    WM_APP_RELOAD_CONFIG,
+                                    WPARAM(0),
+                                    LPARAM(0),
+                                );
+                            }
+                        }
+                        need_repaint = true;
+                    }
+                    if rt.todo_drag_task_id.is_some() {
+                        rt.todo_drag_task_id = None;
+                        rt.todo_drag_active = false;
+                        rt.todo_drag_target_slot = None;
+                        unsafe {
+                            let _ = ReleaseCapture();
+                        }
+                        need_repaint = true;
+                    }
+                }
+
+                let menu_open = is_menu_active();
+                if rt.has_active_inline_edit() && !menu_open {
+                    let fg = unsafe { GetForegroundWindow() };
+                    if !fg.0.is_null() && fg != hwnd {
+                        rt.hide_todo_tooltip();
+                        if !commit_all_inline_edits(&st.config_path, rt, st.dock_hwnd) {
+                            need_repaint = true;
+                        }
+                    }
+                }
+
                 let active_widgets = st.sp_cfg.active_widgets(&st.active_tab_id);
+                if active_widgets.iter().any(|w| w == "todo_list") {
+                    unsafe { sync_todo_tooltip(&*st.gfx, &st.cfg, rt) };
+                }
+
                 if active_widgets.iter().any(|w| w == "stopwatch") && rt.sw_running {
                     need_repaint = true;
                 } else if st.last_refresh_at.elapsed() >= Duration::from_secs(2) {
@@ -1880,22 +2072,32 @@ unsafe extern "system" fn panel_wndproc(
                 if need_repaint {
                     st.render(&mut noop);
                 }
+
                 let is_busy = st.is_resizing
                     || st.is_scrolling
-                    || rt.todo_input_active
-                    || rt.todo_edit_task_id.is_some()
-                    || rt.note_edit_id.is_some();
-                if !st.sp_cfg.pinned_open && !is_busy {
+                    || menu_open
+                    || rt.has_active_inline_edit()
+                    || rt.todo_drag_active;
+                if !st.sp_cfg.pinned_open {
                     let mut pt = POINT::default();
                     let _ = unsafe { GetCursorPos(&mut pt) };
-                    let inside = pt_in_rect_i(pt, st.bounds) || pt_in_rect_i(pt, st.edge_bounds);
-                    if inside {
+                    let in_drawer = pt_in_rect_margin(pt, st.bounds, 4);
+                    if in_drawer {
                         st.outside_since = None;
-                    } else {
-                        let since = st.outside_since.get_or_insert_with(Instant::now);
-                        if since.elapsed() >= Duration::from_millis(420) {
-                            st.request_close();
+                        if st.is_closing && !menu_open {
+                            st.cancel_closing();
                         }
+                    } else if !st.is_closing && !is_busy {
+                        if lmb_down && st.slide_started_at.is_none() {
+                            st.start_closing();
+                        } else {
+                            let since = st.outside_since.get_or_insert_with(Instant::now);
+                            if since.elapsed() >= Duration::from_millis(180) {
+                                st.start_closing();
+                            }
+                        }
+                    } else if is_busy {
+                        st.outside_since = None;
                     }
                 } else {
                     st.outside_since = None;
@@ -1904,9 +2106,14 @@ unsafe extern "system" fn panel_wndproc(
             windows::Win32::Foundation::LRESULT(0)
         }
         WM_SETCURSOR => {
+            let rt = unsafe { &*st.runtime };
             let cid = if st.is_resizing || st.hover == DrawerHover::Resize {
                 IDC_SIZEWE
             } else if st.is_scrolling || st.hover != DrawerHover::None {
+                IDC_HAND
+            } else if rt.todo_drag_active {
+                IDC_SIZENS
+            } else if rt.todo_hover_zone.is_some() {
                 IDC_HAND
             } else {
                 IDC_ARROW
@@ -1985,20 +2192,108 @@ unsafe extern "system" fn panel_wndproc(
             let x = (lparam.0 & 0xFFFF) as i16 as f32;
             let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as f32;
             let hov = st.compute_hover(x, y);
+            let mut dirty = false;
             if hov != st.hover {
                 st.hover = hov;
+                dirty = true;
+            }
+            let rt = unsafe { &mut *st.runtime };
+            let (stacked, _) = st.stacked_widget_rects();
+            let todo_rect = stacked
+                .iter()
+                .find(|(wid, _)| wid == "todo_list")
+                .map(|(_, r)| *r);
+            if let Some(tr) = todo_rect {
+                if rt.todo_drag_task_id.is_some() || pt_in_f(x, y, tr) {
+                    let mut cur = POINT::default();
+                    let _ = unsafe { GetCursorPos(&mut cur) };
+                    let mv = handle_widget_mousemove(
+                        &st.cfg,
+                        "todo_list",
+                        tr,
+                        x,
+                        y,
+                        cur,
+                        (
+                            st.bounds.left,
+                            st.bounds.top,
+                            st.bounds.right,
+                            st.bounds.bottom,
+                        ),
+                        rt,
+                    );
+                    if mv == WidgetMoveOutcome::Repaint {
+                        dirty = true;
+                    }
+                } else {
+                    if rt.todo_hover_zone.take().is_some() {
+                        dirty = true;
+                    }
+                    rt.hide_todo_tooltip();
+                }
+            }
+            if dirty {
                 st.render(&mut noop);
             }
             windows::Win32::Foundation::LRESULT(0)
         }
         WM_MOUSELEAVE => {
+            let mut dirty = false;
             if !st.is_resizing && !st.is_scrolling && st.hover != DrawerHover::None {
                 st.hover = DrawerHover::None;
+                dirty = true;
+            }
+            let rt = unsafe { &mut *st.runtime };
+            if rt.todo_hover_zone.take().is_some() {
+                dirty = true;
+            }
+            rt.hide_todo_tooltip();
+            if dirty {
                 st.render(&mut noop);
             }
             windows::Win32::Foundation::LRESULT(0)
         }
         WM_LBUTTONUP | WM_CAPTURECHANGED => {
+            let rt = unsafe { &mut *st.runtime };
+            if rt.todo_drag_task_id.is_some() {
+                unsafe {
+                    let _ = ReleaseCapture();
+                }
+                if msg == WM_LBUTTONUP {
+                    let (stacked, _) = st.stacked_widget_rects();
+                    if let Some((_, tr)) = stacked.iter().find(|(wid, _)| wid == "todo_list") {
+                        let outcome = handle_widget_lbuttonup(
+                            &st.cfg,
+                            &st.config_path,
+                            "todo_list",
+                            *tr,
+                            rt,
+                            st.dock_hwnd,
+                        );
+                        match outcome {
+                            WidgetClickOutcome::FocusTyping => {
+                                unsafe {
+                                    let _ = SetForegroundWindow(hwnd);
+                                    let _ = SetFocus(Some(hwnd));
+                                }
+                                st.render(&mut noop);
+                            }
+                            WidgetClickOutcome::Repaint => st.render(&mut noop),
+                            WidgetClickOutcome::ReloadConfig | WidgetClickOutcome::None => {}
+                        }
+                    } else {
+                        rt.todo_drag_task_id = None;
+                        rt.todo_drag_active = false;
+                        rt.todo_drag_target_slot = None;
+                        st.render(&mut noop);
+                    }
+                } else {
+                    rt.todo_drag_task_id = None;
+                    rt.todo_drag_active = false;
+                    rt.todo_drag_target_slot = None;
+                    st.render(&mut noop);
+                }
+            }
             if st.is_scrolling {
                 st.is_scrolling = false;
                 unsafe {
@@ -2066,10 +2361,34 @@ unsafe extern "system" fn panel_wndproc(
             let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as f32;
             let (pin_r, gear_r, close_r) = st.header_buttons();
             if pt_in_f(x, y, close_r) {
-                st.request_close();
+                if st.sp_cfg.pinned_open {
+                    st.sp_cfg.pinned_open = false;
+                    let sk = st.side.key();
+                    if Config::mutate_file(&st.config_path, |root| {
+                        root["side_panels"][sk]["pinned_open"] = json!(false);
+                        Ok(())
+                    })
+                    .is_ok()
+                        && !st.dock_hwnd.0.is_null()
+                    {
+                        unsafe {
+                            let _ = PostMessageW(
+                                Some(st.dock_hwnd),
+                                WM_APP_RELOAD_CONFIG,
+                                WPARAM(0),
+                                LPARAM(0),
+                            );
+                        }
+                    }
+                }
+                st.start_closing();
                 return windows::Win32::Foundation::LRESULT(0);
             }
             if pt_in_f(x, y, gear_r) {
+                let rt = unsafe { &mut *st.runtime };
+                if rt.has_active_inline_edit() {
+                    let _ = commit_all_inline_edits(&st.config_path, rt, st.dock_hwnd);
+                }
                 let _ = settings_server::open_settings_ui(
                     &st.config_path,
                     st.dock_hwnd.0 as usize,
@@ -2081,6 +2400,7 @@ unsafe extern "system" fn panel_wndproc(
             }
             if pt_in_f(x, y, pin_r) {
                 let next_pin = !st.sp_cfg.pinned_open;
+                st.sp_cfg.pinned_open = next_pin;
                 let sk = st.side.key();
                 if Config::mutate_file(&st.config_path, |root| {
                     root["side_panels"][sk]["pinned_open"] = json!(next_pin);
@@ -2098,12 +2418,17 @@ unsafe extern "system" fn panel_wndproc(
                         );
                     }
                 }
+                st.render(&mut noop);
                 return windows::Win32::Foundation::LRESULT(0);
             }
 
             // Click en pestañas del panel lateral
             for (tid, _, _, trect) in st.tab_rects() {
                 if pt_in_f(x, y, trect) {
+                    let rt = unsafe { &mut *st.runtime };
+                    if rt.has_active_inline_edit() {
+                        let _ = commit_all_inline_edits(&st.config_path, rt, st.dock_hwnd);
+                    }
                     if tid != st.active_tab_id {
                         st.active_tab_id = tid.clone();
                         st.scroll_y = 0.0;
@@ -2166,21 +2491,32 @@ unsafe extern "system" fn panel_wndproc(
             }
 
             let (stacked, _) = st.stacked_widget_rects();
+            let mut cur_pt = POINT::default();
+            let _ = unsafe { GetCursorPos(&mut cur_pt) };
+            let mut hit_widget = false;
             for (wid, wrect) in stacked {
                 if pt_in_f(x, y, wrect) {
-                    let outcome = unsafe {
-                        handle_widget_click(
-                            &st.cfg,
-                            &st.config_path,
-                            &wid,
-                            wrect,
-                            x,
-                            y,
-                            &mut *st.runtime,
-                            st.dock_hwnd,
-                            &mut noop,
-                        )
-                    };
+                    hit_widget = true;
+                    let rt = unsafe { &mut *st.runtime };
+                    let outcome = handle_widget_click(
+                        unsafe { &*st.gfx },
+                        hwnd,
+                        &st.cfg,
+                        &st.config_path,
+                        &wid,
+                        wrect,
+                        x,
+                        y,
+                        cur_pt,
+                        rt,
+                        st.dock_hwnd,
+                        &mut noop,
+                    );
+                    if wid == "todo_list" && rt.todo_drag_task_id.is_some() {
+                        unsafe {
+                            SetCapture(hwnd);
+                        }
+                    }
                     match outcome {
                         WidgetClickOutcome::FocusTyping => {
                             unsafe {
@@ -2193,6 +2529,14 @@ unsafe extern "system" fn panel_wndproc(
                         WidgetClickOutcome::ReloadConfig | WidgetClickOutcome::None => {}
                     }
                     break;
+                }
+            }
+            if !hit_widget {
+                let rt = unsafe { &mut *st.runtime };
+                if rt.has_active_inline_edit()
+                    && !commit_all_inline_edits(&st.config_path, rt, st.dock_hwnd)
+                {
+                    st.render(&mut noop);
                 }
             }
             windows::Win32::Foundation::LRESULT(0)
@@ -2290,6 +2634,19 @@ unsafe extern "system" fn panel_wndproc(
                 }
             }
             unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+        }
+        WM_ACTIVATE => {
+            let state = (wparam.0 & 0xFFFF) as u32;
+            if state == 0 && !is_menu_active() {
+                let rt = unsafe { &mut *st.runtime };
+                rt.hide_todo_tooltip();
+                if rt.has_active_inline_edit()
+                    && !commit_all_inline_edits(&st.config_path, rt, st.dock_hwnd)
+                {
+                    st.render(&mut noop);
+                }
+            }
+            windows::Win32::Foundation::LRESULT(0)
         }
         _ => unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) },
     }

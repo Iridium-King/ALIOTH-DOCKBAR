@@ -1,4 +1,4 @@
-use crate::app_catalog::copy_text_to_clipboard;
+use crate::app_catalog::{copy_text_to_clipboard, paste_text_from_clipboard};
 use crate::effects::set_rgba;
 use crate::gfx::{parse_hex_rgb, GfxContext, WindowSurface};
 use crate::icon_extract;
@@ -41,7 +41,8 @@ use windows::Win32::System::SystemInformation::{
 };
 use windows::Win32::System::Threading::GetSystemTimes;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    ReleaseCapture, SetCapture, TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT,
+    GetAsyncKeyState, GetKeyState, ReleaseCapture, SetCapture, TrackMouseEvent, TME_LEAVE,
+    TRACKMOUSEEVENT,
 };
 use windows::Win32::UI::Shell::{DragAcceptFiles, DragFinish, DragQueryFileW, HDROP};
 use windows::Win32::UI::WindowsAndMessaging::{
@@ -49,10 +50,10 @@ use windows::Win32::UI::WindowsAndMessaging::{
     GetTopWindow, GetWindow, GetWindowLongPtrW, GetWindowLongW, IsIconic, IsWindowVisible,
     KillTimer, LoadCursorW, PostMessageW, RegisterClassExW, SetCursor, SetForegroundWindow,
     SetTimer, SetWindowLongPtrW, SetWindowPos, ShowWindow, CS_HREDRAW, CS_VREDRAW, GWLP_USERDATA,
-    GWL_EXSTYLE, GW_HWNDNEXT, HICON, HWND_NOTOPMOST, HWND_TOP, HWND_TOPMOST, IDC_ARROW,
+    GWL_EXSTYLE, GW_HWNDNEXT, HICON, HWND_NOTOPMOST, HWND_TOP, HWND_TOPMOST, IDC_ARROW, IDC_HAND,
     IDC_SIZENESW, IDC_SIZENS, IDC_SIZENWSE, IDC_SIZEWE, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
-    SWP_SHOWWINDOW, SW_SHOWNOACTIVATE, WM_CAPTURECHANGED, WM_CHAR, WM_DROPFILES, WM_KEYDOWN,
-    WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_PAINT, WM_RBUTTONUP,
+    SWP_SHOWWINDOW, SW_SHOWNOACTIVATE, WM_ACTIVATE, WM_CAPTURECHANGED, WM_CHAR, WM_DROPFILES,
+    WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_PAINT, WM_RBUTTONUP,
     WM_SETCURSOR, WM_TIMER, WNDCLASSEXW, WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP,
     WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
 };
@@ -60,15 +61,34 @@ use windows_numerics::Vector2;
 
 const WM_MOUSELEAVE: u32 = 0x02A3;
 
-const PRIORITY_TAGS: [(&str, &str, (u8, u8, u8)); 5] = [
-    ("normal", "Normal", (59, 130, 246)),
-    ("urgente", "Urgente", (239, 68, 68)),
-    ("importante", "Importante", (245, 158, 11)),
-    ("enfoque", "Enfoque", (168, 85, 247)),
-    ("rapida", "Rápida", (16, 185, 129)),
+type PriorityTagDef = (&'static str, &'static str, &'static str, (u8, u8, u8));
+type TodoScrollRects = (D2D_RECT_F, D2D_RECT_F, D2D_RECT_F, D2D_RECT_F);
+
+const PRIORITY_TAGS: [PriorityTagDef; 6] = [
+    ("", "Sin etiqueta", "#64748b", (100, 116, 139)),
+    ("urgente", "Urgente", "#ef4444", (239, 68, 68)),
+    ("importante", "Importante", "#f59e0b", (245, 158, 11)),
+    ("normal", "Normal", "#3b82f6", (59, 130, 246)),
+    ("enfoque", "Enfoque", "#a855f7", (168, 85, 247)),
+    ("rapida", "Rápida", "#10b981", (16, 185, 129)),
+];
+
+const NB_PALETTE: [(&str, &str); 11] = [
+    ("Azul", "#3b82f6"),
+    ("Verde", "#10b981"),
+    ("Violeta", "#a855f7"),
+    ("Ámbar", "#f59e0b"),
+    ("Rojo", "#ef4444"),
+    ("Turquesa", "#06b6d4"),
+    ("Rosa", "#ec4899"),
+    ("Índigo", "#6366f1"),
+    ("Gris", "#94a3b8"),
+    ("Blanco", "#ffffff"),
+    ("Amarillo", "#facc15"),
 ];
 
 const WIDGET_CLASS: PCWSTR = w!("AliothWidgetWnd");
+const TODO_TIP_CLASS: PCWSTR = w!("AliothTodoTooltipWnd");
 const TIMER_WIDGET_ID: usize = 91;
 
 pub const WIDGET_IDS: [&str; 11] = [
@@ -413,6 +433,252 @@ pub fn world_clock_time(zone: &str, format_24h: bool, show_seconds: bool) -> (St
     (time_str, "Hora local".to_string())
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum TodoHoverZone {
+    Notebook(usize),
+    NewNotebook,
+    Gear,
+    Filter,
+    Clear,
+    Fab,
+    ScrollUp,
+    ScrollDown,
+    Checkbox(String),
+    TagPill(String),
+    Delete(String),
+    Task(String),
+}
+
+struct TodoTooltipWindow {
+    hwnd: HWND,
+    surface: WindowSurface,
+    brush: ID2D1SolidColorBrush,
+    stroke: ID2D1StrokeStyle,
+    gfx: *const GfxContext,
+    w: i32,
+    h: i32,
+    task_id: String,
+    meta: String,
+    lines: Vec<String>,
+    accent: (u8, u8, u8),
+}
+
+impl Drop for TodoTooltipWindow {
+    fn drop(&mut self) {
+        if !self.hwnd.0.is_null() {
+            unsafe {
+                SetWindowLongPtrW(self.hwnd, GWLP_USERDATA, 0);
+                let _ = DestroyWindow(self.hwnd);
+            }
+        }
+    }
+}
+
+fn ensure_todo_tip_class() -> Result<(), String> {
+    static INIT: OnceLock<Result<(), String>> = OnceLock::new();
+    INIT.get_or_init(|| {
+        let hinst =
+            unsafe { GetModuleHandleW(None) }.map_err(|e| format!("GetModuleHandleW: {e}"))?;
+        let wc = WNDCLASSEXW {
+            cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
+            style: CS_HREDRAW | CS_VREDRAW,
+            lpfnWndProc: Some(todo_tip_wndproc),
+            hInstance: hinst.into(),
+            lpszClassName: TODO_TIP_CLASS,
+            ..Default::default()
+        };
+        if unsafe { RegisterClassExW(&wc) } == 0 {
+            return Err("RegisterClassExW(AliothTodoTooltipWnd) falló".to_string());
+        }
+        Ok(())
+    })
+    .clone()
+}
+
+unsafe extern "system" fn todo_tip_wndproc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> windows::Win32::Foundation::LRESULT {
+    if msg == WM_PAINT {
+        let _ = unsafe { ValidateRect(Some(hwnd), None) };
+        let ptr = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) } as *mut TodoTooltipWindow;
+        if !ptr.is_null() {
+            unsafe { (&*ptr).render() };
+        }
+        return windows::Win32::Foundation::LRESULT(0);
+    }
+    unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+}
+
+impl TodoTooltipWindow {
+    #[allow(clippy::too_many_arguments)]
+    fn create(
+        gfx: &GfxContext,
+        x: i32,
+        y: i32,
+        w: i32,
+        h: i32,
+        task_id: String,
+        meta: String,
+        lines: Vec<String>,
+        accent: (u8, u8, u8),
+    ) -> Result<Box<Self>, String> {
+        ensure_todo_tip_class()?;
+        let hinst =
+            unsafe { GetModuleHandleW(None) }.map_err(|e| format!("GetModuleHandleW: {e}"))?;
+        let hwnd = unsafe {
+            CreateWindowExW(
+                WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_NOREDIRECTIONBITMAP,
+                TODO_TIP_CLASS,
+                w!("Alioth Todo Tooltip"),
+                WS_POPUP,
+                x,
+                y,
+                w,
+                h,
+                None,
+                None,
+                Some(hinst.into()),
+                None,
+            )
+        }
+        .map_err(|e| format!("CreateWindowExW(todo_tip): {e}"))?;
+        let surface = gfx.create_window_surface(hwnd, w as u32, h as u32)?;
+        let brush = unsafe {
+            surface.d2d_ctx.CreateSolidColorBrush(
+                &windows::Win32::Graphics::Direct2D::Common::D2D1_COLOR_F {
+                    r: 1.0,
+                    g: 1.0,
+                    b: 1.0,
+                    a: 1.0,
+                },
+                None,
+            )
+        }
+        .map_err(|e| format!("CreateSolidColorBrush(todo_tip): {e}"))?;
+        let stroke = gfx.create_round_stroke_style()?;
+        let mut tip = Box::new(Self {
+            hwnd,
+            surface,
+            brush,
+            stroke,
+            gfx: gfx as *const GfxContext,
+            w,
+            h,
+            task_id,
+            meta,
+            lines,
+            accent,
+        });
+        let ptr = (&mut *tip as *mut Self) as isize;
+        unsafe {
+            SetWindowLongPtrW(hwnd, GWLP_USERDATA, ptr);
+            let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+        }
+        tip.render();
+        Ok(tip)
+    }
+
+    fn render(&self) {
+        self.surface.begin_draw();
+        let ctx = &self.surface.d2d_ctx;
+        let gfx = unsafe { &*self.gfx };
+        let d = system_dpi_scale();
+        let w = self.w as f32;
+        let h = self.h as f32;
+        let card = D2D_RECT_F {
+            left: 1.0,
+            top: 1.0,
+            right: w - 1.0,
+            bottom: h - 1.0,
+        };
+        let rr = D2D1_ROUNDED_RECT {
+            rect: card,
+            radiusX: 12.0 * d,
+            radiusY: 12.0 * d,
+        };
+        set_rgba(&self.brush, 14, 19, 30, 246);
+        unsafe {
+            ctx.FillRoundedRectangle(&rr, &self.brush);
+        }
+        set_rgba(
+            &self.brush,
+            self.accent.0,
+            self.accent.1,
+            self.accent.2,
+            195,
+        );
+        unsafe {
+            ctx.DrawRoundedRectangle(&rr, &self.brush, (1.1 * d).max(1.0), Some(&self.stroke));
+        }
+        // Barra lateral izquierda de acento (idéntica a desktop_widgets.py:2113)
+        let bar = D2D1_ROUNDED_RECT {
+            rect: D2D_RECT_F {
+                left: 5.0 * d,
+                top: 8.0 * d,
+                right: 9.0 * d,
+                bottom: h - 8.0 * d,
+            },
+            radiusX: 2.0 * d,
+            radiusY: 2.0 * d,
+        };
+        set_rgba(
+            &self.brush,
+            self.accent.0,
+            self.accent.1,
+            self.accent.2,
+            240,
+        );
+        unsafe {
+            ctx.FillRoundedRectangle(&bar, &self.brush);
+        }
+        let pad_x = 16.0 * d;
+        let pad_y = 9.0 * d;
+        let meta_h = 16.0 * d;
+        draw_text(
+            ctx,
+            gfx,
+            &self.brush,
+            &self.meta,
+            9.5 * d,
+            true,
+            0,
+            false,
+            D2D_RECT_F {
+                left: pad_x,
+                top: pad_y,
+                right: w - 10.0 * d,
+                bottom: pad_y + meta_h,
+            },
+            (self.accent.0, self.accent.1, self.accent.2, 245),
+        );
+        let line_h = 16.5 * d;
+        for (i, ln) in self.lines.iter().enumerate() {
+            let y1 = pad_y + meta_h + 4.0 * d + (i as f32) * line_h;
+            draw_text(
+                ctx,
+                gfx,
+                &self.brush,
+                ln,
+                10.8 * d,
+                false,
+                0,
+                false,
+                D2D_RECT_F {
+                    left: pad_x,
+                    top: y1,
+                    right: w - 10.0 * d,
+                    bottom: y1 + line_h,
+                },
+                (248, 250, 252, 255),
+            );
+        }
+        let _ = self.surface.end_draw_and_present();
+    }
+}
+
 pub struct SharedWidgetRuntime {
     pub dock_hwnd: HWND,
     pub sw_running: bool,
@@ -423,8 +689,21 @@ pub struct SharedWidgetRuntime {
     pub todo_input_active: bool,
     pub todo_edit_task_id: Option<String>,
     pub todo_edit_buf: String,
+    pub todo_rename_nb_id: Option<String>,
+    pub todo_rename_buf: String,
     pub todo_scroll: usize,
     pub todo_tag_idx: usize,
+    pub todo_hover_zone: Option<TodoHoverZone>,
+    pub todo_hover_task_id: Option<String>,
+    pub todo_hover_since: Option<Instant>,
+    pub todo_hover_anchor: POINT,
+    pub todo_hover_host_rect: Option<(i32, i32)>,
+    todo_tooltip: Option<Box<TodoTooltipWindow>>,
+    pub todo_drag_task_id: Option<String>,
+    pub todo_drag_start_y: f32,
+    pub todo_drag_cur_y: f32,
+    pub todo_drag_active: bool,
+    pub todo_drag_target_slot: Option<usize>,
     pub note_edit_id: Option<String>,
     pub note_edit_buf: String,
     pub note_copied_until: Option<Instant>,
@@ -458,8 +737,21 @@ impl SharedWidgetRuntime {
             todo_input_active: false,
             todo_edit_task_id: None,
             todo_edit_buf: String::new(),
+            todo_rename_nb_id: None,
+            todo_rename_buf: String::new(),
             todo_scroll: 0,
-            todo_tag_idx: 0,
+            todo_tag_idx: 3, // "normal" por defecto
+            todo_hover_zone: None,
+            todo_hover_task_id: None,
+            todo_hover_since: None,
+            todo_hover_anchor: POINT::default(),
+            todo_hover_host_rect: None,
+            todo_tooltip: None,
+            todo_drag_task_id: None,
+            todo_drag_start_y: 0.0,
+            todo_drag_cur_y: 0.0,
+            todo_drag_active: false,
+            todo_drag_target_slot: None,
             note_edit_id: None,
             note_edit_buf: String::new(),
             note_copied_until: None,
@@ -472,6 +764,19 @@ impl SharedWidgetRuntime {
             bg_bitmaps: HashMap::new(),
             bg_failed: HashSet::new(),
         }
+    }
+
+    pub fn hide_todo_tooltip(&mut self) {
+        self.todo_hover_task_id = None;
+        self.todo_hover_since = None;
+        self.todo_tooltip = None;
+    }
+
+    pub fn has_active_inline_edit(&self) -> bool {
+        self.todo_input_active
+            || self.todo_edit_task_id.is_some()
+            || self.todo_rename_nb_id.is_some()
+            || self.note_edit_id.is_some()
     }
 
     pub fn current_stopwatch_ms(&self) -> u64 {
@@ -3694,6 +3999,71 @@ fn todo_wrap_lines(text: &str, max_chars: usize, max_lines: usize) -> Vec<String
     lines
 }
 
+fn todo_gear_rect(inner: D2D_RECT_F, dpi: f32) -> D2D_RECT_F {
+    let sz = 25.0 * dpi;
+    D2D_RECT_F {
+        left: (inner.right - sz).max(inner.left),
+        top: inner.top,
+        right: inner.right,
+        bottom: inner.top + sz,
+    }
+}
+
+fn todo_scroll_track_rects(
+    cfg: &Config,
+    inner: D2D_RECT_F,
+    dpi: f32,
+    total_count: usize,
+    visible_count: usize,
+    scroll: usize,
+) -> Option<(D2D_RECT_F, D2D_RECT_F, D2D_RECT_F, D2D_RECT_F)> {
+    if total_count == 0 || (visible_count >= total_count && scroll == 0) {
+        return None;
+    }
+    let list_top = todo_list_top(cfg, inner, dpi);
+    let list_bottom = (inner.bottom - 34.0 * dpi).max(list_top + 48.0 * dpi);
+    let sb_w = 13.0 * dpi;
+    let btn_h = 15.0 * dpi;
+    let x1 = (inner.right - sb_w).max(inner.left + 20.0 * dpi);
+    let x2 = inner.right;
+    let up_r = D2D_RECT_F {
+        left: x1,
+        top: list_top,
+        right: x2,
+        bottom: list_top + btn_h,
+    };
+    let down_r = D2D_RECT_F {
+        left: x1,
+        top: (list_bottom - btn_h).max(up_r.bottom + 8.0 * dpi),
+        right: x2,
+        bottom: list_bottom,
+    };
+    let track_r = D2D_RECT_F {
+        left: x1,
+        top: up_r.bottom + 2.0 * dpi,
+        right: x2,
+        bottom: down_r.top - 2.0 * dpi,
+    };
+    let track_h = (track_r.bottom - track_r.top).max(16.0 * dpi);
+    let vis = visible_count.max(1).min(total_count);
+    let max_off = total_count.saturating_sub(vis);
+    let off = scroll.min(max_off);
+    let thumb_h = (track_h * (vis as f32 / total_count as f32)).clamp(18.0 * dpi, track_h);
+    let frac = if max_off > 0 {
+        off as f32 / max_off as f32
+    } else {
+        0.0
+    };
+    let ty = track_r.top + frac * (track_h - thumb_h);
+    let thumb_r = D2D_RECT_F {
+        left: x1 + 2.0 * dpi,
+        top: ty,
+        right: x2 - 2.0 * dpi,
+        bottom: ty + thumb_h,
+    };
+    Some((track_r, up_r, down_r, thumb_r))
+}
+
 struct TodoRowLayout {
     task_idx: usize,
     y1: f32,
@@ -3703,13 +4073,15 @@ struct TodoRowLayout {
     chk_rect: D2D_RECT_F,
     del_rect: D2D_RECT_F,
     tag_rgb: Option<(u8, u8, u8)>,
+    tag_text_rgb: Option<(u8, u8, u8)>,
     tag_label: String,
     tag_pill_rect: Option<D2D_RECT_F>,
     text_left: f32,
     text_right: f32,
 }
 
-fn todo_compute_rows(
+#[allow(clippy::too_many_arguments)]
+fn todo_compute_rows_with_scroll(
     cfg: &Config,
     inner: D2D_RECT_F,
     dpi: f32,
@@ -3717,8 +4089,10 @@ fn todo_compute_rows(
     item_spacing: f32,
     scroll: usize,
     respect_bottom: bool,
-) -> (Vec<TodoRowLayout>, f32) {
+    reserve_scroll: bool,
+) -> (Vec<TodoRowLayout>, f32, usize, bool) {
     let indices = todo_filtered_indices(cfg);
+    let total_count = indices.len();
     let tasks = cfg
         .raw_data()
         .pointer("/widgets/todo_list/tasks")
@@ -3731,6 +4105,8 @@ fn todo_compute_rows(
     let fs = font_scale.clamp(0.75, 1.45);
     let chk_sz = (16.0 * dpi).max(14.0);
     let del_w = 18.0 * dpi;
+    let right_gutter = if reserve_scroll { 16.0 * dpi } else { 0.0 };
+    let eff_right = (inner.right - right_gutter).max(inner.left + 80.0 * dpi);
     let base_row_h = (32.0 * item_spacing).clamp(26.0, 48.0) * dpi;
     let line_h = (17.5 * dpi * fs).max(14.5 * dpi);
     let row_pad_v = (9.0 * item_spacing).clamp(6.0, 15.0) * dpi;
@@ -3739,6 +4115,7 @@ fn todo_compute_rows(
 
     let mut rows = Vec::new();
     let mut cur_y = list_top;
+    let mut overflowed_bottom = false;
     for &task_idx in indices.iter().skip(scroll) {
         let Some(task) = tasks.get(task_idx) else {
             continue;
@@ -3746,6 +4123,10 @@ fn todo_compute_rows(
         let text = task.get("text").and_then(|v| v.as_str()).unwrap_or("");
         let tag_color_raw = task.get("tag_color").and_then(|v| v.as_str()).unwrap_or("");
         let tag_rgb = parse_optional_hex_rgb(tag_color_raw);
+        let tag_text_rgb = task
+            .get("tag_text_color")
+            .and_then(|v| v.as_str())
+            .and_then(parse_optional_hex_rgb);
         let tag_label = task
             .get("tag_label")
             .and_then(|v| v.as_str())
@@ -3767,11 +4148,12 @@ fn todo_compute_rows(
         if show_pill {
             text_left += pill_w + 6.0 * dpi;
         }
-        let text_right = (inner.right - del_w - 4.0 * dpi).max(text_left + 42.0 * dpi);
+        let text_right = (eff_right - del_w - 4.0 * dpi).max(text_left + 42.0 * dpi);
         let max_chars = ((text_right - text_left) / char_w).floor().max(10.0) as usize;
         let lines = todo_wrap_lines(text, max_chars, 3);
         let rh = base_row_h.max((lines.len() as f32) * line_h + row_pad_v);
         if respect_bottom && !rows.is_empty() && cur_y + rh > list_bottom {
+            overflowed_bottom = true;
             break;
         }
         let y1 = cur_y;
@@ -3788,9 +4170,9 @@ fn todo_compute_rows(
             bottom: first_line_cy + chk_sz * 0.5,
         };
         let del_rect = D2D_RECT_F {
-            left: inner.right - del_w,
+            left: eff_right - del_w,
             top: first_line_cy - 10.0 * dpi,
-            right: inner.right,
+            right: eff_right,
             bottom: first_line_cy + 10.0 * dpi,
         };
         let tag_pill_rect = if show_pill {
@@ -3813,6 +4195,7 @@ fn todo_compute_rows(
             chk_rect,
             del_rect,
             tag_rgb,
+            tag_text_rgb,
             tag_label,
             tag_pill_rect,
             text_left,
@@ -3821,6 +4204,42 @@ fn todo_compute_rows(
         cur_y = y2 + 2.0 * dpi;
     }
     let total_h = (cur_y - list_top).max(0.0);
+    let needs_scroll = respect_bottom && (overflowed_bottom || scroll > 0);
+    (rows, total_h, total_count, needs_scroll)
+}
+
+fn todo_compute_rows(
+    cfg: &Config,
+    inner: D2D_RECT_F,
+    dpi: f32,
+    font_scale: f32,
+    item_spacing: f32,
+    scroll: usize,
+    respect_bottom: bool,
+) -> (Vec<TodoRowLayout>, f32) {
+    let (rows, total_h, _, needs_scroll) = todo_compute_rows_with_scroll(
+        cfg,
+        inner,
+        dpi,
+        font_scale,
+        item_spacing,
+        scroll,
+        respect_bottom,
+        false,
+    );
+    if needs_scroll {
+        let (rows2, total_h2, _, _) = todo_compute_rows_with_scroll(
+            cfg,
+            inner,
+            dpi,
+            font_scale,
+            item_spacing,
+            scroll,
+            respect_bottom,
+            true,
+        );
+        return (rows2, total_h2);
+    }
     (rows, total_h)
 }
 
@@ -3860,149 +4279,34 @@ fn draw_todo_widget(
     // Fila 1: Pestañas de cuadernos directamente en cabecera (idéntico a desktop_widgets.py)
     let (nb_pills, plus_opt, _) = todo_notebook_rects(cfg, inner, dpi);
     let mut active_nb_rgb = (59u8, 130u8, 246u8);
-    for (nb, r) in &nb_pills {
-        let is_active = nb.id == active_nb
-            || (active_nb.is_empty()
-                && nb_pills.first().map(|x| x.0.id.as_str()) == Some(nb.id.as_str()));
-        let (cr, cg, cb) = nb.color_rgb;
-        if is_active {
-            active_nb_rgb = (cr, cg, cb);
-        }
-        let lbl = todo_notebook_label(nb);
-        if is_active {
-            set_rgba(brush, cr, cg, cb, 86);
-            unsafe {
-                ctx.FillRoundedRectangle(
-                    &D2D1_ROUNDED_RECT {
-                        rect: *r,
-                        radiusX: 7.0 * dpi,
-                        radiusY: 7.0 * dpi,
-                    },
-                    brush,
-                );
-            }
-            set_rgba(brush, cr, cg, cb, 230);
-            unsafe {
-                ctx.DrawRoundedRectangle(
-                    &D2D1_ROUNDED_RECT {
-                        rect: *r,
-                        radiusX: 7.0 * dpi,
-                        radiusY: 7.0 * dpi,
-                    },
-                    brush,
-                    1.0 * dpi,
-                    None,
-                );
-                // Línea de acento inferior en pestaña activa
-                ctx.DrawLine(
-                    Vector2 {
-                        x: r.left + 6.0 * dpi,
-                        y: r.bottom - 1.0 * dpi,
-                    },
-                    Vector2 {
-                        x: r.right - 6.0 * dpi,
-                        y: r.bottom - 1.0 * dpi,
-                    },
-                    brush,
-                    2.0 * dpi,
-                    Some(stroke),
-                );
-            }
-            draw_text(
-                ctx,
-                gfx,
-                brush,
-                &lbl,
-                10.0 * dpi,
-                true,
-                1,
-                false,
-                *r,
-                (255, 255, 255, 255),
-            );
-        } else {
-            set_rgba(brush, 255, 255, 255, 16);
-            unsafe {
-                ctx.FillRoundedRectangle(
-                    &D2D1_ROUNDED_RECT {
-                        rect: *r,
-                        radiusX: 7.0 * dpi,
-                        radiusY: 7.0 * dpi,
-                    },
-                    brush,
-                );
-            }
-            set_rgba(brush, 148, 163, 184, 48);
-            unsafe {
-                ctx.DrawRoundedRectangle(
-                    &D2D1_ROUNDED_RECT {
-                        rect: *r,
-                        radiusX: 7.0 * dpi,
-                        radiusY: 7.0 * dpi,
-                    },
-                    brush,
-                    1.0 * dpi,
-                    None,
-                );
-            }
-            let dot_r = 2.6 * dpi;
-            let dot_cx = r.left + 8.0 * dpi;
-            let dot_cy = (r.top + r.bottom) * 0.5;
-            set_rgba(brush, cr, cg, cb, 230);
-            unsafe {
-                ctx.FillEllipse(
-                    &D2D1_ELLIPSE {
-                        point: Vector2 {
-                            x: dot_cx,
-                            y: dot_cy,
-                        },
-                        radiusX: dot_r,
-                        radiusY: dot_r,
-                    },
-                    brush,
-                );
-            }
-            draw_text(
-                ctx,
-                gfx,
-                brush,
-                &lbl,
-                10.0 * dpi,
-                false,
-                1,
-                false,
-                D2D_RECT_F {
-                    left: r.left + 8.0 * dpi,
-                    top: r.top,
-                    right: r.right,
-                    bottom: r.bottom,
-                },
-                (203, 213, 225, 225),
-            );
-        }
-    }
-    if let Some(pr) = plus_opt {
-        set_rgba(brush, 255, 255, 255, 18);
+    if runtime.todo_rename_nb_id.is_some() {
+        let ren_r = D2D_RECT_F {
+            left: inner.left,
+            top: inner.top,
+            right: (inner.right - 29.0 * dpi).max(inner.left + 80.0 * dpi),
+            bottom: inner.top + 25.0 * dpi,
+        };
+        set_rgba(brush, 30, 41, 59, 240);
         unsafe {
             ctx.FillRoundedRectangle(
                 &D2D1_ROUNDED_RECT {
-                    rect: pr,
-                    radiusX: 6.0 * dpi,
-                    radiusY: 6.0 * dpi,
+                    rect: ren_r,
+                    radiusX: 7.0 * dpi,
+                    radiusY: 7.0 * dpi,
                 },
                 brush,
             );
         }
-        set_rgba(brush, 148, 163, 184, 58);
+        set_rgba(brush, 96, 165, 250, 220);
         unsafe {
             ctx.DrawRoundedRectangle(
                 &D2D1_ROUNDED_RECT {
-                    rect: pr,
-                    radiusX: 6.0 * dpi,
-                    radiusY: 6.0 * dpi,
+                    rect: ren_r,
+                    radiusX: 7.0 * dpi,
+                    radiusY: 7.0 * dpi,
                 },
                 brush,
-                1.0 * dpi,
+                1.2 * dpi,
                 None,
             );
         }
@@ -4010,15 +4314,229 @@ fn draw_todo_widget(
             ctx,
             gfx,
             brush,
-            "+",
-            12.0 * dpi,
+            &format!("Nombre: {}|", runtime.todo_rename_buf),
+            10.0 * dpi,
             true,
-            1,
+            0,
             false,
-            pr,
-            (226, 232, 240, 235),
+            D2D_RECT_F {
+                left: ren_r.left + 8.0 * dpi,
+                top: ren_r.top,
+                right: ren_r.right - 6.0 * dpi,
+                bottom: ren_r.bottom,
+            },
+            (248, 250, 252, 255),
+        );
+    } else {
+        for (nb_i, (nb, r)) in nb_pills.iter().enumerate() {
+            let is_active = nb.id == active_nb
+                || (active_nb.is_empty()
+                    && nb_pills.first().map(|x| x.0.id.as_str()) == Some(nb.id.as_str()));
+            let hovered_nb = matches!(runtime.todo_hover_zone, Some(TodoHoverZone::Notebook(idx)) if idx == nb_i);
+            let (cr, cg, cb) = nb.color_rgb;
+            if is_active {
+                active_nb_rgb = (cr, cg, cb);
+            }
+            let lbl = todo_notebook_label(nb);
+            if is_active {
+                set_rgba(brush, cr, cg, cb, if hovered_nb { 108 } else { 86 });
+                unsafe {
+                    ctx.FillRoundedRectangle(
+                        &D2D1_ROUNDED_RECT {
+                            rect: *r,
+                            radiusX: 7.0 * dpi,
+                            radiusY: 7.0 * dpi,
+                        },
+                        brush,
+                    );
+                }
+                set_rgba(brush, cr, cg, cb, 235);
+                unsafe {
+                    ctx.DrawRoundedRectangle(
+                        &D2D1_ROUNDED_RECT {
+                            rect: *r,
+                            radiusX: 7.0 * dpi,
+                            radiusY: 7.0 * dpi,
+                        },
+                        brush,
+                        1.0 * dpi,
+                        None,
+                    );
+                    ctx.DrawLine(
+                        Vector2 {
+                            x: r.left + 6.0 * dpi,
+                            y: r.bottom - 1.0 * dpi,
+                        },
+                        Vector2 {
+                            x: r.right - 6.0 * dpi,
+                            y: r.bottom - 1.0 * dpi,
+                        },
+                        brush,
+                        2.0 * dpi,
+                        Some(stroke),
+                    );
+                }
+                draw_text(
+                    ctx,
+                    gfx,
+                    brush,
+                    &lbl,
+                    10.0 * dpi,
+                    true,
+                    1,
+                    false,
+                    *r,
+                    (255, 255, 255, 255),
+                );
+            } else {
+                set_rgba(brush, 255, 255, 255, if hovered_nb { 34 } else { 16 });
+                unsafe {
+                    ctx.FillRoundedRectangle(
+                        &D2D1_ROUNDED_RECT {
+                            rect: *r,
+                            radiusX: 7.0 * dpi,
+                            radiusY: 7.0 * dpi,
+                        },
+                        brush,
+                    );
+                }
+                set_rgba(brush, 148, 163, 184, if hovered_nb { 110 } else { 48 });
+                unsafe {
+                    ctx.DrawRoundedRectangle(
+                        &D2D1_ROUNDED_RECT {
+                            rect: *r,
+                            radiusX: 7.0 * dpi,
+                            radiusY: 7.0 * dpi,
+                        },
+                        brush,
+                        1.0 * dpi,
+                        None,
+                    );
+                }
+                let dot_r = 2.6 * dpi;
+                let dot_cx = r.left + 8.0 * dpi;
+                let dot_cy = (r.top + r.bottom) * 0.5;
+                set_rgba(brush, cr, cg, cb, 230);
+                unsafe {
+                    ctx.FillEllipse(
+                        &D2D1_ELLIPSE {
+                            point: Vector2 {
+                                x: dot_cx,
+                                y: dot_cy,
+                            },
+                            radiusX: dot_r,
+                            radiusY: dot_r,
+                        },
+                        brush,
+                    );
+                }
+                draw_text(
+                    ctx,
+                    gfx,
+                    brush,
+                    &lbl,
+                    10.0 * dpi,
+                    false,
+                    1,
+                    false,
+                    D2D_RECT_F {
+                        left: r.left + 8.0 * dpi,
+                        top: r.top,
+                        right: r.right,
+                        bottom: r.bottom,
+                    },
+                    if hovered_nb {
+                        (241, 245, 249, 245)
+                    } else {
+                        (203, 213, 225, 225)
+                    },
+                );
+            }
+        }
+        if let Some(pr) = plus_opt {
+            let hovered_plus = matches!(runtime.todo_hover_zone, Some(TodoHoverZone::NewNotebook));
+            set_rgba(brush, 255, 255, 255, if hovered_plus { 38 } else { 18 });
+            unsafe {
+                ctx.FillRoundedRectangle(
+                    &D2D1_ROUNDED_RECT {
+                        rect: pr,
+                        radiusX: 6.0 * dpi,
+                        radiusY: 6.0 * dpi,
+                    },
+                    brush,
+                );
+            }
+            set_rgba(brush, 148, 163, 184, if hovered_plus { 120 } else { 58 });
+            unsafe {
+                ctx.DrawRoundedRectangle(
+                    &D2D1_ROUNDED_RECT {
+                        rect: pr,
+                        radiusX: 6.0 * dpi,
+                        radiusY: 6.0 * dpi,
+                    },
+                    brush,
+                    1.0 * dpi,
+                    None,
+                );
+            }
+            draw_text(
+                ctx,
+                gfx,
+                brush,
+                "+",
+                12.0 * dpi,
+                true,
+                1,
+                false,
+                pr,
+                (226, 232, 240, 235),
+            );
+        }
+    }
+
+    // Botón ⚙ de configuración de cuadernos en esquina superior derecha
+    let gear_r = todo_gear_rect(inner, dpi);
+    let hovered_gear = matches!(runtime.todo_hover_zone, Some(TodoHoverZone::Gear));
+    set_rgba(brush, 255, 255, 255, if hovered_gear { 42 } else { 18 });
+    unsafe {
+        ctx.FillRoundedRectangle(
+            &D2D1_ROUNDED_RECT {
+                rect: gear_r,
+                radiusX: 6.0 * dpi,
+                radiusY: 6.0 * dpi,
+            },
+            brush,
         );
     }
+    set_rgba(brush, 148, 163, 184, if hovered_gear { 130 } else { 54 });
+    unsafe {
+        ctx.DrawRoundedRectangle(
+            &D2D1_ROUNDED_RECT {
+                rect: gear_r,
+                radiusX: 6.0 * dpi,
+                radiusY: 6.0 * dpi,
+            },
+            brush,
+            1.0 * dpi,
+            None,
+        );
+    }
+    draw_text(
+        ctx,
+        gfx,
+        brush,
+        "⚙",
+        11.5 * dpi,
+        false,
+        1,
+        false,
+        gear_r,
+        if hovered_gear {
+            (248, 250, 252, 255)
+        } else {
+            (186, 200, 218, 225)
+        },
+    );
 
     // Fila 2: Píldora centrada '✓ Ver completados (N)' + 'Limpiar (N)' opcional
     let (clear_r, toggle_r) = todo_header_action_rects(cfg, inner, dpi);
@@ -4206,7 +4724,7 @@ fn draw_todo_widget(
         );
     }
 
-    let (rows, _) = todo_compute_rows(
+    let (rows, _, total_count, needs_scroll) = todo_compute_rows_with_scroll(
         cfg,
         inner,
         dpi,
@@ -4214,16 +4732,95 @@ fn draw_todo_widget(
         item_spacing,
         runtime.todo_scroll,
         true,
+        false,
     );
-    for row in &rows {
+    let (rows, total_count, needs_scroll) = if needs_scroll {
+        let (rows2, _, tc2, ns2) = todo_compute_rows_with_scroll(
+            cfg,
+            inner,
+            dpi,
+            font_scale,
+            item_spacing,
+            runtime.todo_scroll,
+            true,
+            true,
+        );
+        (rows2, tc2, ns2)
+    } else {
+        (rows, total_count, needs_scroll)
+    };
+    let scroll_rects = if needs_scroll {
+        todo_scroll_track_rects(
+            cfg,
+            inner,
+            dpi,
+            total_count,
+            rows.len(),
+            runtime.todo_scroll,
+        )
+    } else {
+        None
+    };
+
+    for (slot_idx, row) in rows.iter().enumerate() {
         let Some(task) = tasks.get(row.task_idx) else {
             continue;
         };
         let tid = task.get("id").and_then(|v| v.as_str()).unwrap_or("");
         let is_editing_task = !tid.is_empty() && runtime.todo_edit_task_id.as_deref() == Some(tid);
+        let is_drag_src = runtime.todo_drag_active
+            && !tid.is_empty()
+            && runtime.todo_drag_task_id.as_deref() == Some(tid);
+        let is_row_hovered = match &runtime.todo_hover_zone {
+            Some(TodoHoverZone::Task(htid))
+            | Some(TodoHoverZone::Checkbox(htid))
+            | Some(TodoHoverZone::TagPill(htid))
+            | Some(TodoHoverZone::Delete(htid)) => !tid.is_empty() && htid == tid,
+            _ => false,
+        };
         let done = task.get("done").and_then(|v| v.as_bool()).unwrap_or(false);
 
-        // Barrita vertical de acento si tiene etiqueta real (sin punto fantasma)
+        // Fondo de hover o arrastre activo (igual que Python desktop_widgets.py)
+        if is_drag_src || (is_row_hovered && !is_editing_task) {
+            let row_bg = D2D_RECT_F {
+                left: inner.left + 1.0 * dpi,
+                top: row.y1 + 1.0 * dpi,
+                right: row.del_rect.right + 1.0 * dpi,
+                bottom: row.y2 - 1.0 * dpi,
+            };
+            if is_drag_src {
+                set_rgba(brush, 56, 189, 248, 38);
+            } else {
+                set_rgba(brush, 255, 255, 255, 16);
+            }
+            unsafe {
+                ctx.FillRoundedRectangle(
+                    &D2D1_ROUNDED_RECT {
+                        rect: row_bg,
+                        radiusX: 7.0 * dpi,
+                        radiusY: 7.0 * dpi,
+                    },
+                    brush,
+                );
+            }
+            if is_drag_src {
+                set_rgba(brush, 56, 189, 248, 195);
+                unsafe {
+                    ctx.DrawRoundedRectangle(
+                        &D2D1_ROUNDED_RECT {
+                            rect: row_bg,
+                            radiusX: 7.0 * dpi,
+                            radiusY: 7.0 * dpi,
+                        },
+                        brush,
+                        1.1 * dpi,
+                        None,
+                    );
+                }
+            }
+        }
+
+        // Barrita vertical de acento si tiene etiqueta real
         if let Some((er, eg, eb)) = row.tag_rgb {
             let bar_r = D2D_RECT_F {
                 left: inner.left - 2.0 * dpi,
@@ -4244,11 +4841,15 @@ fn draw_todo_widget(
             }
         }
 
-        // Casilla de verificación (nítida y siempre visible, igual que desktop_widgets.py)
+        // Casilla de verificación
         let chk = row.chk_rect;
         let chk_rad = (4.0 * dpi).max(3.0);
+        let chk_hovered = matches!(
+            &runtime.todo_hover_zone,
+            Some(TodoHoverZone::Checkbox(htid)) if !tid.is_empty() && htid == tid
+        );
         if done {
-            set_rgba(brush, 16, 185, 129, 235);
+            set_rgba(brush, 16, 185, 129, if chk_hovered { 255 } else { 235 });
             unsafe {
                 ctx.FillRoundedRectangle(
                     &D2D1_ROUNDED_RECT {
@@ -4258,7 +4859,6 @@ fn draw_todo_widget(
                     },
                     brush,
                 );
-                // Palomita vectorial Direct2D centrada
                 let cw = chk.right - chk.left;
                 let ch = chk.bottom - chk.top;
                 let p1 = Vector2 {
@@ -4279,7 +4879,7 @@ fn draw_todo_widget(
                 ctx.DrawLine(p2, p3, brush, sw, Some(stroke));
             }
         } else {
-            set_rgba(brush, 22, 30, 46, 220);
+            set_rgba(brush, 22, 30, 46, if chk_hovered { 250 } else { 220 });
             unsafe {
                 ctx.FillRoundedRectangle(
                     &D2D1_ROUNDED_RECT {
@@ -4291,8 +4891,8 @@ fn draw_todo_widget(
                 );
             }
             let (or, og, ob, oa) = match row.tag_rgb {
-                Some((er, eg, eb)) => (er, eg, eb, 230),
-                None => (148, 163, 184, 215),
+                Some((er, eg, eb)) => (er, eg, eb, if chk_hovered { 255 } else { 230 }),
+                None => (148, 163, 184, if chk_hovered { 255 } else { 215 }),
             };
             set_rgba(brush, or, og, ob, oa);
             unsafe {
@@ -4303,16 +4903,32 @@ fn draw_todo_widget(
                         radiusY: chk_rad,
                     },
                     brush,
-                    (1.4 * dpi).max(1.2),
+                    (if chk_hovered { 1.8 } else { 1.4 } * dpi).max(1.2),
                     None,
                 );
             }
         }
 
-        // Píldora de etiqueta de prioridad (solo cuando tiene etiqueta real)
+        // Píldora de etiqueta de prioridad / personalizada
         if let (Some(pr), Some((er, eg, eb))) = (row.tag_pill_rect, row.tag_rgb) {
+            let pill_hovered = matches!(
+                &runtime.todo_hover_zone,
+                Some(TodoHoverZone::TagPill(htid)) if !tid.is_empty() && htid == tid
+            );
             let ph = (pr.bottom - pr.top) * 0.5;
-            set_rgba(brush, er, eg, eb, if done { 40 } else { 74 });
+            set_rgba(
+                brush,
+                er,
+                eg,
+                eb,
+                if done {
+                    44
+                } else if pill_hovered {
+                    118
+                } else {
+                    78
+                },
+            );
             unsafe {
                 ctx.FillRoundedRectangle(
                     &D2D1_ROUNDED_RECT {
@@ -4323,7 +4939,7 @@ fn draw_todo_widget(
                     brush,
                 );
             }
-            set_rgba(brush, er, eg, eb, if done { 115 } else { 220 });
+            set_rgba(brush, er, eg, eb, if done { 125 } else { 230 });
             unsafe {
                 ctx.DrawRoundedRectangle(
                     &D2D1_ROUNDED_RECT {
@@ -4336,6 +4952,14 @@ fn draw_todo_widget(
                     None,
                 );
             }
+            let (tr, tg, tb) = row.tag_text_rgb.unwrap_or_else(|| {
+                let lum = 0.299 * f32::from(er) + 0.587 * f32::from(eg) + 0.114 * f32::from(eb);
+                if lum > 205.0 {
+                    (20, 24, 34)
+                } else {
+                    (248, 250, 252)
+                }
+            });
             draw_text(
                 ctx,
                 gfx,
@@ -4346,7 +4970,7 @@ fn draw_todo_widget(
                 1,
                 false,
                 pr,
-                (248, 250, 252, if done { 165 } else { 250 }),
+                (tr, tg, tb, if done { 165 } else { 250 }),
             );
         }
 
@@ -4439,18 +5063,131 @@ fn draw_todo_widget(
             }
         }
 
-        // Botón eliminar × muy sutil alineado con la primera línea
+        // Botón eliminar × (más visible al pasar el mouse sobre la fila o la X)
+        let del_hovered = matches!(
+            &runtime.todo_hover_zone,
+            Some(TodoHoverZone::Delete(htid)) if !tid.is_empty() && htid == tid
+        );
+        let del_col = if del_hovered {
+            (248, 113, 113, 250)
+        } else if is_row_hovered {
+            (203, 213, 225, 195)
+        } else {
+            (148, 163, 184, 82)
+        };
         draw_text(
             ctx,
             gfx,
             brush,
             "×",
             11.5 * dpi,
-            false,
+            del_hovered,
             1,
             false,
             row.del_rect,
-            (148, 163, 184, 72),
+            del_col,
+        );
+
+        // Línea azul cian indicando dónde caerá la tarea arrastrada
+        if runtime.todo_drag_active && runtime.todo_drag_target_slot == Some(slot_idx) {
+            set_rgba(brush, 56, 189, 248, 245);
+            unsafe {
+                ctx.DrawLine(
+                    Vector2 {
+                        x: inner.left + 2.0 * dpi,
+                        y: row.y1,
+                    },
+                    Vector2 {
+                        x: row.del_rect.right,
+                        y: row.y1,
+                    },
+                    brush,
+                    2.2 * dpi,
+                    Some(stroke),
+                );
+            }
+        }
+    }
+    if runtime.todo_drag_active
+        && runtime.todo_drag_target_slot == Some(rows.len())
+        && !rows.is_empty()
+    {
+        if let Some(last) = rows.last() {
+            set_rgba(brush, 56, 189, 248, 245);
+            unsafe {
+                ctx.DrawLine(
+                    Vector2 {
+                        x: inner.left + 2.0 * dpi,
+                        y: last.y2 + 1.0 * dpi,
+                    },
+                    Vector2 {
+                        x: last.del_rect.right,
+                        y: last.y2 + 1.0 * dpi,
+                    },
+                    brush,
+                    2.2 * dpi,
+                    Some(stroke),
+                );
+            }
+        }
+    }
+
+    if let Some((track_r, up_r, down_r, thumb_r)) = scroll_rects {
+        let up_h = matches!(runtime.todo_hover_zone, Some(TodoHoverZone::ScrollUp));
+        let dn_h = matches!(runtime.todo_hover_zone, Some(TodoHoverZone::ScrollDown));
+        set_rgba(brush, 255, 255, 255, 14);
+        unsafe {
+            ctx.FillRoundedRectangle(
+                &D2D1_ROUNDED_RECT {
+                    rect: track_r,
+                    radiusX: 4.0 * dpi,
+                    radiusY: 4.0 * dpi,
+                },
+                brush,
+            );
+        }
+        set_rgba(brush, 148, 163, 184, 150);
+        unsafe {
+            ctx.FillRoundedRectangle(
+                &D2D1_ROUNDED_RECT {
+                    rect: thumb_r,
+                    radiusX: 4.0 * dpi,
+                    radiusY: 4.0 * dpi,
+                },
+                brush,
+            );
+        }
+        draw_text(
+            ctx,
+            gfx,
+            brush,
+            "▲",
+            8.0 * dpi,
+            up_h,
+            1,
+            false,
+            up_r,
+            if up_h {
+                (248, 250, 252, 245)
+            } else {
+                (148, 163, 184, 185)
+            },
+        );
+        draw_text(
+            ctx,
+            gfx,
+            brush,
+            "▼",
+            8.0 * dpi,
+            dn_h,
+            1,
+            false,
+            down_r,
+            if dn_h {
+                (248, 250, 252, 245)
+            } else {
+                (148, 163, 184, 185)
+            },
         );
     }
 
@@ -4532,7 +5269,8 @@ fn draw_todo_widget(
                 (248, 250, 252, 250)
             },
         );
-        let (_, tag_lbl, (tr, tg, tb)) = PRIORITY_TAGS[runtime.todo_tag_idx % PRIORITY_TAGS.len()];
+        let (_, tag_lbl, _, (tr, tg, tb)) =
+            PRIORITY_TAGS[runtime.todo_tag_idx % PRIORITY_TAGS.len()];
         set_rgba(brush, tr, tg, tb, 185);
         unsafe {
             ctx.FillRoundedRectangle(
@@ -5472,18 +6210,793 @@ pub enum WidgetClickOutcome {
     ReloadConfig,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum WidgetMoveOutcome {
+    None,
+    Repaint,
+}
+
 fn pt_in(x: f32, y: f32, r: D2D_RECT_F) -> bool {
     x >= r.left && x <= r.right && y >= r.top && y <= r.bottom
 }
 
+fn todo_scale_params(cfg: &Config) -> (f32, f32) {
+    let font_scale = cfg
+        .raw_data()
+        .pointer("/widgets/todo_list/font_scale")
+        .and_then(|v| v.as_f64())
+        .unwrap_or(1.0)
+        .clamp(0.60, 1.85) as f32;
+    let item_spacing = cfg
+        .raw_data()
+        .pointer("/widgets/todo_list/item_spacing")
+        .and_then(|v| v.as_f64())
+        .unwrap_or(1.0)
+        .clamp(0.55, 2.5) as f32;
+    (font_scale, item_spacing)
+}
+
+fn todo_rows_and_scroll(
+    cfg: &Config,
+    inner: D2D_RECT_F,
+    dpi: f32,
+    scroll: usize,
+) -> (Vec<TodoRowLayout>, Option<TodoScrollRects>, usize) {
+    let (font_scale, item_spacing) = todo_scale_params(cfg);
+    let (rows, _, total_count, needs_scroll) = todo_compute_rows_with_scroll(
+        cfg,
+        inner,
+        dpi,
+        font_scale,
+        item_spacing,
+        scroll,
+        true,
+        false,
+    );
+    let (rows, total_count, needs_scroll) = if needs_scroll {
+        let (rows2, _, tc2, ns2) = todo_compute_rows_with_scroll(
+            cfg,
+            inner,
+            dpi,
+            font_scale,
+            item_spacing,
+            scroll,
+            true,
+            true,
+        );
+        (rows2, tc2, ns2)
+    } else {
+        (rows, total_count, needs_scroll)
+    };
+    let scroll_rects = if needs_scroll {
+        todo_scroll_track_rects(cfg, inner, dpi, total_count, rows.len(), scroll)
+    } else {
+        None
+    };
+    (rows, scroll_rects, total_count)
+}
+
+fn todo_custom_tags(cfg: &Config) -> Vec<(String, String, String, String)> {
+    cfg.raw_data()
+        .pointer("/widgets/todo_list/custom_tags")
+        .and_then(|v| v.as_array())
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|t| {
+                    let key = t
+                        .get("id")
+                        .or_else(|| t.get("key"))
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("")
+                        .trim()
+                        .to_string();
+                    let lbl = t
+                        .get("label")
+                        .or_else(|| t.get("name"))
+                        .and_then(|v| v.as_str())
+                        .unwrap_or(&key)
+                        .trim()
+                        .to_string();
+                    let col = t
+                        .get("color")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("#3b82f6")
+                        .trim()
+                        .to_string();
+                    let tcol = t
+                        .get("text_color")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("")
+                        .trim()
+                        .to_string();
+                    if key.is_empty() && lbl.is_empty() {
+                        None
+                    } else {
+                        Some((
+                            if key.is_empty() { lbl.clone() } else { key },
+                            lbl,
+                            col,
+                            tcol,
+                        ))
+                    }
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+fn todo_apply_task_tag(
+    config_path: &Path,
+    tid: &str,
+    tag_id: &str,
+    tag_lbl: &str,
+    tag_col: &str,
+    tag_text_col: Option<&str>,
+) -> bool {
+    Config::mutate_file(config_path, |root| {
+        let todo = &mut root["widgets"]["todo_list"];
+        todo_store::ensure_todo_structure(todo);
+        if let Some(nbs) = todo.get_mut("notebooks").and_then(|v| v.as_array_mut()) {
+            for nb in nbs.iter_mut() {
+                if let Some(arr) = nb.get_mut("tasks").and_then(|v| v.as_array_mut()) {
+                    for t in arr.iter_mut() {
+                        if t.get("id").and_then(|v| v.as_str()) == Some(tid) {
+                            t["tag"] = json!(tag_id);
+                            t["tag_label"] = json!(tag_lbl);
+                            t["tag_color"] = json!(tag_col);
+                            if let Some(tc) = tag_text_col.filter(|s| !s.is_empty()) {
+                                t["tag_text_color"] = json!(tc);
+                            } else if let Some(obj) = t.as_object_mut() {
+                                obj.remove("tag_text_color");
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        todo_store::ensure_todo_structure(todo);
+        Ok(())
+    })
+    .is_ok()
+}
+
+fn todo_move_task_to_notebook(config_path: &Path, tid: &str, target_nb_id: &str) -> bool {
+    Config::mutate_file(config_path, |root| {
+        let todo = &mut root["widgets"]["todo_list"];
+        todo_store::ensure_todo_structure(todo);
+        let mut extracted: Option<Value> = None;
+        if let Some(nbs) = todo.get_mut("notebooks").and_then(|v| v.as_array_mut()) {
+            for nb in nbs.iter_mut() {
+                if let Some(arr) = nb.get_mut("tasks").and_then(|v| v.as_array_mut()) {
+                    if let Some(pos) = arr
+                        .iter()
+                        .position(|t| t.get("id").and_then(|v| v.as_str()) == Some(tid))
+                    {
+                        extracted = Some(arr.remove(pos));
+                        break;
+                    }
+                }
+            }
+            if let Some(task_val) = extracted {
+                for nb in nbs.iter_mut() {
+                    if nb.get("id").and_then(|v| v.as_str()) == Some(target_nb_id) {
+                        if let Some(arr) = nb.get_mut("tasks").and_then(|v| v.as_array_mut()) {
+                            arr.insert(0, task_val);
+                        } else {
+                            nb["tasks"] = json!([task_val]);
+                        }
+                        break;
+                    }
+                }
+            }
+        }
+        todo_store::ensure_todo_structure(todo);
+        Ok(())
+    })
+    .is_ok()
+}
+
+fn reorder_visible_slot<T, F: Fn(&T) -> &str>(
+    arr: &mut Vec<T>,
+    get_id: F,
+    src_id: &str,
+    visible_ids: &[String],
+    target_slot: usize,
+) -> bool {
+    let Some(src_pos) = arr.iter().position(|x| get_id(x) == src_id) else {
+        return false;
+    };
+    let anchor: Option<(String, bool)> = if target_slot < visible_ids.len() {
+        Some((visible_ids[target_slot].clone(), false))
+    } else {
+        visible_ids.last().map(|last| (last.clone(), true))
+    };
+    let Some((anchor_id, insert_after)) = anchor else {
+        return false;
+    };
+    if anchor_id == src_id && !insert_after {
+        return false;
+    }
+    let item = arr.remove(src_pos);
+    let insert_at = if let Some(apos) = arr.iter().position(|x| get_id(x) == anchor_id) {
+        if insert_after {
+            apos + 1
+        } else {
+            apos
+        }
+    } else {
+        arr.len()
+    };
+    let clamped = insert_at.min(arr.len());
+    arr.insert(clamped, item);
+    clamped != src_pos
+}
+
+fn todo_reorder_task_slot(
+    config_path: &Path,
+    src_tid: &str,
+    visible_ids: &[String],
+    target_slot: usize,
+) -> bool {
+    let mut changed = false;
+    let ok = Config::mutate_file(config_path, |root| {
+        let todo = &mut root["widgets"]["todo_list"];
+        todo_store::ensure_todo_structure(todo);
+        let act_id = todo
+            .get("active_notebook_id")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string();
+        if let Some(nbs) = todo.get_mut("notebooks").and_then(|v| v.as_array_mut()) {
+            for nb in nbs.iter_mut() {
+                let nid = nb.get("id").and_then(|v| v.as_str()).unwrap_or("");
+                if !act_id.is_empty() && nid != act_id {
+                    continue;
+                }
+                if let Some(arr) = nb.get_mut("tasks").and_then(|v| v.as_array_mut()) {
+                    changed = reorder_visible_slot(
+                        arr,
+                        |t| t.get("id").and_then(|v| v.as_str()).unwrap_or(""),
+                        src_tid,
+                        visible_ids,
+                        target_slot,
+                    );
+                }
+            }
+        }
+        todo_store::ensure_todo_structure(todo);
+        Ok(())
+    })
+    .is_ok();
+    ok && changed
+}
+
+fn todo_swap_active_notebook(config_path: &Path, dir: isize) -> bool {
+    let mut changed = false;
+    let ok = Config::mutate_file(config_path, |root| {
+        let todo = &mut root["widgets"]["todo_list"];
+        todo_store::ensure_todo_structure(todo);
+        let act_id = todo
+            .get("active_notebook_id")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string();
+        if let Some(nbs) = todo.get_mut("notebooks").and_then(|v| v.as_array_mut()) {
+            if let Some(pos) = nbs
+                .iter()
+                .position(|n| n.get("id").and_then(|v| v.as_str()) == Some(act_id.as_str()))
+            {
+                let next = (pos as isize) + dir;
+                if next >= 0 && (next as usize) < nbs.len() {
+                    nbs.swap(pos, next as usize);
+                    changed = true;
+                }
+            }
+        }
+        todo_store::ensure_todo_structure(todo);
+        Ok(())
+    })
+    .is_ok();
+    ok && changed
+}
+
+#[allow(clippy::too_many_arguments)]
+fn todo_open_task_menu(
+    gfx: &GfxContext,
+    owner_hwnd: HWND,
+    cfg: &Config,
+    config_path: &Path,
+    tid: &str,
+    ttext: &str,
+    cur_tag_label: &str,
+    cur_tag_color: &str,
+    screen_pt: POINT,
+    runtime: &mut SharedWidgetRuntime,
+    dock_hwnd: HWND,
+    include_row_actions: bool,
+) -> WidgetClickOutcome {
+    let custom_tags = todo_custom_tags(cfg);
+    let nbs = todo_notebooks_list(cfg);
+    let active_nb = cfg
+        .raw_data()
+        .pointer("/widgets/todo_list/active_notebook_id")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_string();
+
+    let mut entries = Vec::new();
+    if include_row_actions {
+        entries.push(MenuEntry::header("Tarea"));
+        entries.push(MenuEntry::action(1, "Editar texto"));
+        entries.push(MenuEntry::action(2, "Mover arriba"));
+        entries.push(MenuEntry::action(3, "Mover abajo"));
+        entries.push(MenuEntry::separator());
+    }
+    entries.push(MenuEntry::header("Etiqueta / Prioridad"));
+    for (i, (key, lbl, col_hex, _)) in PRIORITY_TAGS.iter().enumerate() {
+        let checked = if key.is_empty() {
+            cur_tag_label.is_empty() && cur_tag_color.is_empty()
+        } else {
+            cur_tag_label.eq_ignore_ascii_case(lbl)
+        };
+        if key.is_empty() {
+            entries.push(MenuEntry::checked(10 + i, *lbl, checked));
+        } else {
+            entries.push(MenuEntry::checked_swatch(
+                10 + i,
+                *lbl,
+                checked,
+                Some(*col_hex),
+            ));
+        }
+    }
+    for (ci, (_, lbl, col_hex, _)) in custom_tags.iter().enumerate() {
+        if ci < 20 {
+            let checked = cur_tag_label.eq_ignore_ascii_case(lbl);
+            entries.push(MenuEntry::checked_swatch(
+                40 + ci,
+                lbl,
+                checked,
+                Some(col_hex.as_str()),
+            ));
+        }
+    }
+    entries.push(MenuEntry::separator());
+    entries.push(MenuEntry::header("Color rápido"));
+    for (pi, (cname, chex)) in NB_PALETTE.iter().enumerate() {
+        let checked = !cur_tag_color.is_empty() && cur_tag_color.eq_ignore_ascii_case(chex);
+        entries.push(MenuEntry::checked_swatch(
+            70 + pi,
+            *cname,
+            checked,
+            Some(*chex),
+        ));
+    }
+    let other_nbs: Vec<&TodoNotebookTab> = nbs.iter().filter(|n| n.id != active_nb).collect();
+    if !other_nbs.is_empty() {
+        entries.push(MenuEntry::separator());
+        entries.push(MenuEntry::header("Mover a cuaderno"));
+        for (ni, nb) in other_nbs.iter().enumerate() {
+            if ni < 15 {
+                let hex = format!(
+                    "#{:02x}{:02x}{:02x}",
+                    nb.color_rgb.0, nb.color_rgb.1, nb.color_rgb.2
+                );
+                entries.push(MenuEntry::checked_swatch(
+                    100 + ni,
+                    todo_notebook_label(nb),
+                    false,
+                    Some(hex.as_str()),
+                ));
+            }
+        }
+    }
+    if include_row_actions {
+        entries.push(MenuEntry::separator());
+        entries.push(MenuEntry::danger(20, "Eliminar tarea"));
+    }
+
+    let picked = show_context_menu(gfx, owner_hwnd, screen_pt, &entries, 0.90);
+    match picked {
+        Some(1) if include_row_actions => {
+            runtime.todo_input_active = false;
+            runtime.todo_rename_nb_id = None;
+            runtime.todo_edit_task_id = Some(tid.to_string());
+            runtime.todo_edit_buf = ttext.to_string();
+            return WidgetClickOutcome::FocusTyping;
+        }
+        Some(2) | Some(3) if include_row_actions => {
+            let move_up = picked == Some(2);
+            if Config::mutate_file(config_path, |root| {
+                let todo = &mut root["widgets"]["todo_list"];
+                todo_store::ensure_todo_structure(todo);
+                let act_id = todo
+                    .get("active_notebook_id")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_string();
+                if let Some(nbs_arr) = todo.get_mut("notebooks").and_then(|v| v.as_array_mut()) {
+                    for nb in nbs_arr.iter_mut() {
+                        let nid = nb.get("id").and_then(|v| v.as_str()).unwrap_or("");
+                        if !act_id.is_empty() && nid != act_id {
+                            continue;
+                        }
+                        if let Some(arr) = nb.get_mut("tasks").and_then(|v| v.as_array_mut()) {
+                            if let Some(pos) = arr
+                                .iter()
+                                .position(|t| t.get("id").and_then(|v| v.as_str()) == Some(tid))
+                            {
+                                if move_up && pos > 0 {
+                                    arr.swap(pos, pos - 1);
+                                } else if !move_up && pos + 1 < arr.len() {
+                                    arr.swap(pos, pos + 1);
+                                }
+                            }
+                        }
+                    }
+                }
+                todo_store::ensure_todo_structure(todo);
+                Ok(())
+            })
+            .is_ok()
+            {
+                post_reload(dock_hwnd);
+                return WidgetClickOutcome::ReloadConfig;
+            }
+        }
+        Some(code) if (10..10 + PRIORITY_TAGS.len()).contains(&code) => {
+            let (tag_key, _, _, _) = PRIORITY_TAGS[code - 10];
+            let (tag_id, tag_lbl, tag_col) = if tag_key.is_empty() {
+                (String::new(), String::new(), String::new())
+            } else {
+                todo_store::resolve_tag(tag_key)
+            };
+            if todo_apply_task_tag(config_path, tid, &tag_id, &tag_lbl, &tag_col, None) {
+                post_reload(dock_hwnd);
+                return WidgetClickOutcome::ReloadConfig;
+            }
+        }
+        Some(code) if (40..60).contains(&code) => {
+            if let Some((k, l, c, tc)) = custom_tags.get(code - 40) {
+                if todo_apply_task_tag(config_path, tid, k, l, c, Some(tc.as_str())) {
+                    post_reload(dock_hwnd);
+                    return WidgetClickOutcome::ReloadConfig;
+                }
+            }
+        }
+        Some(code) if (70..70 + NB_PALETTE.len()).contains(&code) => {
+            let (_, chex) = NB_PALETTE[code - 70];
+            let next_lbl = if cur_tag_label.is_empty() {
+                "Normal"
+            } else {
+                cur_tag_label
+            };
+            if todo_apply_task_tag(config_path, tid, "normal", next_lbl, chex, None) {
+                post_reload(dock_hwnd);
+                return WidgetClickOutcome::ReloadConfig;
+            }
+        }
+        Some(code) if (100..115).contains(&code) => {
+            if let Some(nb) = other_nbs.get(code - 100) {
+                if todo_move_task_to_notebook(config_path, tid, &nb.id) {
+                    post_reload(dock_hwnd);
+                    return WidgetClickOutcome::ReloadConfig;
+                }
+            }
+        }
+        Some(20) if include_row_actions => {
+            let nb_arg = if active_nb.is_empty() {
+                None
+            } else {
+                Some(active_nb.as_str())
+            };
+            if todo_store::delete_task(config_path, tid, nb_arg).is_ok() {
+                post_reload(dock_hwnd);
+                return WidgetClickOutcome::ReloadConfig;
+            }
+        }
+        _ => {}
+    }
+    WidgetClickOutcome::None
+}
+
+#[allow(clippy::too_many_arguments)]
+fn todo_open_notebooks_menu(
+    gfx: &GfxContext,
+    owner_hwnd: HWND,
+    cfg: &Config,
+    config_path: &Path,
+    screen_pt: POINT,
+    runtime: &mut SharedWidgetRuntime,
+    dock_hwnd: HWND,
+) -> WidgetClickOutcome {
+    let nbs = todo_notebooks_list(cfg);
+    let active_id = cfg
+        .raw_data()
+        .pointer("/widgets/todo_list/active_notebook_id")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_string();
+    let active_nb = nbs
+        .iter()
+        .find(|n| n.id == active_id)
+        .or_else(|| nbs.first())
+        .cloned();
+    let show_completed = cfg
+        .raw_data()
+        .pointer("/widgets/todo_list/show_completed")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    let auto_grow = cfg
+        .raw_data()
+        .pointer("/widgets/todo_list/auto_grow")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(true);
+
+    let mut entries = vec![
+        MenuEntry::header("Cuadernos y Lista"),
+        MenuEntry::action(1, "Crear nuevo cuaderno"),
+    ];
+    if let Some(ref cur) = active_nb {
+        entries.push(MenuEntry::action(2, format!("Renombrar \"{}\"", cur.name)));
+        entries.push(MenuEntry::action(3, "Mover cuaderno a la izquierda"));
+        entries.push(MenuEntry::action(4, "Mover cuaderno a la derecha"));
+        if nbs.len() > 1 {
+            entries.push(MenuEntry::danger(5, format!("Eliminar \"{}\"", cur.name)));
+        }
+        entries.push(MenuEntry::separator());
+        entries.push(MenuEntry::header("Color del cuaderno"));
+        let cur_hex = format!(
+            "#{:02x}{:02x}{:02x}",
+            cur.color_rgb.0, cur.color_rgb.1, cur.color_rgb.2
+        );
+        for (pi, (cname, chex)) in NB_PALETTE.iter().enumerate() {
+            entries.push(MenuEntry::checked_swatch(
+                20 + pi,
+                *cname,
+                cur_hex.eq_ignore_ascii_case(chex),
+                Some(*chex),
+            ));
+        }
+    }
+    entries.push(MenuEntry::separator());
+    entries.push(MenuEntry::checked(
+        6,
+        "Mostrar tareas completadas",
+        show_completed,
+    ));
+    entries.push(MenuEntry::checked(
+        7,
+        "Auto-expandir lista verticalmente",
+        auto_grow,
+    ));
+
+    let picked = show_context_menu(gfx, owner_hwnd, screen_pt, &entries, 0.90);
+    match picked {
+        Some(1) => {
+            let next_num = nbs.len() + 1;
+            let (_, col) = NB_PALETTE[next_num % NB_PALETTE.len()];
+            let new_name = format!("Lista {next_num}");
+            if todo_store::manage_notebook(config_path, "add", &new_name, None, Some(col), true)
+                .is_ok()
+            {
+                runtime.todo_scroll = 0;
+                post_reload(dock_hwnd);
+                return WidgetClickOutcome::ReloadConfig;
+            }
+        }
+        Some(2) => {
+            if let Some(cur) = active_nb {
+                runtime.todo_input_active = false;
+                runtime.todo_edit_task_id = None;
+                runtime.todo_rename_nb_id = Some(cur.id);
+                runtime.todo_rename_buf = cur.name;
+                return WidgetClickOutcome::FocusTyping;
+            }
+        }
+        Some(3) => {
+            if todo_swap_active_notebook(config_path, -1) {
+                post_reload(dock_hwnd);
+                return WidgetClickOutcome::ReloadConfig;
+            }
+        }
+        Some(4) => {
+            if todo_swap_active_notebook(config_path, 1) {
+                post_reload(dock_hwnd);
+                return WidgetClickOutcome::ReloadConfig;
+            }
+        }
+        Some(5) => {
+            if let Some(cur) = active_nb {
+                if todo_store::manage_notebook(config_path, "delete", &cur.id, None, None, false)
+                    .is_ok()
+                {
+                    runtime.todo_scroll = 0;
+                    post_reload(dock_hwnd);
+                    return WidgetClickOutcome::ReloadConfig;
+                }
+            }
+        }
+        Some(6) => {
+            if Config::mutate_file(config_path, |root| {
+                root["widgets"]["todo_list"]["show_completed"] = json!(!show_completed);
+                Ok(())
+            })
+            .is_ok()
+            {
+                post_reload(dock_hwnd);
+                return WidgetClickOutcome::ReloadConfig;
+            }
+        }
+        Some(7) => {
+            if Config::mutate_file(config_path, |root| {
+                root["widgets"]["todo_list"]["auto_grow"] = json!(!auto_grow);
+                Ok(())
+            })
+            .is_ok()
+            {
+                post_reload(dock_hwnd);
+                return WidgetClickOutcome::ReloadConfig;
+            }
+        }
+        Some(code) if (20..20 + NB_PALETTE.len()).contains(&code) => {
+            if let Some(cur) = active_nb {
+                let (_, chex) = NB_PALETTE[code - 20];
+                if todo_store::manage_notebook(
+                    config_path,
+                    "color",
+                    &cur.id,
+                    None,
+                    Some(chex),
+                    false,
+                )
+                .is_ok()
+                {
+                    post_reload(dock_hwnd);
+                    return WidgetClickOutcome::ReloadConfig;
+                }
+            }
+        }
+        _ => {}
+    }
+    WidgetClickOutcome::None
+}
+
+pub fn commit_all_inline_edits(
+    config_path: &Path,
+    runtime: &mut SharedWidgetRuntime,
+    dock_hwnd: HWND,
+) -> bool {
+    let mut reloaded = false;
+    if let Some(edit_tid) = runtime.todo_edit_task_id.take() {
+        let new_text = runtime.todo_edit_buf.trim().to_string();
+        runtime.todo_edit_buf.clear();
+        if !new_text.is_empty()
+            && Config::mutate_file(config_path, |root| {
+                let todo = &mut root["widgets"]["todo_list"];
+                todo_store::ensure_todo_structure(todo);
+                if let Some(nbs) = todo.get_mut("notebooks").and_then(|v| v.as_array_mut()) {
+                    for nb in nbs.iter_mut() {
+                        if let Some(arr) = nb.get_mut("tasks").and_then(|v| v.as_array_mut()) {
+                            for t in arr.iter_mut() {
+                                if t.get("id").and_then(|v| v.as_str()) == Some(edit_tid.as_str()) {
+                                    t["text"] = json!(new_text);
+                                }
+                            }
+                        }
+                    }
+                }
+                todo_store::ensure_todo_structure(todo);
+                Ok(())
+            })
+            .is_ok()
+        {
+            reloaded = true;
+        }
+    }
+    if let Some(nb_id) = runtime.todo_rename_nb_id.take() {
+        let new_name = runtime.todo_rename_buf.trim().to_string();
+        runtime.todo_rename_buf.clear();
+        if !new_name.is_empty()
+            && todo_store::manage_notebook(
+                config_path,
+                "rename",
+                &nb_id,
+                Some(&new_name),
+                None,
+                false,
+            )
+            .is_ok()
+        {
+            reloaded = true;
+        }
+    }
+    if runtime.todo_input_active {
+        runtime.todo_input_active = false;
+        let text = runtime.todo_input.trim().to_string();
+        runtime.todo_input.clear();
+        if !text.is_empty() {
+            let active_nb = Config::load(config_path)
+                .ok()
+                .and_then(|c| {
+                    c.raw_data()
+                        .pointer("/widgets/todo_list/active_notebook_id")
+                        .and_then(|v| v.as_str())
+                        .map(str::to_string)
+                })
+                .unwrap_or_else(|| "General".to_string());
+            let tag_id = PRIORITY_TAGS[runtime.todo_tag_idx % PRIORITY_TAGS.len()]
+                .0
+                .to_string();
+            if todo_store::add_task(
+                config_path,
+                &AddTaskOpts {
+                    text,
+                    notebook: active_nb,
+                    tag: tag_id,
+                    source: "widget".into(),
+                    deduplicate: true,
+                    ..Default::default()
+                },
+            )
+            .map(|v| v.get("added").and_then(|b| b.as_bool()).unwrap_or(false))
+            .unwrap_or(false)
+            {
+                reloaded = true;
+            }
+        }
+    }
+    if let Some(edit_id) = runtime.note_edit_id.take() {
+        let content = runtime.note_edit_buf.clone();
+        runtime.note_edit_buf.clear();
+        let first_line = content
+            .lines()
+            .next()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| s.chars().take(36).collect::<String>());
+        if Config::mutate_file(config_path, |root| {
+            if let Some(arr) = root
+                .pointer_mut("/widgets/notes/notes")
+                .and_then(|v| v.as_array_mut())
+            {
+                for item in arr.iter_mut() {
+                    if item.get("id").and_then(|v| v.as_str()) == Some(edit_id.as_str()) {
+                        item["content"] = json!(content);
+                        if let Some(ref title) = first_line {
+                            let cur_t = item.get("title").and_then(|v| v.as_str()).unwrap_or("");
+                            if cur_t.is_empty() || cur_t == "Nueva nota" {
+                                item["title"] = json!(title);
+                            }
+                        }
+                        break;
+                    }
+                }
+            }
+            Ok(())
+        })
+        .is_ok()
+        {
+            reloaded = true;
+        }
+    }
+    if reloaded {
+        post_reload(dock_hwnd);
+    }
+    reloaded
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn handle_widget_click(
+    gfx: &GfxContext,
+    owner_hwnd: HWND,
     cfg: &Config,
     config_path: &Path,
     id: &str,
     rect: D2D_RECT_F,
     px: f32,
     py: f32,
+    screen_pt: POINT,
     runtime: &mut SharedWidgetRuntime,
     dock_hwnd: HWND,
     log: &mut dyn FnMut(&str),
@@ -5535,9 +7048,27 @@ pub fn handle_widget_click(
             }
         }
         "todo_list" => {
+            runtime.hide_todo_tooltip();
+            let gear_r = todo_gear_rect(inner, dpi);
+            if pt_in(px, py, gear_r) {
+                if commit_all_inline_edits(config_path, runtime, dock_hwnd) {
+                    return WidgetClickOutcome::ReloadConfig;
+                }
+                return todo_open_notebooks_menu(
+                    gfx,
+                    owner_hwnd,
+                    cfg,
+                    config_path,
+                    screen_pt,
+                    runtime,
+                    dock_hwnd,
+                );
+            }
+
             let (clear_r, toggle_r) = todo_header_action_rects(cfg, inner, dpi);
             if clear_r.right > clear_r.left && pt_in(px, py, clear_r) {
                 runtime.todo_input_active = false;
+                runtime.todo_rename_nb_id = None;
                 let active_nb = cfg
                     .raw_data()
                     .pointer("/widgets/todo_list/active_notebook_id")
@@ -5550,6 +7081,7 @@ pub fn handle_widget_click(
             }
             if pt_in(px, py, toggle_r) {
                 runtime.todo_input_active = false;
+                runtime.todo_rename_nb_id = None;
                 let cur = cfg
                     .raw_data()
                     .get("widgets")
@@ -5571,48 +7103,50 @@ pub fn handle_widget_click(
 
             // Click en pestañas de cuadernos o botón '+'
             let (nb_pills, plus_opt, _) = todo_notebook_rects(cfg, inner, dpi);
-            for (nb, r) in &nb_pills {
-                if pt_in(px, py, *r) {
-                    runtime.todo_input_active = false;
-                    runtime.todo_scroll = 0;
-                    let nb_name = nb.name.clone();
-                    if todo_store::manage_notebook(
-                        config_path,
-                        "select",
-                        &nb_name,
-                        None,
-                        None,
-                        true,
-                    )
-                    .is_ok()
-                    {
-                        post_reload(dock_hwnd);
-                        return WidgetClickOutcome::ReloadConfig;
+            if runtime.todo_rename_nb_id.is_none() {
+                for (nb, r) in &nb_pills {
+                    if pt_in(px, py, *r) {
+                        let _ = commit_all_inline_edits(config_path, runtime, dock_hwnd);
+                        runtime.todo_scroll = 0;
+                        let nb_id = nb.id.clone();
+                        if todo_store::manage_notebook(
+                            config_path,
+                            "switch",
+                            &nb_id,
+                            None,
+                            None,
+                            true,
+                        )
+                        .is_ok()
+                        {
+                            post_reload(dock_hwnd);
+                            return WidgetClickOutcome::ReloadConfig;
+                        }
+                        return WidgetClickOutcome::None;
                     }
-                    return WidgetClickOutcome::None;
                 }
-            }
-            if let Some(pr) = plus_opt {
-                if pt_in(px, py, pr) {
-                    runtime.todo_input_active = false;
-                    let next_num = nb_pills.len() + 1;
-                    let colors = ["#60a5fa", "#a855f7", "#10b981", "#f59e0b", "#ec4899"];
-                    let col = colors[next_num % colors.len()];
-                    let new_name = format!("Lista {next_num}");
-                    if todo_store::manage_notebook(
-                        config_path,
-                        "create",
-                        &new_name,
-                        None,
-                        Some(col),
-                        true,
-                    )
-                    .is_ok()
-                    {
-                        post_reload(dock_hwnd);
-                        return WidgetClickOutcome::ReloadConfig;
+                if let Some(pr) = plus_opt {
+                    if pt_in(px, py, pr) {
+                        let _ = commit_all_inline_edits(config_path, runtime, dock_hwnd);
+                        let next_num = nb_pills.len() + 1;
+                        let (_, col) = NB_PALETTE[next_num % NB_PALETTE.len()];
+                        let new_name = format!("Lista {next_num}");
+                        if todo_store::manage_notebook(
+                            config_path,
+                            "add",
+                            &new_name,
+                            None,
+                            Some(col),
+                            true,
+                        )
+                        .is_ok()
+                        {
+                            runtime.todo_scroll = 0;
+                            post_reload(dock_hwnd);
+                            return WidgetClickOutcome::ReloadConfig;
+                        }
+                        return WidgetClickOutcome::None;
                     }
-                    return WidgetClickOutcome::None;
                 }
             }
 
@@ -5625,36 +7159,39 @@ pub fn handle_widget_click(
                 if pt_in(px, py, inp_r) {
                     return WidgetClickOutcome::FocusTyping;
                 }
-                runtime.todo_input_active = false;
+                if commit_all_inline_edits(config_path, runtime, dock_hwnd) {
+                    return WidgetClickOutcome::ReloadConfig;
+                }
             } else {
                 let fab = todo_add_fab_rect(inner, dpi);
                 if pt_in(px, py, fab) {
+                    let _ = commit_all_inline_edits(config_path, runtime, dock_hwnd);
                     runtime.todo_input_active = true;
                     return WidgetClickOutcome::FocusTyping;
                 }
             }
 
-            let font_scale = cfg
-                .raw_data()
-                .pointer("/widgets/todo_list/font_scale")
-                .and_then(|v| v.as_f64())
-                .unwrap_or(1.0)
-                .clamp(0.60, 1.85) as f32;
-            let item_spacing = cfg
-                .raw_data()
-                .pointer("/widgets/todo_list/item_spacing")
-                .and_then(|v| v.as_f64())
-                .unwrap_or(1.0)
-                .clamp(0.55, 2.5) as f32;
-            let (rows, _) = todo_compute_rows(
-                cfg,
-                inner,
-                dpi,
-                font_scale,
-                item_spacing,
-                runtime.todo_scroll,
-                true,
-            );
+            let (rows, scroll_rects, total_count) =
+                todo_rows_and_scroll(cfg, inner, dpi, runtime.todo_scroll);
+            if let Some((track_r, up_r, down_r, _)) = scroll_rects {
+                let max_scroll = total_count.saturating_sub(rows.len().max(1));
+                if pt_in(px, py, up_r) {
+                    runtime.todo_scroll = runtime.todo_scroll.saturating_sub(1);
+                    return WidgetClickOutcome::Repaint;
+                }
+                if pt_in(px, py, down_r) {
+                    runtime.todo_scroll = (runtime.todo_scroll + 1).min(max_scroll);
+                    return WidgetClickOutcome::Repaint;
+                }
+                if pt_in(px, py, track_r) {
+                    let frac = ((py - track_r.top) / (track_r.bottom - track_r.top).max(1.0))
+                        .clamp(0.0, 1.0);
+                    runtime.todo_scroll =
+                        ((frac * max_scroll as f32).round() as usize).min(max_scroll);
+                    return WidgetClickOutcome::Repaint;
+                }
+            }
+
             if let Some(row) = rows.iter().find(|r| py >= r.y1 && py <= r.y2) {
                 if let Some(task_obj) = cfg
                     .raw_data()
@@ -5670,21 +7207,86 @@ pub fn handle_widget_click(
                         .pointer("/widgets/todo_list/active_notebook_id")
                         .and_then(|v| v.as_str());
                     if !tid.is_empty() {
-                        if px >= row.del_rect.left - 2.0 * dpi {
+                        let chk_hit = D2D_RECT_F {
+                            left: row.chk_rect.left - 3.0 * dpi,
+                            top: row.chk_rect.top - 3.0 * dpi,
+                            right: row.chk_rect.right + 3.0 * dpi,
+                            bottom: row.chk_rect.bottom + 3.0 * dpi,
+                        };
+                        let del_hit = D2D_RECT_F {
+                            left: row.del_rect.left - 2.0 * dpi,
+                            top: row.del_rect.top - 2.0 * dpi,
+                            right: row.del_rect.right + 2.0 * dpi,
+                            bottom: row.del_rect.bottom + 2.0 * dpi,
+                        };
+                        if pt_in(px, py, chk_hit) {
+                            let _ = commit_all_inline_edits(config_path, runtime, dock_hwnd);
+                            if todo_store::set_task_done(config_path, tid, !cur_done, active_nb)
+                                .is_ok()
+                            {
+                                post_reload(dock_hwnd);
+                                return WidgetClickOutcome::ReloadConfig;
+                            }
+                            return WidgetClickOutcome::Repaint;
+                        }
+                        if pt_in(px, py, del_hit) {
+                            let _ = commit_all_inline_edits(config_path, runtime, dock_hwnd);
                             if todo_store::delete_task(config_path, tid, active_nb).is_ok() {
                                 post_reload(dock_hwnd);
                                 return WidgetClickOutcome::ReloadConfig;
                             }
-                        } else if todo_store::set_task_done(config_path, tid, !cur_done, active_nb)
-                            .is_ok()
-                        {
-                            post_reload(dock_hwnd);
-                            return WidgetClickOutcome::ReloadConfig;
+                            return WidgetClickOutcome::Repaint;
                         }
+                        if let Some(tpr) = row.tag_pill_rect {
+                            if pt_in(px, py, tpr) {
+                                let _ = commit_all_inline_edits(config_path, runtime, dock_hwnd);
+                                let ttext =
+                                    task_obj.get("text").and_then(|v| v.as_str()).unwrap_or("");
+                                let cur_lbl = task_obj
+                                    .get("tag_label")
+                                    .and_then(|v| v.as_str())
+                                    .unwrap_or("");
+                                let cur_col = task_obj
+                                    .get("tag_color")
+                                    .and_then(|v| v.as_str())
+                                    .unwrap_or("");
+                                return todo_open_task_menu(
+                                    gfx,
+                                    owner_hwnd,
+                                    cfg,
+                                    config_path,
+                                    tid,
+                                    ttext,
+                                    cur_lbl,
+                                    cur_col,
+                                    screen_pt,
+                                    runtime,
+                                    dock_hwnd,
+                                    false,
+                                );
+                            }
+                        }
+                        // Si ya se estaba editando ESTA misma tarea, seguir editando
+                        if runtime.todo_edit_task_id.as_deref() == Some(tid) {
+                            return WidgetClickOutcome::FocusTyping;
+                        }
+                        let _ = commit_all_inline_edits(config_path, runtime, dock_hwnd);
+                        // Preparar posible arrastre vertical (> 6 px) o edición inline al soltar
+                        runtime.todo_drag_task_id = Some(tid.to_string());
+                        runtime.todo_drag_start_y = py;
+                        runtime.todo_drag_cur_y = py;
+                        runtime.todo_drag_active = false;
+                        runtime.todo_drag_target_slot = None;
+                        return WidgetClickOutcome::Repaint;
                     }
                 }
             }
-            return WidgetClickOutcome::Repaint;
+            if runtime.has_active_inline_edit()
+                && commit_all_inline_edits(config_path, runtime, dock_hwnd)
+            {
+                return WidgetClickOutcome::ReloadConfig;
+            }
+            return WidgetClickOutcome::None;
         }
         "notes" => {
             let wobj = cfg.raw_data().get("widgets").and_then(|w| w.get("notes"));
@@ -6035,27 +7637,8 @@ pub fn handle_widget_right_click(
 
     match id {
         "todo_list" => {
-            let font_scale = cfg
-                .raw_data()
-                .pointer("/widgets/todo_list/font_scale")
-                .and_then(|v| v.as_f64())
-                .unwrap_or(1.0)
-                .clamp(0.60, 1.85) as f32;
-            let item_spacing = cfg
-                .raw_data()
-                .pointer("/widgets/todo_list/item_spacing")
-                .and_then(|v| v.as_f64())
-                .unwrap_or(1.0)
-                .clamp(0.55, 2.5) as f32;
-            let (rows, _) = todo_compute_rows(
-                cfg,
-                inner,
-                dpi,
-                font_scale,
-                item_spacing,
-                runtime.todo_scroll,
-                true,
-            );
+            runtime.hide_todo_tooltip();
+            let (rows, _, _) = todo_rows_and_scroll(cfg, inner, dpi, runtime.todo_scroll);
             if let Some(row) = rows.iter().find(|r| py >= r.y1 && py <= r.y2) {
                 let task_idx = row.task_idx;
                 let task_obj = cfg
@@ -6066,128 +7649,50 @@ pub fn handle_widget_right_click(
                     .and_then(|v| v.as_str())
                     .unwrap_or("")
                     .to_string();
+                if tid.is_empty() {
+                    return None;
+                }
                 let ttext = task_obj
                     .get("text")
                     .and_then(|v| v.as_str())
                     .unwrap_or("")
                     .to_string();
-                let active_nb = cfg
-                    .raw_data()
-                    .pointer("/widgets/todo_list/active_notebook_id")
+                let cur_lbl = task_obj
+                    .get("tag_label")
                     .and_then(|v| v.as_str())
-                    .map(str::to_string);
-                if tid.is_empty() {
-                    return None;
-                }
-                let entries = vec![
-                    MenuEntry::header("Tarea"),
-                    MenuEntry::action(1, "Editar texto"),
-                    MenuEntry::action(2, "Mover arriba"),
-                    MenuEntry::action(3, "Mover abajo"),
-                    MenuEntry::separator(),
-                    MenuEntry::action(10, "Prioridad: Normal"),
-                    MenuEntry::action(11, "Prioridad: Urgente"),
-                    MenuEntry::action(12, "Prioridad: Importante"),
-                    MenuEntry::action(13, "Prioridad: Enfoque"),
-                    MenuEntry::action(14, "Prioridad: Rápida"),
-                    MenuEntry::separator(),
-                    MenuEntry::danger(20, "Eliminar tarea"),
-                ];
-                let picked = show_context_menu(gfx, owner_hwnd, screen_pt, &entries, 0.88);
-                match picked {
-                    Some(1) => {
-                        runtime.todo_input_active = false;
-                        runtime.todo_edit_task_id = Some(tid);
-                        runtime.todo_edit_buf = ttext;
-                        return Some(WidgetClickOutcome::FocusTyping);
-                    }
-                    Some(2) | Some(3) => {
-                        let move_up = picked == Some(2);
-                        if Config::mutate_file(config_path, |root| {
-                            let todo = &mut root["widgets"]["todo_list"];
-                            todo_store::ensure_todo_structure(todo);
-                            let act_id = todo
-                                .get("active_notebook_id")
-                                .and_then(|v| v.as_str())
-                                .unwrap_or("")
-                                .to_string();
-                            if let Some(nbs) =
-                                todo.get_mut("notebooks").and_then(|v| v.as_array_mut())
-                            {
-                                for nb in nbs.iter_mut() {
-                                    let nid = nb.get("id").and_then(|v| v.as_str()).unwrap_or("");
-                                    if !act_id.is_empty() && nid != act_id {
-                                        continue;
-                                    }
-                                    if let Some(arr) =
-                                        nb.get_mut("tasks").and_then(|v| v.as_array_mut())
-                                    {
-                                        if let Some(pos) = arr.iter().position(|t| {
-                                            t.get("id").and_then(|v| v.as_str())
-                                                == Some(tid.as_str())
-                                        }) {
-                                            if move_up && pos > 0 {
-                                                arr.swap(pos, pos - 1);
-                                            } else if !move_up && pos + 1 < arr.len() {
-                                                arr.swap(pos, pos + 1);
-                                            }
-                                        }
-                                    }
-                                }
-                            }
-                            todo_store::ensure_todo_structure(todo);
-                            Ok(())
-                        })
-                        .is_ok()
-                        {
-                            post_reload(dock_hwnd);
-                            return Some(WidgetClickOutcome::ReloadConfig);
-                        }
-                    }
-                    Some(code @ 10..=14) => {
-                        let (tag_key, _, _) = PRIORITY_TAGS[code - 10];
-                        let (tag_id, tag_lbl, tag_col) = todo_store::resolve_tag(tag_key);
-                        if Config::mutate_file(config_path, |root| {
-                            let todo = &mut root["widgets"]["todo_list"];
-                            todo_store::ensure_todo_structure(todo);
-                            if let Some(nbs) =
-                                todo.get_mut("notebooks").and_then(|v| v.as_array_mut())
-                            {
-                                for nb in nbs.iter_mut() {
-                                    if let Some(arr) =
-                                        nb.get_mut("tasks").and_then(|v| v.as_array_mut())
-                                    {
-                                        for t in arr.iter_mut() {
-                                            if t.get("id").and_then(|v| v.as_str())
-                                                == Some(tid.as_str())
-                                            {
-                                                t["tag"] = json!(tag_id);
-                                                t["tag_label"] = json!(tag_lbl);
-                                                t["tag_color"] = json!(tag_col);
-                                            }
-                                        }
-                                    }
-                                }
-                            }
-                            todo_store::ensure_todo_structure(todo);
-                            Ok(())
-                        })
-                        .is_ok()
-                        {
-                            post_reload(dock_hwnd);
-                            return Some(WidgetClickOutcome::ReloadConfig);
-                        }
-                    }
-                    Some(20)
-                        if todo_store::delete_task(config_path, &tid, active_nb.as_deref())
-                            .is_ok() =>
-                    {
-                        post_reload(dock_hwnd);
-                        return Some(WidgetClickOutcome::ReloadConfig);
-                    }
-                    _ => {}
-                }
-                return Some(WidgetClickOutcome::None);
+                    .unwrap_or("");
+                let cur_col = task_obj
+                    .get("tag_color")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("");
+                return Some(todo_open_task_menu(
+                    gfx,
+                    owner_hwnd,
+                    cfg,
+                    config_path,
+                    &tid,
+                    &ttext,
+                    cur_lbl,
+                    cur_col,
+                    screen_pt,
+                    runtime,
+                    dock_hwnd,
+                    true,
+                ));
+            }
+            let (nb_pills, _, _) = todo_notebook_rects(cfg, inner, dpi);
+            if pt_in(px, py, todo_gear_rect(inner, dpi))
+                || nb_pills.iter().any(|(_, r)| pt_in(px, py, *r))
+            {
+                return Some(todo_open_notebooks_menu(
+                    gfx,
+                    owner_hwnd,
+                    cfg,
+                    config_path,
+                    screen_pt,
+                    runtime,
+                    dock_hwnd,
+                ));
             }
         }
         "quick_access" => {
@@ -6304,7 +7809,7 @@ pub fn handle_todo_wheel(
     runtime: &mut SharedWidgetRuntime,
 ) -> bool {
     let total = todo_filtered_indices(cfg).len();
-    let max_scroll = total.saturating_sub(2);
+    let max_scroll = total.saturating_sub(1);
     let next = if delta_lines < 0 {
         (runtime.todo_scroll + (-delta_lines) as usize).min(max_scroll)
     } else {
@@ -6318,6 +7823,340 @@ pub fn handle_todo_wheel(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
+pub fn handle_widget_mousemove(
+    cfg: &Config,
+    id: &str,
+    rect: D2D_RECT_F,
+    px: f32,
+    py: f32,
+    screen_pt: POINT,
+    host_win_rect: (i32, i32, i32, i32),
+    runtime: &mut SharedWidgetRuntime,
+) -> WidgetMoveOutcome {
+    if id != "todo_list" {
+        return WidgetMoveOutcome::None;
+    }
+    let dpi = system_dpi_scale();
+    let pad = 12.0 * dpi;
+    let inner = D2D_RECT_F {
+        left: rect.left + pad,
+        top: rect.top + pad,
+        right: rect.right - pad,
+        bottom: rect.bottom - pad,
+    };
+
+    let (rows, scroll_rects, _) = todo_rows_and_scroll(cfg, inner, dpi, runtime.todo_scroll);
+    let mut dirty = false;
+
+    if runtime.todo_drag_task_id.is_some() {
+        runtime.todo_drag_cur_y = py;
+        if !runtime.todo_drag_active && (py - runtime.todo_drag_start_y).abs() > 6.0 * dpi {
+            runtime.todo_drag_active = true;
+            runtime.hide_todo_tooltip();
+            dirty = true;
+        }
+        if runtime.todo_drag_active {
+            let slot = rows
+                .iter()
+                .position(|r| py < (r.y1 + r.y2) * 0.5)
+                .unwrap_or(rows.len());
+            if runtime.todo_drag_target_slot != Some(slot) {
+                runtime.todo_drag_target_slot = Some(slot);
+                dirty = true;
+            }
+        }
+        return if dirty {
+            WidgetMoveOutcome::Repaint
+        } else {
+            WidgetMoveOutcome::None
+        };
+    }
+
+    let (clear_r, toggle_r) = todo_header_action_rects(cfg, inner, dpi);
+    let (nb_pills, plus_opt, _) = todo_notebook_rects(cfg, inner, dpi);
+    let gear_r = todo_gear_rect(inner, dpi);
+
+    let mut next_zone = None;
+    let mut hover_tid: Option<String> = None;
+
+    if pt_in(px, py, gear_r) {
+        next_zone = Some(TodoHoverZone::Gear);
+    } else if clear_r.right > clear_r.left && pt_in(px, py, clear_r) {
+        next_zone = Some(TodoHoverZone::Clear);
+    } else if pt_in(px, py, toggle_r) {
+        next_zone = Some(TodoHoverZone::Filter);
+    } else if runtime.todo_rename_nb_id.is_none() && nb_pills.iter().any(|(_, r)| pt_in(px, py, *r))
+    {
+        if let Some(i) = nb_pills.iter().position(|(_, r)| pt_in(px, py, *r)) {
+            next_zone = Some(TodoHoverZone::Notebook(i));
+        }
+    } else if runtime.todo_rename_nb_id.is_none()
+        && plus_opt.map(|pr| pt_in(px, py, pr)).unwrap_or(false)
+    {
+        next_zone = Some(TodoHoverZone::NewNotebook);
+    } else if !runtime.todo_input_active && pt_in(px, py, todo_add_fab_rect(inner, dpi)) {
+        next_zone = Some(TodoHoverZone::Fab);
+    } else if let Some((_, up_r, down_r, _)) = scroll_rects {
+        if pt_in(px, py, up_r) {
+            next_zone = Some(TodoHoverZone::ScrollUp);
+        } else if pt_in(px, py, down_r) {
+            next_zone = Some(TodoHoverZone::ScrollDown);
+        }
+    }
+
+    if next_zone.is_none() {
+        let tasks = cfg
+            .raw_data()
+            .pointer("/widgets/todo_list/tasks")
+            .and_then(|v| v.as_array())
+            .map(Vec::as_slice)
+            .unwrap_or(&[]);
+        if let Some(row) = rows.iter().find(|r| py >= r.y1 && py <= r.y2) {
+            let tid = tasks
+                .get(row.task_idx)
+                .and_then(|t| t.get("id"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string();
+            if !tid.is_empty() {
+                hover_tid = Some(tid.clone());
+                let chk_hit = D2D_RECT_F {
+                    left: row.chk_rect.left - 3.0 * dpi,
+                    top: row.chk_rect.top - 3.0 * dpi,
+                    right: row.chk_rect.right + 3.0 * dpi,
+                    bottom: row.chk_rect.bottom + 3.0 * dpi,
+                };
+                let del_hit = D2D_RECT_F {
+                    left: row.del_rect.left - 2.0 * dpi,
+                    top: row.del_rect.top - 2.0 * dpi,
+                    right: row.del_rect.right + 2.0 * dpi,
+                    bottom: row.del_rect.bottom + 2.0 * dpi,
+                };
+                if pt_in(px, py, chk_hit) {
+                    next_zone = Some(TodoHoverZone::Checkbox(tid));
+                } else if pt_in(px, py, del_hit) {
+                    next_zone = Some(TodoHoverZone::Delete(tid));
+                } else if row
+                    .tag_pill_rect
+                    .map(|pr| pt_in(px, py, pr))
+                    .unwrap_or(false)
+                {
+                    next_zone = Some(TodoHoverZone::TagPill(tid));
+                } else {
+                    next_zone = Some(TodoHoverZone::Task(tid));
+                }
+            }
+        }
+    }
+
+    runtime.todo_hover_anchor = screen_pt;
+    runtime.todo_hover_host_rect = Some((host_win_rect.0, host_win_rect.2));
+
+    let suppress_tip = runtime.has_active_inline_edit() || crate::menu::is_menu_active();
+    let want_tip_tid = if suppress_tip { None } else { hover_tid };
+    if want_tip_tid != runtime.todo_hover_task_id {
+        runtime.todo_hover_task_id = want_tip_tid.clone();
+        runtime.todo_hover_since = want_tip_tid.as_ref().map(|_| Instant::now());
+        if runtime
+            .todo_tooltip
+            .as_ref()
+            .map(|t| Some(&t.task_id) != want_tip_tid.as_ref())
+            .unwrap_or(false)
+        {
+            runtime.todo_tooltip = None;
+        }
+    }
+
+    if next_zone != runtime.todo_hover_zone {
+        runtime.todo_hover_zone = next_zone;
+        dirty = true;
+    }
+
+    if dirty {
+        WidgetMoveOutcome::Repaint
+    } else {
+        WidgetMoveOutcome::None
+    }
+}
+
+pub fn handle_widget_lbuttonup(
+    cfg: &Config,
+    config_path: &Path,
+    id: &str,
+    rect: D2D_RECT_F,
+    runtime: &mut SharedWidgetRuntime,
+    dock_hwnd: HWND,
+) -> WidgetClickOutcome {
+    if id != "todo_list" {
+        return WidgetClickOutcome::None;
+    }
+    let Some(drag_tid) = runtime.todo_drag_task_id.take() else {
+        return WidgetClickOutcome::None;
+    };
+    let was_active = runtime.todo_drag_active;
+    let target_slot = runtime.todo_drag_target_slot.take();
+    runtime.todo_drag_active = false;
+
+    if was_active {
+        if let Some(slot) = target_slot {
+            let dpi = system_dpi_scale();
+            let pad = 12.0 * dpi;
+            let inner = D2D_RECT_F {
+                left: rect.left + pad,
+                top: rect.top + pad,
+                right: rect.right - pad,
+                bottom: rect.bottom - pad,
+            };
+            let (rows, _, _) = todo_rows_and_scroll(cfg, inner, dpi, runtime.todo_scroll);
+            let tasks = cfg
+                .raw_data()
+                .pointer("/widgets/todo_list/tasks")
+                .and_then(|v| v.as_array())
+                .map(Vec::as_slice)
+                .unwrap_or(&[]);
+            let visible_ids: Vec<String> = rows
+                .iter()
+                .filter_map(|r| {
+                    tasks
+                        .get(r.task_idx)
+                        .and_then(|t| t.get("id"))
+                        .and_then(|v| v.as_str())
+                        .map(str::to_string)
+                })
+                .collect();
+            if todo_reorder_task_slot(config_path, &drag_tid, &visible_ids, slot) {
+                post_reload(dock_hwnd);
+                return WidgetClickOutcome::ReloadConfig;
+            }
+        }
+        return WidgetClickOutcome::Repaint;
+    }
+
+    // Click normal sobre el texto de la tarea -> abrir editor inline
+    let tasks = cfg
+        .raw_data()
+        .pointer("/widgets/todo_list/tasks")
+        .and_then(|v| v.as_array())
+        .map(Vec::as_slice)
+        .unwrap_or(&[]);
+    if let Some(task) = tasks
+        .iter()
+        .find(|t| t.get("id").and_then(|v| v.as_str()) == Some(drag_tid.as_str()))
+    {
+        let ttext = task
+            .get("text")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string();
+        runtime.todo_input_active = false;
+        runtime.todo_rename_nb_id = None;
+        runtime.todo_edit_task_id = Some(drag_tid);
+        runtime.todo_edit_buf = ttext;
+        return WidgetClickOutcome::FocusTyping;
+    }
+    WidgetClickOutcome::Repaint
+}
+
+pub fn sync_todo_tooltip(gfx: &GfxContext, cfg: &Config, runtime: &mut SharedWidgetRuntime) {
+    if runtime.todo_drag_active || runtime.has_active_inline_edit() || crate::menu::is_menu_active()
+    {
+        runtime.todo_tooltip = None;
+        return;
+    }
+    let Some(tid) = runtime.todo_hover_task_id.clone() else {
+        runtime.todo_tooltip = None;
+        return;
+    };
+    let ready = runtime
+        .todo_hover_since
+        .map(|t| t.elapsed() >= Duration::from_millis(220))
+        .unwrap_or(false);
+    if !ready {
+        return;
+    }
+    if runtime
+        .todo_tooltip
+        .as_ref()
+        .map(|tip| tip.task_id == tid)
+        .unwrap_or(false)
+    {
+        return;
+    }
+    let tasks = cfg
+        .raw_data()
+        .pointer("/widgets/todo_list/tasks")
+        .and_then(|v| v.as_array())
+        .map(Vec::as_slice)
+        .unwrap_or(&[]);
+    let Some(task) = tasks
+        .iter()
+        .find(|t| t.get("id").and_then(|v| v.as_str()) == Some(tid.as_str()))
+    else {
+        runtime.todo_tooltip = None;
+        return;
+    };
+    let text = task
+        .get("text")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .trim();
+    if text.is_empty() {
+        runtime.todo_tooltip = None;
+        return;
+    }
+    let done = task.get("done").and_then(|v| v.as_bool()).unwrap_or(false);
+    let tag_lbl = task
+        .get("tag_label")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .trim();
+    let tag_col = task.get("tag_color").and_then(|v| v.as_str()).unwrap_or("");
+    let accent = parse_optional_hex_rgb(tag_col).unwrap_or((59, 130, 246));
+    let meta = match (tag_lbl.is_empty(), done) {
+        (true, true) => "Completada".to_string(),
+        (true, false) => "Tarea pendiente".to_string(),
+        (false, true) => format!("{tag_lbl} · Completada"),
+        (false, false) => tag_lbl.to_string(),
+    };
+    let lines = todo_wrap_lines(text, 44, 6);
+    let d = system_dpi_scale();
+    let max_chars = lines
+        .iter()
+        .map(|l| l.chars().count())
+        .chain(std::iter::once(meta.chars().count()))
+        .max()
+        .unwrap_or(18);
+    let w = ((max_chars as f32 * 6.5 * d + 34.0 * d).clamp(210.0 * d, 360.0 * d)).round() as i32;
+    let h = ((lines.len() as f32 * 16.5 * d + 36.0 * d).clamp(58.0 * d, 190.0 * d)).round() as i32;
+
+    let anchor = runtime.todo_hover_anchor;
+    let hmon = unsafe { MonitorFromPoint(anchor, MONITOR_DEFAULTTONEAREST) };
+    let mut mi = MONITORINFO {
+        cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+        ..Default::default()
+    };
+    let _ = unsafe { GetMonitorInfoW(hmon, &mut mi) };
+    let work = mi.rcWork;
+
+    let (host_left, host_right) = runtime
+        .todo_hover_host_rect
+        .unwrap_or((anchor.x - 40, anchor.x + 40));
+    let gap = (10.0 * d).round() as i32;
+    let mut x = if host_right + gap + w <= work.right {
+        host_right + gap
+    } else if host_left - gap - w >= work.left {
+        host_left - gap - w
+    } else {
+        (anchor.x + gap).min(work.right - w).max(work.left)
+    };
+    x = x.clamp(work.left, (work.right - w).max(work.left));
+    let y = (anchor.y - h / 2).clamp(work.top, (work.bottom - h).max(work.top));
+
+    runtime.todo_tooltip =
+        TodoTooltipWindow::create(gfx, x, y, w, h, tid, meta, lines, accent).ok();
+}
+
 pub fn handle_notes_typing(
     config_path: &Path,
     ch_opt: Option<char>,
@@ -6327,6 +8166,16 @@ pub fn handle_notes_typing(
 ) -> Option<bool> {
     let edit_id = runtime.note_edit_id.clone()?;
     if let Some(code) = vk {
+        if code == 0x56 && (unsafe { GetKeyState(0x11) } < 0) {
+            if let Some(clip) = paste_text_from_clipboard() {
+                for ch in clip.replace("\r\n", "\n").chars() {
+                    if (ch >= ' ' || ch == '\n') && runtime.note_edit_buf.len() < 480 {
+                        runtime.note_edit_buf.push(ch);
+                    }
+                }
+            }
+            return Some(false);
+        }
         if code == 0x08 {
             runtime.note_edit_buf.pop();
             return Some(false);
@@ -6392,8 +8241,68 @@ pub fn handle_todo_typing(
     runtime: &mut SharedWidgetRuntime,
     dock_hwnd: HWND,
 ) -> Option<bool> {
+    if let Some(nb_id) = runtime.todo_rename_nb_id.clone() {
+        if let Some(code) = vk {
+            if code == 0x56 && (unsafe { GetKeyState(0x11) } < 0) {
+                if let Some(clip) = paste_text_from_clipboard() {
+                    for ch in clip.chars() {
+                        if ch >= ' ' && runtime.todo_rename_buf.chars().count() < 22 {
+                            runtime.todo_rename_buf.push(ch);
+                        }
+                    }
+                }
+                return Some(false);
+            }
+            if code == 0x08 {
+                runtime.todo_rename_buf.pop();
+                return Some(false);
+            }
+            if code == 0x1B {
+                runtime.todo_rename_nb_id = None;
+                runtime.todo_rename_buf.clear();
+                return Some(false);
+            }
+            if code == 0x0D {
+                let new_name = runtime.todo_rename_buf.trim().to_string();
+                runtime.todo_rename_nb_id = None;
+                runtime.todo_rename_buf.clear();
+                if !new_name.is_empty()
+                    && todo_store::manage_notebook(
+                        config_path,
+                        "rename",
+                        &nb_id,
+                        Some(&new_name),
+                        None,
+                        false,
+                    )
+                    .is_ok()
+                {
+                    post_reload(dock_hwnd);
+                    return Some(true);
+                }
+                return Some(false);
+            }
+        }
+        if let Some(ch) = ch_opt {
+            if ch >= ' ' && runtime.todo_rename_buf.chars().count() < 22 {
+                runtime.todo_rename_buf.push(ch);
+                return Some(false);
+            }
+        }
+        return None;
+    }
     if let Some(edit_tid) = runtime.todo_edit_task_id.clone() {
         if let Some(code) = vk {
+            if code == 0x56 && (unsafe { GetKeyState(0x11) } < 0) {
+                if let Some(clip) = paste_text_from_clipboard() {
+                    for ch in clip.replace(['\r', '\n'], " ").chars() {
+                        if ch >= ' ' && runtime.todo_edit_buf.len() < 160 {
+                            runtime.todo_edit_buf.push(ch);
+                        }
+                    }
+                }
+                return Some(false);
+            }
             if code == 0x08 {
                 runtime.todo_edit_buf.pop();
                 return Some(false);
@@ -6450,6 +8359,16 @@ pub fn handle_todo_typing(
         return None;
     }
     if let Some(code) = vk {
+        if code == 0x56 && (unsafe { GetKeyState(0x11) } < 0) {
+            if let Some(clip) = paste_text_from_clipboard() {
+                for ch in clip.replace(['\r', '\n'], " ").chars() {
+                    if ch >= ' ' && runtime.todo_input.len() < 120 {
+                        runtime.todo_input.push(ch);
+                    }
+                }
+            }
+            return Some(false);
+        }
         if code == 0x08 {
             runtime.todo_input.pop();
             return Some(false);
@@ -7111,6 +9030,14 @@ impl StandaloneWidgetWindow {
                     0
                 }
             }
+            "todo_list" => {
+                let rt = unsafe { &*self.runtime };
+                if rt.todo_hover_task_id.is_some() || rt.todo_drag_task_id.is_some() {
+                    75
+                } else {
+                    0
+                }
+            }
             _ => 0,
         }
     }
@@ -7328,12 +9255,24 @@ unsafe extern "system" fn widget_wndproc(
         }
         WM_TIMER => {
             if wparam.0 == TIMER_WIDGET_ID {
+                let rt = unsafe { &mut *st.runtime };
                 if st.id == "system_monitor" {
-                    let rt = unsafe { &mut *st.runtime };
                     rt.stats = rt.stats_sampler.sample();
                     rt.last_stats_at = Some(Instant::now());
+                    st.render(&mut noop);
+                } else if st.id == "todo_list" {
+                    let lmb_down = (unsafe { GetAsyncKeyState(0x01) } as u16 & 0x8000) != 0;
+                    if !lmb_down && rt.todo_drag_task_id.is_some() {
+                        rt.todo_drag_task_id = None;
+                        rt.todo_drag_active = false;
+                        rt.todo_drag_target_slot = None;
+                        st.render(&mut noop);
+                    }
+                    unsafe { sync_todo_tooltip(&*st.gfx, &st.cfg, rt) };
+                    st.refresh_timer();
+                } else {
+                    st.render(&mut noop);
                 }
-                st.render(&mut noop);
             }
             windows::Win32::Foundation::LRESULT(0)
         }
@@ -7348,7 +9287,20 @@ unsafe extern "system" fn widget_wndproc(
                 ResizeEdge::North | ResizeEdge::South => IDC_SIZENS,
                 ResizeEdge::NorthWest | ResizeEdge::SouthEast => IDC_SIZENWSE,
                 ResizeEdge::NorthEast | ResizeEdge::SouthWest => IDC_SIZENESW,
-                ResizeEdge::None => IDC_ARROW,
+                ResizeEdge::None => {
+                    if st.id == "todo_list" {
+                        let rt = unsafe { &*st.runtime };
+                        if rt.todo_drag_active {
+                            IDC_SIZENS
+                        } else if rt.todo_hover_zone.is_some() {
+                            IDC_HAND
+                        } else {
+                            IDC_ARROW
+                        }
+                    } else {
+                        IDC_ARROW
+                    }
+                }
             };
             if let Ok(cur) = unsafe { LoadCursorW(None, cursor_id) } {
                 unsafe {
@@ -7407,24 +9359,35 @@ unsafe extern "system" fn widget_wndproc(
                 return windows::Win32::Foundation::LRESULT(0);
             }
             if !st.effective_minimized() {
+                let mut cur_pt = POINT::default();
+                let _ = unsafe { GetCursorPos(&mut cur_pt) };
                 let outcome = unsafe {
                     handle_widget_click(
+                        &*st.gfx,
+                        hwnd,
                         &st.cfg,
                         &st.config_path,
                         &st.id,
                         rect,
                         x,
                         y,
+                        cur_pt,
                         &mut *st.runtime,
                         st.dock_hwnd,
                         &mut noop,
                     )
                 };
+                if st.id == "todo_list" && unsafe { (*st.runtime).todo_drag_task_id.is_some() } {
+                    unsafe {
+                        SetCapture(hwnd);
+                    }
+                }
                 match outcome {
                     WidgetClickOutcome::FocusTyping => {
                         unsafe {
                             let _ = SetForegroundWindow(hwnd);
                         }
+                        st.refresh_timer();
                         st.render(&mut noop);
                         return windows::Win32::Foundation::LRESULT(0);
                     }
@@ -7530,11 +9493,46 @@ unsafe extern "system" fn widget_wndproc(
                 let x = (lparam.0 & 0xFFFF) as i16 as f32;
                 let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as f32;
                 st.hover_edge = st.hit_resize_edge(x, y);
+                if st.id == "todo_list" && !st.effective_minimized() {
+                    let mut cur = POINT::default();
+                    let _ = unsafe { GetCursorPos(&mut cur) };
+                    let rect = D2D_RECT_F {
+                        left: 1.0,
+                        top: 1.0,
+                        right: (st.w as f32) - 1.0,
+                        bottom: (st.h as f32) - 1.0,
+                    };
+                    let mv = unsafe {
+                        handle_widget_mousemove(
+                            &st.cfg,
+                            &st.id,
+                            rect,
+                            x,
+                            y,
+                            cur,
+                            (st.x, st.y, st.x + st.w, st.y + st.h),
+                            &mut *st.runtime,
+                        )
+                    };
+                    st.refresh_timer();
+                    if mv == WidgetMoveOutcome::Repaint {
+                        st.render(&mut noop);
+                    }
+                }
             }
             windows::Win32::Foundation::LRESULT(0)
         }
         WM_MOUSELEAVE => {
             st.hover_edge = ResizeEdge::None;
+            if st.id == "todo_list" {
+                let rt = unsafe { &mut *st.runtime };
+                let had_zone = rt.todo_hover_zone.take().is_some();
+                rt.hide_todo_tooltip();
+                st.refresh_timer();
+                if had_zone {
+                    st.render(&mut noop);
+                }
+            }
             if st.auto_collapse()
                 && st.hover_expanded
                 && !st.dragging
@@ -7546,6 +9544,48 @@ unsafe extern "system" fn widget_wndproc(
             windows::Win32::Foundation::LRESULT(0)
         }
         WM_LBUTTONUP | WM_CAPTURECHANGED => {
+            if st.id == "todo_list" && unsafe { (*st.runtime).todo_drag_task_id.is_some() } {
+                unsafe {
+                    let _ = ReleaseCapture();
+                }
+                let rect = D2D_RECT_F {
+                    left: 1.0,
+                    top: 1.0,
+                    right: (st.w as f32) - 1.0,
+                    bottom: (st.h as f32) - 1.0,
+                };
+                if msg == WM_LBUTTONUP {
+                    let outcome = unsafe {
+                        handle_widget_lbuttonup(
+                            &st.cfg,
+                            &st.config_path,
+                            &st.id,
+                            rect,
+                            &mut *st.runtime,
+                            st.dock_hwnd,
+                        )
+                    };
+                    st.refresh_timer();
+                    match outcome {
+                        WidgetClickOutcome::FocusTyping => {
+                            unsafe {
+                                let _ = SetForegroundWindow(hwnd);
+                            }
+                            st.render(&mut noop);
+                        }
+                        WidgetClickOutcome::Repaint => st.render(&mut noop),
+                        WidgetClickOutcome::ReloadConfig | WidgetClickOutcome::None => {}
+                    }
+                } else {
+                    let rt = unsafe { &mut *st.runtime };
+                    rt.todo_drag_task_id = None;
+                    rt.todo_drag_active = false;
+                    rt.todo_drag_target_slot = None;
+                    st.refresh_timer();
+                    st.render(&mut noop);
+                }
+                return windows::Win32::Foundation::LRESULT(0);
+            }
             if st.resizing != ResizeEdge::None {
                 st.resizing = ResizeEdge::None;
                 unsafe {
@@ -7756,6 +9796,20 @@ unsafe extern "system" fn widget_wndproc(
             }
             unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
         }
+        WM_ACTIVATE => {
+            let state = (wparam.0 & 0xFFFF) as u32;
+            if state == 0 && !crate::menu::is_menu_active() {
+                let rt = unsafe { &mut *st.runtime };
+                rt.hide_todo_tooltip();
+                if rt.has_active_inline_edit()
+                    && !commit_all_inline_edits(&st.config_path, rt, st.dock_hwnd)
+                {
+                    st.render(&mut noop);
+                }
+                st.refresh_timer();
+            }
+            windows::Win32::Foundation::LRESULT(0)
+        }
         _ => unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) },
     }
 }
@@ -7787,5 +9841,29 @@ mod tests {
     fn stopwatch_format_works_for_minutes_and_hours() {
         assert_eq!(format_stopwatch_ms(65_400), "01:05.4");
         assert_eq!(format_stopwatch_ms(3_661_200), "01:01:01.2");
+    }
+
+    #[test]
+    fn todo_wrap_lines_preserves_words_and_ellipsizes_overflow() {
+        let lines = todo_wrap_lines("Crear portal medico completo con recetas digitales", 16, 2);
+        assert_eq!(lines.len(), 2);
+        assert!(lines[1].ends_with('…'));
+    }
+
+    #[test]
+    fn reorder_visible_slot_moves_item_among_visible_subset() {
+        #[derive(Debug, PartialEq)]
+        struct Item(&'static str);
+        let mut arr = vec![Item("done1"), Item("t1"), Item("t2"), Item("t3")];
+        let visible = vec!["t1".to_string(), "t2".to_string(), "t3".to_string()];
+        // Move t1 down to slot 3 (after t3)
+        assert!(reorder_visible_slot(&mut arr, |x| x.0, "t1", &visible, 3));
+        let ids: Vec<&str> = arr.iter().map(|x| x.0).collect();
+        assert_eq!(ids, vec!["done1", "t2", "t3", "t1"]);
+        // Move t3 up to slot 0 (before t2)
+        let vis2 = vec!["t2".to_string(), "t3".to_string(), "t1".to_string()];
+        assert!(reorder_visible_slot(&mut arr, |x| x.0, "t3", &vis2, 0));
+        let ids2: Vec<&str> = arr.iter().map(|x| x.0).collect();
+        assert_eq!(ids2, vec!["done1", "t3", "t2", "t1"]);
     }
 }
