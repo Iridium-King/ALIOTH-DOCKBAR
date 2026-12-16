@@ -3,7 +3,8 @@ use crate::effects::set_rgba;
 use crate::gfx::{parse_hex_rgb, GfxContext, WindowSurface};
 use crate::icon_extract;
 use crate::icons::load_png_bitmap;
-use crate::launch::shell_exec;
+use crate::launch::{execute_item, shell_exec};
+use crate::layout::ItemKind;
 use crate::menu::{show_context_menu, MenuEntry};
 use crate::settings_server::{self, WM_APP_RELOAD_CONFIG};
 use crate::surface::{paint_surface_d2d, set_native_blur, surface_style_spec, system_dpi_scale};
@@ -691,6 +692,9 @@ pub struct SharedWidgetRuntime {
     pub todo_edit_buf: String,
     pub todo_rename_nb_id: Option<String>,
     pub todo_rename_buf: String,
+    pub todo_create_tag_target_tid: Option<String>,
+    pub todo_create_tag_buf: String,
+    pub todo_create_tag_color_idx: usize,
     pub todo_scroll: usize,
     pub todo_tag_idx: usize,
     pub todo_hover_zone: Option<TodoHoverZone>,
@@ -706,7 +710,10 @@ pub struct SharedWidgetRuntime {
     pub todo_drag_target_slot: Option<usize>,
     pub note_edit_id: Option<String>,
     pub note_edit_buf: String,
+    pub note_search_active: bool,
+    pub note_search_query: String,
     pub note_copied_until: Option<Instant>,
+    pub minidock_hover_idx: Option<usize>,
     pub weather: WeatherCache,
     pub stats_sampler: SystemStatsSampler,
     pub stats: SystemStats,
@@ -739,6 +746,9 @@ impl SharedWidgetRuntime {
             todo_edit_buf: String::new(),
             todo_rename_nb_id: None,
             todo_rename_buf: String::new(),
+            todo_create_tag_target_tid: None,
+            todo_create_tag_buf: String::new(),
+            todo_create_tag_color_idx: 0,
             todo_scroll: 0,
             todo_tag_idx: 3, // "normal" por defecto
             todo_hover_zone: None,
@@ -754,7 +764,10 @@ impl SharedWidgetRuntime {
             todo_drag_target_slot: None,
             note_edit_id: None,
             note_edit_buf: String::new(),
+            note_search_active: false,
+            note_search_query: String::new(),
             note_copied_until: None,
+            minidock_hover_idx: None,
             weather: WeatherCache::new(),
             stats_sampler: sampler,
             stats,
@@ -776,7 +789,9 @@ impl SharedWidgetRuntime {
         self.todo_input_active
             || self.todo_edit_task_id.is_some()
             || self.todo_rename_nb_id.is_some()
+            || self.todo_create_tag_target_tid.is_some()
             || self.note_edit_id.is_some()
+            || self.note_search_active
     }
 
     pub fn current_stopwatch_ms(&self) -> u64 {
@@ -969,13 +984,27 @@ pub fn widget_natural_size(cfg: &Config, id: &str, panel_inner_w: Option<f32>) -
             }
         }
         "weather" => {
+            let layout = wobj
+                .and_then(|o| o.get("city_layout"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("list");
             let locs_cnt = weather_locations(wobj).len().clamp(1, 3);
+            let shown_rows = if layout.eq_ignore_ascii_case("tabs") {
+                1usize
+            } else {
+                locs_cnt
+            };
+            let tabs_h = if layout.eq_ignore_ascii_case("tabs") && locs_cnt > 1 {
+                26.0
+            } else {
+                0.0
+            };
             if has_custom {
                 (cw.clamp(180.0, 860.0), ch.clamp(84.0, 560.0))
             } else {
                 (
                     290.0 * size_scale * dpi,
-                    (58.0 + (locs_cnt as f32) * 88.0) * size_scale * dpi,
+                    (58.0 + tabs_h + (shown_rows as f32) * 88.0) * size_scale * dpi,
                 )
             }
         }
@@ -1264,7 +1293,7 @@ pub fn draw_widget_card(
         "notes" => draw_notes_widget(ctx, gfx, brush, wobj, runtime, inner, dpi, font_scale),
         "quick_access" => draw_quick_access_widget(ctx, gfx, brush, wobj, runtime, inner, dpi, log),
         "pwa_apps" => draw_pwa_widget(ctx, gfx, brush, wobj, runtime, inner, dpi, log),
-        "desktop_minidock" => draw_minidock_widget(ctx, gfx, brush, cfg, runtime, inner, dpi, log),
+        "desktop_minidock" => draw_minidock_widget(ctx, gfx, brush, stroke, runtime, inner, dpi),
         _ => {}
     }
 
@@ -3349,6 +3378,45 @@ fn draw_weather_icon_d2d(
     }
 }
 
+fn weather_tab_rects(
+    wobj: Option<&Value>,
+    inner: D2D_RECT_F,
+    dpi: f32,
+) -> (Vec<(String, D2D_RECT_F)>, f32) {
+    let layout = wobj
+        .and_then(|o| o.get("city_layout"))
+        .and_then(|v| v.as_str())
+        .unwrap_or("list");
+    let locs = weather_locations(wobj);
+    if !layout.eq_ignore_ascii_case("tabs") || locs.len() <= 1 {
+        return (Vec::new(), inner.top + 30.0 * dpi);
+    }
+    let y1 = inner.top + 26.0 * dpi;
+    let h = 21.0 * dpi;
+    let gap = 5.0 * dpi;
+    let mut x = inner.left;
+    let mut pills = Vec::new();
+    for (lname, _, _) in locs.into_iter().take(4) {
+        let short: String = lname.chars().take(12).collect();
+        let w = ((short.chars().count() as f32) * 6.2 * dpi + 16.0 * dpi)
+            .clamp(44.0 * dpi, 108.0 * dpi);
+        if x + w > inner.right && !pills.is_empty() {
+            break;
+        }
+        pills.push((
+            lname,
+            D2D_RECT_F {
+                left: x,
+                top: y1,
+                right: (x + w).min(inner.right),
+                bottom: y1 + h,
+            },
+        ));
+        x += w + gap;
+    }
+    (pills, y1 + h + 7.0 * dpi)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn draw_weather_widget(
     ctx: &ID2D1DeviceContext,
@@ -3365,7 +3433,7 @@ fn draw_weather_widget(
     if locs.is_empty() {
         locs.push(weather_active_location(wobj));
     }
-    for (lname, lat, lon) in locs.iter().take(3) {
+    for (lname, lat, lon) in locs.iter().take(4) {
         runtime
             .weather
             .request_if_needed(lname, *lat, *lon, runtime.dock_hwnd);
@@ -3376,6 +3444,14 @@ fn draw_weather_widget(
         .and_then(|v| v.as_str())
         .unwrap_or("celsius");
     let use_f = units.eq_ignore_ascii_case("fahrenheit");
+    let city_layout = wobj
+        .and_then(|o| o.get("city_layout"))
+        .and_then(|v| v.as_str())
+        .unwrap_or("list");
+    let compact_forecast = wobj
+        .and_then(|o| o.get("compact_forecast"))
+        .and_then(|v| v.as_str())
+        .unwrap_or("hours");
     let (unit_r, ref_r, gear_r) = weather_header_rects(inner, dpi);
     draw_text(
         ctx,
@@ -3424,11 +3500,52 @@ fn draw_weather_widget(
         );
     }
 
+    let (tab_pills, mut cur_y) = weather_tab_rects(wobj, inner, dpi);
+    let active_loc = weather_active_location(wobj);
+    for (tname, tr) in &tab_pills {
+        let is_act = tname.eq_ignore_ascii_case(&active_loc.0);
+        set_rgba(
+            brush,
+            if is_act { 59 } else { 255 },
+            if is_act { 130 } else { 255 },
+            if is_act { 246 } else { 255 },
+            if is_act { 165 } else { 18 },
+        );
+        unsafe {
+            ctx.FillRoundedRectangle(
+                &D2D1_ROUNDED_RECT {
+                    rect: *tr,
+                    radiusX: 7.0 * dpi,
+                    radiusY: 7.0 * dpi,
+                },
+                brush,
+            );
+        }
+        let short: String = tname.chars().take(12).collect();
+        draw_text(
+            ctx,
+            gfx,
+            brush,
+            &short,
+            9.2 * dpi,
+            is_act,
+            1,
+            false,
+            *tr,
+            (248, 250, 252, if is_act { 255 } else { 210 }),
+        );
+    }
+
+    let display_locs = if city_layout.eq_ignore_ascii_case("tabs") && locs.len() > 1 {
+        vec![active_loc]
+    } else {
+        locs.into_iter().take(3).collect()
+    };
+
     let w_avail = (inner.right - inner.left).max(100.0);
     let block_h = 86.0 * dpi;
-    let mut cur_y = inner.top + 30.0 * dpi;
 
-    for (lname, _, _) in locs.iter().take(3) {
+    for (lname, _, _) in display_locs.iter() {
         if cur_y + 44.0 * dpi > inner.bottom {
             break;
         }
@@ -3506,23 +3623,55 @@ fn draw_weather_widget(
                 if cur_y + 72.0 * dpi <= inner.bottom {
                     let strip_y = cur_y + 39.0 * dpi;
                     let col_w = w_avail / 3.0;
-                    let slots: Vec<(String, i64, f32)> = if w.hourly.len() >= 3 {
+                    let use_daily =
+                        compact_forecast.eq_ignore_ascii_case("days") || w.hourly.len() < 3;
+                    let slots: Vec<(String, i64, String)> = if use_daily && !w.daily.is_empty() {
+                        w.daily
+                            .iter()
+                            .take(3)
+                            .map(|d| {
+                                let lo = if use_f {
+                                    d.min_c * 9.0 / 5.0 + 32.0
+                                } else {
+                                    d.min_c
+                                };
+                                let hi = if use_f {
+                                    d.max_c * 9.0 / 5.0 + 32.0
+                                } else {
+                                    d.max_c
+                                };
+                                (d.label.clone(), d.code, format!("{hi:.0}°/{lo:.0}°"))
+                            })
+                            .collect()
+                    } else if w.hourly.len() >= 3 {
                         ["+6 h", "+12 h", "+24 h"]
                             .iter()
                             .enumerate()
                             .map(|(idx, lbl)| {
                                 let hr = &w.hourly[idx.min(w.hourly.len() - 1)];
-                                (lbl.to_string(), hr.code, hr.temp_c)
+                                let t = if use_f {
+                                    hr.temp_c * 9.0 / 5.0 + 32.0
+                                } else {
+                                    hr.temp_c
+                                };
+                                (lbl.to_string(), hr.code, format!("{t:.0}°"))
                             })
                             .collect()
                     } else {
                         w.daily
                             .iter()
                             .take(3)
-                            .map(|d| (d.label.clone(), d.code, d.max_c))
+                            .map(|d| {
+                                let hi = if use_f {
+                                    d.max_c * 9.0 / 5.0 + 32.0
+                                } else {
+                                    d.max_c
+                                };
+                                (d.label.clone(), d.code, format!("{hi:.0}°"))
+                            })
                             .collect()
                     };
-                    for (ci, (lbl, fcode, ftemp)) in slots.into_iter().enumerate() {
+                    for (ci, (lbl, fcode, ft_str)) in slots.into_iter().enumerate() {
                         let cx0 = inner.left + (ci as f32) * col_w;
                         draw_weather_icon_d2d(
                             ctx,
@@ -3534,11 +3683,6 @@ fn draw_weather_widget(
                             strip_y + 15.0 * dpi,
                             16.0 * dpi,
                         );
-                        let ft_str = if use_f {
-                            format!("{:.0}°", ftemp * 9.0 / 5.0 + 32.0)
-                        } else {
-                            format!("{:.0}°", ftemp)
-                        };
                         draw_text(
                             ctx,
                             gfx,
@@ -3561,7 +3705,7 @@ fn draw_weather_widget(
                             gfx,
                             brush,
                             &ft_str,
-                            11.0 * dpi,
+                            10.2 * dpi,
                             true,
                             0,
                             false,
@@ -5216,8 +5360,91 @@ fn draw_todo_widget(
         );
     }
 
-    // Pie de To-Do: botón flotante verde '+' (como Python) o barra de entrada rápida si está activa
-    if runtime.todo_input_active {
+    // Pie de To-Do: crear etiqueta personalizada inline, barra de entrada rápida o botón flotante verde '+'
+    if runtime.todo_create_tag_target_tid.is_some() {
+        let (inp_r, tag_r) = todo_input_and_tag_rects(inner, dpi);
+        set_rgba(brush, 255, 255, 255, 28);
+        unsafe {
+            ctx.FillRoundedRectangle(
+                &D2D1_ROUNDED_RECT {
+                    rect: inp_r,
+                    radiusX: 8.0 * dpi,
+                    radiusY: 8.0 * dpi,
+                },
+                brush,
+            );
+        }
+        set_rgba(brush, 168, 85, 247, 210);
+        unsafe {
+            ctx.DrawRoundedRectangle(
+                &D2D1_ROUNDED_RECT {
+                    rect: inp_r,
+                    radiusX: 8.0 * dpi,
+                    radiusY: 8.0 * dpi,
+                },
+                brush,
+                1.2 * dpi,
+                None,
+            );
+        }
+        let inp_text = if runtime.todo_create_tag_buf.is_empty() {
+            "Nombre etiqueta (Enter)|".to_string()
+        } else {
+            format!("Etiqueta: {}|", runtime.todo_create_tag_buf)
+        };
+        draw_text(
+            ctx,
+            gfx,
+            brush,
+            &inp_text,
+            10.5 * dpi,
+            false,
+            0,
+            false,
+            D2D_RECT_F {
+                left: inp_r.left + 8.0 * dpi,
+                top: inp_r.top,
+                right: inp_r.right - 8.0 * dpi,
+                bottom: inp_r.bottom,
+            },
+            if runtime.todo_create_tag_buf.is_empty() {
+                (192, 180, 224, 210)
+            } else {
+                (248, 250, 252, 255)
+            },
+        );
+        let (cname, chex) = NB_PALETTE[runtime.todo_create_tag_color_idx % NB_PALETTE.len()];
+        let (cr, cg, cb) = parse_hex_rgb(chex);
+        set_rgba(brush, cr, cg, cb, 220);
+        unsafe {
+            ctx.FillRoundedRectangle(
+                &D2D1_ROUNDED_RECT {
+                    rect: tag_r,
+                    radiusX: 8.0 * dpi,
+                    radiusY: 8.0 * dpi,
+                },
+                brush,
+            );
+        }
+        let lum = 0.299 * f32::from(cr) + 0.587 * f32::from(cg) + 0.114 * f32::from(cb);
+        let tcol = if lum > 195.0 {
+            (18, 22, 32, 255)
+        } else {
+            (255, 255, 255, 255)
+        };
+        draw_text(
+            ctx,
+            gfx,
+            brush,
+            cname,
+            9.5 * dpi,
+            true,
+            1,
+            false,
+            tag_r,
+            tcol,
+        );
+    } else if runtime.todo_input_active {
         let (inp_r, tag_r) = todo_input_and_tag_rects(inner, dpi);
         set_rgba(brush, 255, 255, 255, 28);
         unsafe {
@@ -5412,7 +5639,50 @@ fn notes_category_rects(
     (out, y1 + h + 6.0 * dpi)
 }
 
-fn notes_filtered_indices(wobj: Option<&Value>) -> Vec<usize> {
+fn notes_header_rects(inner: D2D_RECT_F, dpi: f32) -> (D2D_RECT_F, D2D_RECT_F) {
+    let h = 22.0 * dpi;
+    let menu_w = 24.0 * dpi;
+    let view_w = 56.0 * dpi;
+    let gap = 5.0 * dpi;
+    let menu_r = D2D_RECT_F {
+        left: (inner.right - menu_w).max(inner.left),
+        top: inner.top,
+        right: inner.right,
+        bottom: inner.top + h,
+    };
+    let view_r = D2D_RECT_F {
+        left: (menu_r.left - gap - view_w).max(inner.left),
+        top: inner.top,
+        right: (menu_r.left - gap).max(inner.left),
+        bottom: inner.top + h,
+    };
+    (view_r, menu_r)
+}
+
+fn notes_categories_list(wobj: Option<&Value>) -> Vec<String> {
+    let mut out = Vec::new();
+    if let Some(arr) = wobj
+        .and_then(|o| o.get("categories"))
+        .and_then(|v| v.as_array())
+    {
+        for v in arr {
+            let s = v
+                .as_str()
+                .or_else(|| v.get("name").and_then(|n| n.as_str()))
+                .unwrap_or("")
+                .trim();
+            if !s.is_empty() && !out.iter().any(|x: &String| x.eq_ignore_ascii_case(s)) {
+                out.push(s.to_string());
+            }
+        }
+    }
+    if out.is_empty() {
+        out.push("General".to_string());
+    }
+    out
+}
+
+fn notes_filtered_indices(wobj: Option<&Value>, search_query: &str) -> Vec<usize> {
     let notes = wobj
         .and_then(|o| o.get("notes"))
         .and_then(|v| v.as_array())
@@ -5423,20 +5693,59 @@ fn notes_filtered_indices(wobj: Option<&Value>) -> Vec<usize> {
         .and_then(|v| v.as_str())
         .unwrap_or("")
         .trim();
-    notes
+    let q = search_query.trim().to_ascii_lowercase();
+    let mut out: Vec<usize> = notes
         .iter()
         .enumerate()
         .filter(|(_, n)| {
-            if act_cat.is_empty() || act_cat.eq_ignore_ascii_case("todas") || act_cat == "all" {
+            let cat_ok = if act_cat.is_empty()
+                || act_cat.eq_ignore_ascii_case("todas")
+                || act_cat == "all"
+            {
+                true
+            } else {
+                n.get("category")
+                    .and_then(|v| v.as_str())
+                    .map(|c| c.eq_ignore_ascii_case(act_cat))
+                    .unwrap_or(false)
+            };
+            if !cat_ok {
+                return false;
+            }
+            if q.is_empty() {
                 return true;
             }
-            n.get("category")
+            let title = n
+                .get("title")
                 .and_then(|v| v.as_str())
-                .map(|c| c.eq_ignore_ascii_case(act_cat))
-                .unwrap_or(false)
+                .unwrap_or("")
+                .to_ascii_lowercase();
+            let content = n
+                .get("content")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_ascii_lowercase();
+            let cat = n
+                .get("category")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_ascii_lowercase();
+            title.contains(&q) || content.contains(&q) || cat.contains(&q)
         })
         .map(|(i, _)| i)
-        .collect()
+        .collect();
+    out.sort_by_key(|&i| {
+        let pinned = notes[i]
+            .get("pinned")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+        if pinned {
+            0u8
+        } else {
+            1u8
+        }
+    });
+    out
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -5471,12 +5780,19 @@ fn draw_notes_widget(
         .and_then(|o| o.get("active_category"))
         .and_then(|v| v.as_str())
         .unwrap_or("Todas");
+    let def_op = wobj
+        .and_then(|o| o.get("default_note_opacity"))
+        .and_then(|v| v.as_f64())
+        .unwrap_or(0.36)
+        .clamp(0.18, 0.90) as f32;
+    let card_alpha = ((def_op * 255.0).round() as i32).clamp(48, 230) as u8;
     let sel_id = wobj
         .and_then(|o| o.get("selected_id"))
         .and_then(|v| v.as_str())
         .unwrap_or("");
 
-    // Fila 1: Título "Notas" en blanco bold (idéntico a notes_widget.py)
+    // Fila 1: Título "Notas" + toggle vista (Cuadrícula/Lista) + botón ⚙
+    let (view_r, menu_r) = notes_header_rects(inner, dpi);
     draw_text(
         ctx,
         gfx,
@@ -5489,11 +5805,54 @@ fn draw_notes_widget(
         D2D_RECT_F {
             left: inner.left,
             top: inner.top,
-            right: inner.right,
+            right: (view_r.left - 6.0 * dpi).max(inner.left + 40.0 * dpi),
             bottom: inner.top + 22.0 * dpi,
         },
         (248, 250, 252, 248),
     );
+    let view_lbl = if view.eq_ignore_ascii_case("list") {
+        "Lista"
+    } else {
+        "Cuad."
+    };
+    for (btn_r, lbl) in [(view_r, view_lbl), (menu_r, "⚙")] {
+        set_rgba(brush, 255, 255, 255, 18);
+        unsafe {
+            ctx.FillRoundedRectangle(
+                &D2D1_ROUNDED_RECT {
+                    rect: btn_r,
+                    radiusX: 6.0 * dpi,
+                    radiusY: 6.0 * dpi,
+                },
+                brush,
+            );
+        }
+        set_rgba(brush, 148, 163, 184, 52);
+        unsafe {
+            ctx.DrawRoundedRectangle(
+                &D2D1_ROUNDED_RECT {
+                    rect: btn_r,
+                    radiusX: 6.0 * dpi,
+                    radiusY: 6.0 * dpi,
+                },
+                brush,
+                1.0 * dpi,
+                None,
+            );
+        }
+        draw_text(
+            ctx,
+            gfx,
+            brush,
+            lbl,
+            9.2 * dpi,
+            true,
+            1,
+            false,
+            btn_r,
+            (226, 232, 240, 230),
+        );
+    }
 
     // Fila 2: Categorías ("Todas", "General", ...)
     let (cat_pills, _) = notes_category_rects(wobj, inner, dpi);
@@ -5614,7 +5973,14 @@ fn draw_notes_widget(
     );
 
     if search_r.right - search_r.left >= 56.0 * dpi {
-        set_rgba(brush, 255, 255, 255, 14);
+        let search_lit = runtime.note_search_active || !runtime.note_search_query.is_empty();
+        set_rgba(
+            brush,
+            255,
+            255,
+            255,
+            if runtime.note_search_active { 26 } else { 14 },
+        );
         unsafe {
             ctx.FillRoundedRectangle(
                 &D2D1_ROUNDED_RECT {
@@ -5625,7 +5991,11 @@ fn draw_notes_widget(
                 brush,
             );
         }
-        set_rgba(brush, 148, 163, 184, 48);
+        if runtime.note_search_active {
+            set_rgba(brush, 96, 165, 250, 195);
+        } else {
+            set_rgba(brush, 148, 163, 184, 48);
+        }
         unsafe {
             ctx.DrawRoundedRectangle(
                 &D2D1_ROUNDED_RECT {
@@ -5638,11 +6008,24 @@ fn draw_notes_widget(
                 None,
             );
         }
+        let has_q = !runtime.note_search_query.is_empty();
+        let clr_w = if has_q { 20.0 * dpi } else { 0.0 };
+        let disp_q = if runtime.note_search_active {
+            if runtime.note_search_query.is_empty() {
+                "Escribe para filtrar...|".to_string()
+            } else {
+                format!("{}|", runtime.note_search_query)
+            }
+        } else if has_q {
+            runtime.note_search_query.clone()
+        } else {
+            "Buscar notas...".to_string()
+        };
         draw_text(
             ctx,
             gfx,
             brush,
-            "Buscar notas...",
+            &disp_q,
             9.5 * dpi,
             false,
             0,
@@ -5650,11 +6033,35 @@ fn draw_notes_widget(
             D2D_RECT_F {
                 left: search_r.left + 8.0 * dpi,
                 top: search_r.top,
-                right: search_r.right - 6.0 * dpi,
+                right: (search_r.right - 6.0 * dpi - clr_w).max(search_r.left + 20.0 * dpi),
                 bottom: search_r.bottom,
             },
-            (148, 163, 184, 175),
+            if search_lit {
+                (248, 250, 252, 245)
+            } else {
+                (148, 163, 184, 175)
+            },
         );
+        if has_q {
+            let clr_r = D2D_RECT_F {
+                left: search_r.right - clr_w,
+                top: search_r.top,
+                right: search_r.right - 2.0 * dpi,
+                bottom: search_r.bottom,
+            };
+            draw_text(
+                ctx,
+                gfx,
+                brush,
+                "×",
+                11.0 * dpi,
+                true,
+                1,
+                false,
+                clr_r,
+                (148, 163, 184, 220),
+            );
+        }
     }
 
     let notes = wobj
@@ -5662,16 +6069,21 @@ fn draw_notes_widget(
         .and_then(|v| v.as_array())
         .map(Vec::as_slice)
         .unwrap_or(&[]);
-    let filtered = notes_filtered_indices(wobj);
+    let filtered = notes_filtered_indices(wobj, &runtime.note_search_query);
     let footer_h = 20.0 * dpi;
     let body_bottom = (inner.bottom - footer_h - 4.0 * dpi).max(list_top + 60.0 * dpi);
 
     if filtered.is_empty() {
+        let empty_txt = if !runtime.note_search_query.trim().is_empty() {
+            "Sin coincidencias en Notas."
+        } else {
+            "Pulsa '+ Nueva' para crear una nota."
+        };
         draw_text(
             ctx,
             gfx,
             brush,
-            "Pulsa '+ Nueva' para crear una nota.",
+            empty_txt,
             11.0 * dpi,
             false,
             1,
@@ -5727,6 +6139,7 @@ fn draw_notes_widget(
                 .and_then(|v| v.as_str())
                 .filter(|s| !s.trim().is_empty())
                 .unwrap_or(def_color);
+            let pinned = n.get("pinned").and_then(|v| v.as_bool()).unwrap_or(false);
             let (nr, ng, nb) = parse_hex_rgb(col_hex);
             let is_editing = runtime.note_edit_id.as_deref() == Some(nid) && !nid.is_empty();
             let is_selected = is_editing || (!sel_id.is_empty() && sel_id == nid) || pos == 0;
@@ -5738,7 +6151,7 @@ fn draw_notes_widget(
                 bottom: y2,
             };
             // Fondo azul/color oscuro suave estilo sticky-note de notes_widget.py
-            set_rgba(brush, nr, ng, nb, 92);
+            set_rgba(brush, nr, ng, nb, card_alpha);
             unsafe {
                 ctx.FillRoundedRectangle(
                     &D2D1_ROUNDED_RECT {
@@ -5816,11 +6229,16 @@ fn draw_notes_widget(
                 (226, 232, 240, 225),
             );
 
+            let title_disp = if pinned {
+                format!("★ {title}")
+            } else {
+                title.to_string()
+            };
             draw_text(
                 ctx,
                 gfx,
                 brush,
-                title,
+                &title_disp,
                 11.5 * dpi * font_scale.min(1.2),
                 true,
                 0,
@@ -5831,7 +6249,11 @@ fn draw_notes_widget(
                     right: del_r.left - 6.0 * dpi,
                     bottom: y1 + 26.0 * dpi,
                 },
-                (248, 250, 252, 250),
+                if pinned {
+                    (250, 204, 21, 250)
+                } else {
+                    (248, 250, 252, 250)
+                },
             );
 
             let disp_body = if is_editing {
@@ -6147,57 +6569,109 @@ fn draw_pwa_widget(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
+const MINIDOCK_ACTIONS: [(&str, &str); 5] = [
+    ("show_desktop", "Escritorio"),
+    ("lock_pc", "Bloquear"),
+    ("taskmgr", "Rendimiento"),
+    ("recycle_bin", "Papelera"),
+    ("snipping_tool", "Recortes"),
+];
+
+fn minidock_button_rects(
+    inner: D2D_RECT_F,
+    dpi: f32,
+) -> Vec<(usize, &'static str, &'static str, D2D_RECT_F)> {
+    let n = MINIDOCK_ACTIONS.len();
+    let avail_w = (inner.right - inner.left).max(120.0 * dpi);
+    let slot = ((avail_w - 8.0 * dpi) / (n as f32)).clamp(30.0 * dpi, 52.0 * dpi);
+    let btn_sz = (slot - 4.0 * dpi).clamp(28.0 * dpi, 46.0 * dpi);
+    let gap = ((avail_w - (n as f32) * btn_sz) / ((n + 1) as f32)).clamp(3.0 * dpi, 14.0 * dpi);
+    let total = (n as f32) * btn_sz + ((n - 1) as f32) * gap;
+    let ox = inner.left + (avail_w - total) * 0.5;
+    let cy = (inner.top + inner.bottom) * 0.5;
+    MINIDOCK_ACTIONS
+        .iter()
+        .enumerate()
+        .map(|(i, (act, lbl))| {
+            let bx1 = ox + (i as f32) * (btn_sz + gap);
+            let r = D2D_RECT_F {
+                left: bx1,
+                top: cy - btn_sz * 0.5,
+                right: bx1 + btn_sz,
+                bottom: cy + btn_sz * 0.5,
+            };
+            (i, *act, *lbl, r)
+        })
+        .collect()
+}
+
 fn draw_minidock_widget(
     ctx: &ID2D1DeviceContext,
     gfx: &GfxContext,
-    _brush: &ID2D1SolidColorBrush,
-    cfg: &Config,
-    runtime: &mut SharedWidgetRuntime,
+    brush: &ID2D1SolidColorBrush,
+    stroke: &ID2D1StrokeStyle,
+    runtime: &SharedWidgetRuntime,
     inner: D2D_RECT_F,
     dpi: f32,
-    log: &mut dyn FnMut(&str),
 ) {
-    let items: Vec<&Value> = cfg
-        .raw_data()
-        .get("items")
-        .and_then(|v| v.as_array())
-        .map(|arr| {
-            arr.iter()
-                .filter(|x| x.get("type").and_then(|v| v.as_str()) == Some("app"))
-                .take(8)
-                .collect()
-        })
-        .unwrap_or_default();
-    let count = items.len().max(1) as f32;
-    let slot = ((inner.right - inner.left) / count).clamp(28.0 * dpi, 46.0 * dpi);
-    let total = slot * (items.len() as f32);
-    let ox = inner.left + ((inner.right - inner.left) - total) * 0.5;
-    let cy = (inner.top + inner.bottom) * 0.5;
-    let isz = (slot - 8.0 * dpi).clamp(24.0 * dpi, 40.0 * dpi);
-    for (i, it) in items.iter().enumerate() {
-        let r = D2D_RECT_F {
-            left: ox + (i as f32) * slot + (slot - isz) * 0.5,
-            top: cy - isz * 0.5,
-            right: ox + (i as f32) * slot + (slot + isz) * 0.5,
-            bottom: cy + isz * 0.5,
-        };
-        let target = it.get("target").and_then(|v| v.as_str()).unwrap_or("");
-        let args = it.get("args").and_then(|v| v.as_str()).unwrap_or("");
-        let icon_p = it.get("icon_path").and_then(|v| v.as_str()).unwrap_or("");
-        if let Some(bmp) =
-            runtime.get_or_load_icon(gfx, target, args, icon_p, (64.0 * dpi) as u32, log)
-        {
+    for (i, act_id, lbl, r) in minidock_button_rects(inner, dpi) {
+        let hovered = runtime.minidock_hover_idx == Some(i);
+        if hovered {
+            set_rgba(brush, 59, 130, 246, 92);
             unsafe {
-                ctx.DrawBitmap(
-                    &bmp,
-                    Some(&r),
-                    1.0,
-                    D2D1_INTERPOLATION_MODE_MULTI_SAMPLE_LINEAR,
-                    None,
+                ctx.FillRoundedRectangle(
+                    &D2D1_ROUNDED_RECT {
+                        rect: r,
+                        radiusX: 10.0 * dpi,
+                        radiusY: 10.0 * dpi,
+                    },
+                    brush,
+                );
+            }
+            set_rgba(brush, 96, 165, 250, 210);
+            unsafe {
+                ctx.DrawRoundedRectangle(
+                    &D2D1_ROUNDED_RECT {
+                        rect: r,
+                        radiusX: 10.0 * dpi,
+                        radiusY: 10.0 * dpi,
+                    },
+                    brush,
+                    1.2 * dpi,
                     None,
                 );
             }
+        }
+        let bw = r.right - r.left;
+        let bh = r.bottom - r.top;
+        let isz = (bw.min(bh) * if hovered { 0.82 } else { 0.72 }).max(18.0);
+        let cx = (r.left + r.right) * 0.5;
+        let cy = (r.top + r.bottom) * 0.5 - if hovered { 2.0 * dpi } else { 0.0 };
+        let icon_r = D2D_RECT_F {
+            left: cx - isz * 0.5,
+            top: cy - isz * 0.5,
+            right: cx + isz * 0.5,
+            bottom: cy + isz * 0.5,
+        };
+        crate::icons::draw_action_vector_icon(ctx, brush, stroke, icon_r, act_id);
+        if hovered {
+            draw_text(
+                ctx,
+                gfx,
+                brush,
+                lbl,
+                8.2 * dpi,
+                true,
+                1,
+                false,
+                D2D_RECT_F {
+                    left: r.left - 8.0 * dpi,
+                    top: r.bottom - 9.0 * dpi,
+                    right: r.right + 8.0 * dpi,
+                    bottom: (r.bottom + 4.0 * dpi).min(inner.bottom + 6.0 * dpi),
+                },
+                (248, 250, 252, 245),
+            );
         }
     }
 }
@@ -6501,6 +6975,393 @@ fn todo_swap_active_notebook(config_path: &Path, dir: isize) -> bool {
 }
 
 #[allow(clippy::too_many_arguments)]
+fn notes_open_card_menu(
+    gfx: &GfxContext,
+    owner_hwnd: HWND,
+    cfg: &Config,
+    config_path: &Path,
+    note: &Value,
+    note_idx: usize,
+    screen_pt: POINT,
+    runtime: &mut SharedWidgetRuntime,
+    dock_hwnd: HWND,
+) -> WidgetClickOutcome {
+    let wobj = cfg.raw_data().get("widgets").and_then(|w| w.get("notes"));
+    let nid = note
+        .get("id")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_string();
+    let title = note.get("title").and_then(|v| v.as_str()).unwrap_or("Nota");
+    let content = note.get("content").and_then(|v| v.as_str()).unwrap_or("");
+    let pinned = note
+        .get("pinned")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    let cur_col = note.get("color").and_then(|v| v.as_str()).unwrap_or("");
+    let cur_cat = note
+        .get("category")
+        .and_then(|v| v.as_str())
+        .unwrap_or("General");
+    let cats = notes_categories_list(wobj);
+
+    let mut entries = vec![
+        MenuEntry::header(title),
+        MenuEntry::action(1, "Editar nota"),
+        MenuEntry::action(2, "Copiar contenido"),
+        MenuEntry::checked(3, "Fijar nota arriba", pinned),
+        MenuEntry::separator(),
+        MenuEntry::header("Color de tarjeta"),
+    ];
+    for (pi, (cname, chex)) in NB_PALETTE.iter().enumerate() {
+        let chk = !cur_col.is_empty() && cur_col.eq_ignore_ascii_case(chex);
+        entries.push(MenuEntry::checked_swatch(20 + pi, *cname, chk, Some(*chex)));
+    }
+    entries.push(MenuEntry::separator());
+    entries.push(MenuEntry::header("Categoría"));
+    for (ci, cat) in cats.iter().enumerate() {
+        if ci < 15 {
+            entries.push(MenuEntry::checked(
+                50 + ci,
+                cat,
+                cur_cat.eq_ignore_ascii_case(cat),
+            ));
+        }
+    }
+    entries.push(MenuEntry::separator());
+    entries.push(MenuEntry::danger(99, "Eliminar nota"));
+
+    let picked = show_context_menu(gfx, owner_hwnd, screen_pt, &entries, 0.90);
+    match picked {
+        Some(1) if !nid.is_empty() => {
+            runtime.note_search_active = false;
+            runtime.note_edit_id = Some(nid);
+            runtime.note_edit_buf = content.to_string();
+            return WidgetClickOutcome::FocusTyping;
+        }
+        Some(2) => {
+            let txt = if content.is_empty() { title } else { content };
+            if !txt.is_empty() && copy_text_to_clipboard(txt) {
+                runtime.note_copied_until = Some(Instant::now() + Duration::from_millis(1200));
+                return WidgetClickOutcome::Repaint;
+            }
+        }
+        Some(3) => {
+            if Config::mutate_file(config_path, |root| {
+                if let Some(arr) = root
+                    .pointer_mut("/widgets/notes/notes")
+                    .and_then(|v| v.as_array_mut())
+                {
+                    if let Some(item) = arr.get_mut(note_idx) {
+                        item["pinned"] = json!(!pinned);
+                    }
+                }
+                Ok(())
+            })
+            .is_ok()
+            {
+                post_reload(dock_hwnd);
+                return WidgetClickOutcome::ReloadConfig;
+            }
+        }
+        Some(code) if (20..20 + NB_PALETTE.len()).contains(&code) => {
+            let (_, chex) = NB_PALETTE[code - 20];
+            if Config::mutate_file(config_path, |root| {
+                if let Some(arr) = root
+                    .pointer_mut("/widgets/notes/notes")
+                    .and_then(|v| v.as_array_mut())
+                {
+                    if let Some(item) = arr.get_mut(note_idx) {
+                        item["color"] = json!(chex);
+                    }
+                }
+                Ok(())
+            })
+            .is_ok()
+            {
+                post_reload(dock_hwnd);
+                return WidgetClickOutcome::ReloadConfig;
+            }
+        }
+        Some(code) if (50..65).contains(&code) => {
+            if let Some(cat) = cats.get(code - 50) {
+                let next_cat = cat.clone();
+                if Config::mutate_file(config_path, |root| {
+                    if let Some(arr) = root
+                        .pointer_mut("/widgets/notes/notes")
+                        .and_then(|v| v.as_array_mut())
+                    {
+                        if let Some(item) = arr.get_mut(note_idx) {
+                            item["category"] = json!(next_cat);
+                        }
+                    }
+                    Ok(())
+                })
+                .is_ok()
+                {
+                    post_reload(dock_hwnd);
+                    return WidgetClickOutcome::ReloadConfig;
+                }
+            }
+        }
+        Some(99) => {
+            if runtime.note_edit_id.as_deref() == Some(nid.as_str()) {
+                runtime.note_edit_id = None;
+                runtime.note_edit_buf.clear();
+            }
+            if Config::mutate_file(config_path, |root| {
+                if let Some(arr) = root
+                    .pointer_mut("/widgets/notes/notes")
+                    .and_then(|v| v.as_array_mut())
+                {
+                    if note_idx < arr.len() {
+                        arr.remove(note_idx);
+                    }
+                }
+                Ok(())
+            })
+            .is_ok()
+            {
+                post_reload(dock_hwnd);
+                return WidgetClickOutcome::ReloadConfig;
+            }
+        }
+        _ => {}
+    }
+    WidgetClickOutcome::None
+}
+
+#[allow(clippy::too_many_arguments)]
+fn notes_open_organizer_menu(
+    gfx: &GfxContext,
+    owner_hwnd: HWND,
+    cfg: &Config,
+    config_path: &Path,
+    screen_pt: POINT,
+    runtime: &mut SharedWidgetRuntime,
+    dock_hwnd: HWND,
+) -> WidgetClickOutcome {
+    let wobj = cfg.raw_data().get("widgets").and_then(|w| w.get("notes"));
+    let view = wobj
+        .and_then(|o| o.get("view"))
+        .and_then(|v| v.as_str())
+        .unwrap_or("grid");
+    let act_cat = wobj
+        .and_then(|o| o.get("active_category"))
+        .and_then(|v| v.as_str())
+        .unwrap_or("Todas");
+    let cats = notes_categories_list(wobj);
+
+    let mut entries = vec![
+        MenuEntry::header("Organizador de Notas"),
+        MenuEntry::action(1, "+ Crear nueva nota"),
+        MenuEntry::checked(2, "Vista en cuadrícula", !view.eq_ignore_ascii_case("list")),
+        MenuEntry::checked(3, "Vista en lista", view.eq_ignore_ascii_case("list")),
+    ];
+    if !runtime.note_search_query.is_empty() {
+        entries.push(MenuEntry::action(4, "Limpiar filtro de búsqueda"));
+    }
+    entries.push(MenuEntry::separator());
+    entries.push(MenuEntry::header("Filtrar por categoría"));
+    entries.push(MenuEntry::checked(
+        10,
+        "Todas",
+        act_cat.is_empty() || act_cat.eq_ignore_ascii_case("todas"),
+    ));
+    for (ci, c) in cats.iter().enumerate() {
+        if ci < 15 {
+            entries.push(MenuEntry::checked(
+                11 + ci,
+                c,
+                act_cat.eq_ignore_ascii_case(c),
+            ));
+        }
+    }
+
+    let picked = show_context_menu(gfx, owner_hwnd, screen_pt, &entries, 0.90);
+    match picked {
+        Some(1) => {
+            let ts = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_millis())
+                .unwrap_or(1);
+            let new_id = format!("note_{ts}");
+            let def_col = wobj
+                .and_then(|o| o.get("default_color"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("#1e3a5f")
+                .to_string();
+            let cat_val = if act_cat.eq_ignore_ascii_case("todas") || act_cat.is_empty() {
+                "General".to_string()
+            } else {
+                act_cat.to_string()
+            };
+            if Config::mutate_file(config_path, |root| {
+                let entry = json!({
+                    "id": new_id,
+                    "title": "Nueva nota",
+                    "content": "",
+                    "color": def_col,
+                    "category": cat_val
+                });
+                if let Some(arr) = root
+                    .pointer_mut("/widgets/notes/notes")
+                    .and_then(|v| v.as_array_mut())
+                {
+                    arr.insert(0, entry);
+                } else {
+                    root["widgets"]["notes"]["notes"] = json!([entry]);
+                }
+                root["widgets"]["notes"]["selected_id"] = json!(new_id);
+                Ok(())
+            })
+            .is_ok()
+            {
+                runtime.note_search_active = false;
+                runtime.note_edit_id = Some(new_id);
+                runtime.note_edit_buf.clear();
+                post_reload(dock_hwnd);
+                return WidgetClickOutcome::FocusTyping;
+            }
+        }
+        Some(2) | Some(3) => {
+            let next_view = if picked == Some(3) { "list" } else { "grid" };
+            if Config::mutate_file(config_path, |root| {
+                root["widgets"]["notes"]["view"] = json!(next_view);
+                Ok(())
+            })
+            .is_ok()
+            {
+                post_reload(dock_hwnd);
+                return WidgetClickOutcome::ReloadConfig;
+            }
+        }
+        Some(4) => {
+            runtime.note_search_query.clear();
+            runtime.note_search_active = false;
+            return WidgetClickOutcome::Repaint;
+        }
+        Some(10) => {
+            if Config::mutate_file(config_path, |root| {
+                root["widgets"]["notes"]["active_category"] = json!("Todas");
+                Ok(())
+            })
+            .is_ok()
+            {
+                post_reload(dock_hwnd);
+                return WidgetClickOutcome::ReloadConfig;
+            }
+        }
+        Some(code) if (11..26).contains(&code) => {
+            if let Some(cat) = cats.get(code - 11) {
+                let next_cat = cat.clone();
+                if Config::mutate_file(config_path, |root| {
+                    root["widgets"]["notes"]["active_category"] = json!(next_cat);
+                    Ok(())
+                })
+                .is_ok()
+                {
+                    post_reload(dock_hwnd);
+                    return WidgetClickOutcome::ReloadConfig;
+                }
+            }
+        }
+        _ => {}
+    }
+    WidgetClickOutcome::None
+}
+
+fn todo_save_custom_tag(
+    config_path: &Path,
+    label: &str,
+    color_hex: &str,
+    apply_to_tid: Option<&str>,
+) -> bool {
+    let clean = label.trim();
+    if clean.is_empty() {
+        return false;
+    }
+    let id_slug: String = clean
+        .chars()
+        .filter(|c| c.is_alphanumeric() || *c == '_' || *c == '-')
+        .collect::<String>()
+        .to_ascii_lowercase();
+    let tag_id = if id_slug.is_empty() {
+        "custom".to_string()
+    } else {
+        id_slug
+    };
+    Config::mutate_file(config_path, |root| {
+        let todo = &mut root["widgets"]["todo_list"];
+        todo_store::ensure_todo_structure(todo);
+        let tags = todo.as_object_mut().and_then(|o| {
+            o.entry("custom_tags")
+                .or_insert_with(|| json!([]))
+                .as_array_mut()
+        });
+        if let Some(arr) = tags {
+            if let Some(ex) = arr.iter_mut().find(|t| {
+                t.get("label")
+                    .or_else(|| t.get("name"))
+                    .and_then(|v| v.as_str())
+                    .map(|s| s.eq_ignore_ascii_case(clean))
+                    .unwrap_or(false)
+            }) {
+                ex["color"] = json!(color_hex);
+            } else {
+                arr.push(json!({
+                    "id": tag_id,
+                    "label": clean,
+                    "color": color_hex,
+                }));
+            }
+        }
+        if let Some(tid) = apply_to_tid.filter(|s| !s.is_empty()) {
+            if let Some(nbs) = todo.get_mut("notebooks").and_then(|v| v.as_array_mut()) {
+                for nb in nbs.iter_mut() {
+                    if let Some(arr) = nb.get_mut("tasks").and_then(|v| v.as_array_mut()) {
+                        for t in arr.iter_mut() {
+                            if t.get("id").and_then(|v| v.as_str()) == Some(tid) {
+                                t["tag"] = json!(tag_id);
+                                t["tag_label"] = json!(clean);
+                                t["tag_color"] = json!(color_hex);
+                                if let Some(obj) = t.as_object_mut() {
+                                    obj.remove("tag_text_color");
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        todo_store::ensure_todo_structure(todo);
+        Ok(())
+    })
+    .is_ok()
+}
+
+fn todo_delete_custom_tag(config_path: &Path, label: &str) -> bool {
+    let mut changed = false;
+    let ok = Config::mutate_file(config_path, |root| {
+        let todo = &mut root["widgets"]["todo_list"];
+        if let Some(arr) = todo.get_mut("custom_tags").and_then(|v| v.as_array_mut()) {
+            let before = arr.len();
+            arr.retain(|t| {
+                t.get("label")
+                    .or_else(|| t.get("name"))
+                    .and_then(|v| v.as_str())
+                    .map(|s| !s.eq_ignore_ascii_case(label))
+                    .unwrap_or(true)
+            });
+            changed = arr.len() != before;
+        }
+        Ok(())
+    })
+    .is_ok();
+    ok && changed
+}
+
+#[allow(clippy::too_many_arguments)]
 fn todo_open_task_menu(
     gfx: &GfxContext,
     owner_hwnd: HWND,
@@ -6561,6 +7422,7 @@ fn todo_open_task_menu(
             ));
         }
     }
+    entries.push(MenuEntry::action(39, "+ Nueva etiqueta personalizada..."));
     entries.push(MenuEntry::separator());
     entries.push(MenuEntry::header("Color rápido"));
     for (pi, (cname, chex)) in NB_PALETTE.iter().enumerate() {
@@ -6655,6 +7517,14 @@ fn todo_open_task_menu(
                 post_reload(dock_hwnd);
                 return WidgetClickOutcome::ReloadConfig;
             }
+        }
+        Some(39) => {
+            runtime.todo_input_active = false;
+            runtime.todo_edit_task_id = None;
+            runtime.todo_rename_nb_id = None;
+            runtime.todo_create_tag_target_tid = Some(tid.to_string());
+            runtime.todo_create_tag_buf.clear();
+            return WidgetClickOutcome::FocusTyping;
         }
         Some(code) if (40..60).contains(&code) => {
             if let Some((k, l, c, tc)) = custom_tags.get(code - 40) {
@@ -6760,6 +7630,17 @@ fn todo_open_notebooks_menu(
         }
     }
     entries.push(MenuEntry::separator());
+    entries.push(MenuEntry::action(8, "+ Nueva etiqueta personalizada..."));
+    let custom_tags = todo_custom_tags(cfg);
+    if !custom_tags.is_empty() {
+        entries.push(MenuEntry::header("Eliminar etiqueta personalizada"));
+        for (ci, (_, lbl, _, _)) in custom_tags.iter().enumerate() {
+            if ci < 15 {
+                entries.push(MenuEntry::danger(140 + ci, format!("Eliminar \"{lbl}\"")));
+            }
+        }
+    }
+    entries.push(MenuEntry::separator());
     entries.push(MenuEntry::checked(
         6,
         "Mostrar tareas completadas",
@@ -6773,6 +7654,22 @@ fn todo_open_notebooks_menu(
 
     let picked = show_context_menu(gfx, owner_hwnd, screen_pt, &entries, 0.90);
     match picked {
+        Some(8) => {
+            runtime.todo_input_active = false;
+            runtime.todo_edit_task_id = None;
+            runtime.todo_rename_nb_id = None;
+            runtime.todo_create_tag_target_tid = Some(String::new());
+            runtime.todo_create_tag_buf.clear();
+            return WidgetClickOutcome::FocusTyping;
+        }
+        Some(code) if (140..155).contains(&code) => {
+            if let Some((_, lbl, _, _)) = custom_tags.get(code - 140) {
+                if todo_delete_custom_tag(config_path, lbl) {
+                    post_reload(dock_hwnd);
+                    return WidgetClickOutcome::ReloadConfig;
+                }
+            }
+        }
         Some(1) => {
             let next_num = nbs.len() + 1;
             let (_, col) = NB_PALETTE[next_num % NB_PALETTE.len()];
@@ -6946,6 +7843,15 @@ pub fn commit_all_inline_edits(
             }
         }
     }
+    if let Some(target_tid) = runtime.todo_create_tag_target_tid.take() {
+        let lbl = runtime.todo_create_tag_buf.trim().to_string();
+        runtime.todo_create_tag_buf.clear();
+        let (_, chex) = NB_PALETTE[runtime.todo_create_tag_color_idx % NB_PALETTE.len()];
+        if !lbl.is_empty() && todo_save_custom_tag(config_path, &lbl, chex, Some(&target_tid)) {
+            reloaded = true;
+        }
+    }
+    runtime.note_search_active = false;
     if let Some(edit_id) = runtime.note_edit_id.take() {
         let content = runtime.note_edit_buf.clone();
         runtime.note_edit_buf.clear();
@@ -7150,7 +8056,20 @@ pub fn handle_widget_click(
                 }
             }
 
-            if runtime.todo_input_active {
+            if runtime.todo_create_tag_target_tid.is_some() {
+                let (inp_r, tag_r) = todo_input_and_tag_rects(inner, dpi);
+                if pt_in(px, py, tag_r) {
+                    runtime.todo_create_tag_color_idx =
+                        (runtime.todo_create_tag_color_idx + 1) % NB_PALETTE.len();
+                    return WidgetClickOutcome::Repaint;
+                }
+                if pt_in(px, py, inp_r) {
+                    return WidgetClickOutcome::FocusTyping;
+                }
+                if commit_all_inline_edits(config_path, runtime, dock_hwnd) {
+                    return WidgetClickOutcome::ReloadConfig;
+                }
+            } else if runtime.todo_input_active {
                 let (inp_r, tag_r) = todo_input_and_tag_rects(inner, dpi);
                 if pt_in(px, py, tag_r) {
                     runtime.todo_tag_idx = (runtime.todo_tag_idx + 1) % PRIORITY_TAGS.len();
@@ -7290,9 +8209,46 @@ pub fn handle_widget_click(
         }
         "notes" => {
             let wobj = cfg.raw_data().get("widgets").and_then(|w| w.get("notes"));
+            let (view_r, menu_r) = notes_header_rects(inner, dpi);
+            if pt_in(px, py, view_r) {
+                let _ = commit_all_inline_edits(config_path, runtime, dock_hwnd);
+                let cur_view = wobj
+                    .and_then(|o| o.get("view"))
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("grid");
+                let next_view = if cur_view.eq_ignore_ascii_case("list") {
+                    "grid"
+                } else {
+                    "list"
+                };
+                if Config::mutate_file(config_path, |root| {
+                    root["widgets"]["notes"]["view"] = json!(next_view);
+                    Ok(())
+                })
+                .is_ok()
+                {
+                    post_reload(dock_hwnd);
+                    return WidgetClickOutcome::ReloadConfig;
+                }
+                return WidgetClickOutcome::None;
+            }
+            if pt_in(px, py, menu_r) {
+                let _ = commit_all_inline_edits(config_path, runtime, dock_hwnd);
+                return notes_open_organizer_menu(
+                    gfx,
+                    owner_hwnd,
+                    cfg,
+                    config_path,
+                    screen_pt,
+                    runtime,
+                    dock_hwnd,
+                );
+            }
+
             let (cat_pills, _) = notes_category_rects(wobj, inner, dpi);
             for (cname, cr) in &cat_pills {
                 if pt_in(px, py, *cr) {
+                    let _ = commit_all_inline_edits(config_path, runtime, dock_hwnd);
                     let next_cat = cname.clone();
                     if Config::mutate_file(config_path, |root| {
                         root["widgets"]["notes"]["active_category"] = json!(next_cat);
@@ -7307,8 +8263,21 @@ pub fn handle_widget_click(
                 }
             }
 
-            let (new_r, copy_r, _, list_top) = notes_action_bar_rects(wobj, inner, dpi);
+            let (new_r, copy_r, search_r, list_top) = notes_action_bar_rects(wobj, inner, dpi);
+            if search_r.right - search_r.left >= 56.0 * dpi && pt_in(px, py, search_r) {
+                if !runtime.note_search_query.is_empty() && px >= search_r.right - 22.0 * dpi {
+                    runtime.note_search_query.clear();
+                    runtime.note_search_active = false;
+                    return WidgetClickOutcome::Repaint;
+                }
+                if runtime.note_edit_id.is_some() {
+                    let _ = commit_all_inline_edits(config_path, runtime, dock_hwnd);
+                }
+                runtime.note_search_active = true;
+                return WidgetClickOutcome::FocusTyping;
+            }
             if pt_in(px, py, new_r) {
+                let _ = commit_all_inline_edits(config_path, runtime, dock_hwnd);
                 let ts = std::time::SystemTime::now()
                     .duration_since(std::time::UNIX_EPOCH)
                     .map(|d| d.as_millis())
@@ -7358,6 +8327,7 @@ pub fn handle_widget_click(
                 return WidgetClickOutcome::None;
             }
             if pt_in(px, py, copy_r) {
+                let _ = commit_all_inline_edits(config_path, runtime, dock_hwnd);
                 let notes = wobj
                     .and_then(|o| o.get("notes"))
                     .and_then(|v| v.as_array())
@@ -7391,7 +8361,7 @@ pub fn handle_widget_click(
                 .and_then(|v| v.as_array())
                 .map(Vec::as_slice)
                 .unwrap_or(&[]);
-            let filtered = notes_filtered_indices(wobj);
+            let filtered = notes_filtered_indices(wobj, &runtime.note_search_query);
             let footer_h = 20.0 * dpi;
             let body_bottom = (inner.bottom - footer_h - 4.0 * dpi).max(list_top + 60.0 * dpi);
             let avail_w = (inner.right - inner.left).max(80.0);
@@ -7467,12 +8437,18 @@ pub fn handle_widget_click(
                             return WidgetClickOutcome::None;
                         }
                         if !nid.is_empty() {
+                            runtime.note_search_active = false;
                             runtime.note_edit_id = Some(nid);
                             runtime.note_edit_buf = content.to_string();
                             return WidgetClickOutcome::FocusTyping;
                         }
                     }
                 }
+            }
+            if runtime.has_active_inline_edit()
+                && !commit_all_inline_edits(config_path, runtime, dock_hwnd)
+            {
+                return WidgetClickOutcome::Repaint;
             }
         }
         "quick_access" => {
@@ -7532,38 +8508,42 @@ pub fn handle_widget_click(
             }
         }
         "desktop_minidock" => {
-            let items: Vec<&Value> = cfg
-                .raw_data()
-                .get("items")
-                .and_then(|v| v.as_array())
-                .map(|arr| {
-                    arr.iter()
-                        .filter(|x| x.get("type").and_then(|v| v.as_str()) == Some("app"))
-                        .take(8)
-                        .collect()
-                })
-                .unwrap_or_default();
-            if !items.is_empty() {
-                let slot = ((inner.right - inner.left) / (items.len() as f32))
-                    .clamp(28.0 * dpi, 46.0 * dpi);
-                let total = slot * (items.len() as f32);
-                let ox = inner.left + ((inner.right - inner.left) - total) * 0.5;
-                if px >= ox && px <= ox + total {
-                    let idx = ((px - ox) / slot).floor() as usize;
-                    if let Some(it) = items.get(idx) {
-                        let target = it.get("target").and_then(|v| v.as_str()).unwrap_or("");
-                        let args = it.get("args").and_then(|v| v.as_str()).unwrap_or("");
-                        let name = it.get("name").and_then(|v| v.as_str()).unwrap_or("App");
-                        if !target.is_empty() {
-                            let _ = shell_exec("open", target, args, name, log);
-                        }
-                    }
+            for (_, act_id, lbl, r) in minidock_button_rects(inner, dpi) {
+                if pt_in(px, py, r) {
+                    let _ = execute_item(
+                        ItemKind::Action,
+                        lbl,
+                        "",
+                        "",
+                        act_id,
+                        false,
+                        config_path,
+                        dock_hwnd.0 as usize,
+                        log,
+                    );
+                    return WidgetClickOutcome::Repaint;
                 }
             }
         }
         "weather" => {
             let wobj = cfg.raw_data().get("widgets").and_then(|w| w.get("weather"));
             let (unit_r, ref_r, gear_r) = weather_header_rects(inner, dpi);
+            let (tab_pills, _) = weather_tab_rects(wobj, inner, dpi);
+            for (tname, tr) in &tab_pills {
+                if pt_in(px, py, *tr) {
+                    let next_loc = tname.clone();
+                    if Config::mutate_file(config_path, |root| {
+                        root["widgets"]["weather"]["active_location"] = json!(next_loc);
+                        Ok(())
+                    })
+                    .is_ok()
+                    {
+                        post_reload(dock_hwnd);
+                        return WidgetClickOutcome::ReloadConfig;
+                    }
+                    return WidgetClickOutcome::None;
+                }
+            }
             if pt_in(px, py, unit_r) {
                 let cur = wobj
                     .and_then(|o| o.get("units"))
@@ -7695,6 +8675,80 @@ pub fn handle_widget_right_click(
                 ));
             }
         }
+        "notes" => {
+            let wobj = cfg.raw_data().get("widgets").and_then(|w| w.get("notes"));
+            let (_, _, _, list_top) = notes_action_bar_rects(wobj, inner, dpi);
+            let notes = wobj
+                .and_then(|o| o.get("notes"))
+                .and_then(|v| v.as_array())
+                .map(Vec::as_slice)
+                .unwrap_or(&[]);
+            let filtered = notes_filtered_indices(wobj, &runtime.note_search_query);
+            let footer_h = 20.0 * dpi;
+            let body_bottom = (inner.bottom - footer_h - 4.0 * dpi).max(list_top + 60.0 * dpi);
+            let avail_w = (inner.right - inner.left).max(80.0);
+            let avail_h = (body_bottom - list_top).max(80.0);
+            let view = wobj
+                .and_then(|o| o.get("view"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("grid");
+            let is_grid =
+                view.eq_ignore_ascii_case("grid") && filtered.len() > 1 && avail_w >= 260.0 * dpi;
+            let cols = if is_grid { 2usize } else { 1usize };
+            let gap = 8.0 * dpi;
+            let card_w = (avail_w - gap * ((cols - 1) as f32)) / (cols as f32);
+            let card_h = if filtered.len() == 1 {
+                avail_h.min(240.0 * dpi)
+            } else if is_grid {
+                116.0 * dpi
+            } else {
+                92.0 * dpi
+            };
+
+            for (pos, &n_idx) in filtered
+                .iter()
+                .take(if is_grid { 6 } else { 4 })
+                .enumerate()
+            {
+                let col = pos % cols;
+                let row = pos / cols;
+                let x1 = inner.left + (col as f32) * (card_w + gap);
+                let y1 = list_top + (row as f32) * (card_h + gap);
+                let card_r = D2D_RECT_F {
+                    left: x1,
+                    top: y1,
+                    right: x1 + card_w,
+                    bottom: (y1 + card_h).min(body_bottom),
+                };
+                if pt_in(px, py, card_r) {
+                    if let Some(n) = notes.get(n_idx) {
+                        return Some(notes_open_card_menu(
+                            gfx,
+                            owner_hwnd,
+                            cfg,
+                            config_path,
+                            n,
+                            n_idx,
+                            screen_pt,
+                            runtime,
+                            dock_hwnd,
+                        ));
+                    }
+                }
+            }
+            let (view_r, menu_r) = notes_header_rects(inner, dpi);
+            if pt_in(px, py, view_r) || pt_in(px, py, menu_r) || py < list_top {
+                return Some(notes_open_organizer_menu(
+                    gfx,
+                    owner_hwnd,
+                    cfg,
+                    config_path,
+                    screen_pt,
+                    runtime,
+                    dock_hwnd,
+                ));
+            }
+        }
         "quick_access" => {
             let items = cfg
                 .raw_data()
@@ -7798,6 +8852,143 @@ pub fn handle_widget_right_click(
                 }
             }
         }
+        "weather" => {
+            let wobj = cfg.raw_data().get("widgets").and_then(|w| w.get("weather"));
+            let cf = wobj
+                .and_then(|o| o.get("compact_forecast"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("hours");
+            let cl = wobj
+                .and_then(|o| o.get("city_layout"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("list");
+            let use_f = wobj
+                .and_then(|o| o.get("units"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("celsius")
+                .eq_ignore_ascii_case("fahrenheit");
+            let locs = weather_locations(wobj);
+            let active_loc = weather_active_location(wobj);
+
+            let mut entries = vec![
+                MenuEntry::header("Clima"),
+                MenuEntry::checked(
+                    1,
+                    "Pronóstico por horas (+6/+12/+24 h)",
+                    !cf.eq_ignore_ascii_case("days"),
+                ),
+                MenuEntry::checked(
+                    2,
+                    "Pronóstico por días (3 días)",
+                    cf.eq_ignore_ascii_case("days"),
+                ),
+                MenuEntry::separator(),
+                MenuEntry::header("Ciudades"),
+                MenuEntry::checked(
+                    3,
+                    "Diseño en lista vertical",
+                    !cl.eq_ignore_ascii_case("tabs"),
+                ),
+                MenuEntry::checked(4, "Diseño en pestañas", cl.eq_ignore_ascii_case("tabs")),
+            ];
+            if locs.len() > 1 {
+                entries.push(MenuEntry::separator());
+                for (li, (lname, _, _)) in locs.iter().take(6).enumerate() {
+                    entries.push(MenuEntry::checked(
+                        20 + li,
+                        lname,
+                        lname.eq_ignore_ascii_case(&active_loc.0),
+                    ));
+                }
+            }
+            entries.push(MenuEntry::separator());
+            entries.push(MenuEntry::checked(5, "Usar Fahrenheit (°F)", use_f));
+            entries.push(MenuEntry::action(6, "Actualizar ahora"));
+
+            match show_context_menu(gfx, owner_hwnd, screen_pt, &entries, 0.90) {
+                Some(1) => {
+                    if Config::mutate_file(config_path, |root| {
+                        root["widgets"]["weather"]["compact_forecast"] = json!("hours");
+                        Ok(())
+                    })
+                    .is_ok()
+                    {
+                        post_reload(dock_hwnd);
+                        return Some(WidgetClickOutcome::ReloadConfig);
+                    }
+                }
+                Some(2) => {
+                    if Config::mutate_file(config_path, |root| {
+                        root["widgets"]["weather"]["compact_forecast"] = json!("days");
+                        Ok(())
+                    })
+                    .is_ok()
+                    {
+                        post_reload(dock_hwnd);
+                        return Some(WidgetClickOutcome::ReloadConfig);
+                    }
+                }
+                Some(3) => {
+                    if Config::mutate_file(config_path, |root| {
+                        root["widgets"]["weather"]["city_layout"] = json!("list");
+                        Ok(())
+                    })
+                    .is_ok()
+                    {
+                        post_reload(dock_hwnd);
+                        return Some(WidgetClickOutcome::ReloadConfig);
+                    }
+                }
+                Some(4) => {
+                    if Config::mutate_file(config_path, |root| {
+                        root["widgets"]["weather"]["city_layout"] = json!("tabs");
+                        Ok(())
+                    })
+                    .is_ok()
+                    {
+                        post_reload(dock_hwnd);
+                        return Some(WidgetClickOutcome::ReloadConfig);
+                    }
+                }
+                Some(5) => {
+                    let next_u = if use_f { "celsius" } else { "fahrenheit" };
+                    if Config::mutate_file(config_path, |root| {
+                        root["widgets"]["weather"]["units"] = json!(next_u);
+                        Ok(())
+                    })
+                    .is_ok()
+                    {
+                        post_reload(dock_hwnd);
+                        return Some(WidgetClickOutcome::ReloadConfig);
+                    }
+                }
+                Some(6) => {
+                    for (lname, lat, lon) in locs.into_iter().take(4) {
+                        runtime.weather.invalidate(&lname);
+                        runtime
+                            .weather
+                            .request_if_needed(&lname, lat, lon, dock_hwnd);
+                    }
+                    return Some(WidgetClickOutcome::Repaint);
+                }
+                Some(code) if (20..26).contains(&code) => {
+                    if let Some((lname, _, _)) = locs.get(code - 20) {
+                        let next_loc = lname.clone();
+                        if Config::mutate_file(config_path, |root| {
+                            root["widgets"]["weather"]["active_location"] = json!(next_loc);
+                            Ok(())
+                        })
+                        .is_ok()
+                        {
+                            post_reload(dock_hwnd);
+                            return Some(WidgetClickOutcome::ReloadConfig);
+                        }
+                    }
+                }
+                _ => {}
+            }
+            return Some(WidgetClickOutcome::None);
+        }
         _ => {}
     }
     None
@@ -7834,6 +9025,25 @@ pub fn handle_widget_mousemove(
     host_win_rect: (i32, i32, i32, i32),
     runtime: &mut SharedWidgetRuntime,
 ) -> WidgetMoveOutcome {
+    if id == "desktop_minidock" {
+        let dpi = system_dpi_scale();
+        let pad = 12.0 * dpi;
+        let inner = D2D_RECT_F {
+            left: rect.left + pad,
+            top: rect.top + pad,
+            right: rect.right - pad,
+            bottom: rect.bottom - pad,
+        };
+        let next = minidock_button_rects(inner, dpi)
+            .into_iter()
+            .find(|(_, _, _, r)| pt_in(px, py, *r))
+            .map(|(i, _, _, _)| i);
+        if next != runtime.minidock_hover_idx {
+            runtime.minidock_hover_idx = next;
+            return WidgetMoveOutcome::Repaint;
+        }
+        return WidgetMoveOutcome::None;
+    }
     if id != "todo_list" {
         return WidgetMoveOutcome::None;
     }
@@ -8164,6 +9374,40 @@ pub fn handle_notes_typing(
     runtime: &mut SharedWidgetRuntime,
     dock_hwnd: HWND,
 ) -> Option<bool> {
+    if runtime.note_search_active {
+        if let Some(code) = vk {
+            if code == 0x56 && (unsafe { GetKeyState(0x11) } < 0) {
+                if let Some(clip) = paste_text_from_clipboard() {
+                    for ch in clip.replace(['\r', '\n'], " ").chars() {
+                        if ch >= ' ' && runtime.note_search_query.chars().count() < 64 {
+                            runtime.note_search_query.push(ch);
+                        }
+                    }
+                }
+                return Some(false);
+            }
+            if code == 0x08 {
+                runtime.note_search_query.pop();
+                return Some(false);
+            }
+            if code == 0x1B {
+                runtime.note_search_active = false;
+                runtime.note_search_query.clear();
+                return Some(false);
+            }
+            if code == 0x0D {
+                runtime.note_search_active = false;
+                return Some(false);
+            }
+        }
+        if let Some(ch) = ch_opt {
+            if ch >= ' ' && runtime.note_search_query.chars().count() < 64 {
+                runtime.note_search_query.push(ch);
+                return Some(false);
+            }
+        }
+        return None;
+    }
     let edit_id = runtime.note_edit_id.clone()?;
     if let Some(code) = vk {
         if code == 0x56 && (unsafe { GetKeyState(0x11) } < 0) {
@@ -8241,6 +9485,49 @@ pub fn handle_todo_typing(
     runtime: &mut SharedWidgetRuntime,
     dock_hwnd: HWND,
 ) -> Option<bool> {
+    if let Some(target_tid) = runtime.todo_create_tag_target_tid.clone() {
+        if let Some(code) = vk {
+            if code == 0x56 && (unsafe { GetKeyState(0x11) } < 0) {
+                if let Some(clip) = paste_text_from_clipboard() {
+                    for ch in clip.replace(['\r', '\n'], " ").chars() {
+                        if ch >= ' ' && runtime.todo_create_tag_buf.chars().count() < 20 {
+                            runtime.todo_create_tag_buf.push(ch);
+                        }
+                    }
+                }
+                return Some(false);
+            }
+            if code == 0x08 {
+                runtime.todo_create_tag_buf.pop();
+                return Some(false);
+            }
+            if code == 0x1B {
+                runtime.todo_create_tag_target_tid = None;
+                runtime.todo_create_tag_buf.clear();
+                return Some(false);
+            }
+            if code == 0x0D {
+                let lbl = runtime.todo_create_tag_buf.trim().to_string();
+                runtime.todo_create_tag_target_tid = None;
+                runtime.todo_create_tag_buf.clear();
+                let (_, chex) = NB_PALETTE[runtime.todo_create_tag_color_idx % NB_PALETTE.len()];
+                if !lbl.is_empty()
+                    && todo_save_custom_tag(config_path, &lbl, chex, Some(&target_tid))
+                {
+                    post_reload(dock_hwnd);
+                    return Some(true);
+                }
+                return Some(false);
+            }
+        }
+        if let Some(ch) = ch_opt {
+            if ch >= ' ' && runtime.todo_create_tag_buf.chars().count() < 20 {
+                runtime.todo_create_tag_buf.push(ch);
+                return Some(false);
+            }
+        }
+        return None;
+    }
     if let Some(nb_id) = runtime.todo_rename_nb_id.clone() {
         if let Some(code) = vk {
             if code == 0x56 && (unsafe { GetKeyState(0x11) } < 0) {
@@ -9297,6 +10584,13 @@ unsafe extern "system" fn widget_wndproc(
                         } else {
                             IDC_ARROW
                         }
+                    } else if st.id == "desktop_minidock" {
+                        let rt = unsafe { &*st.runtime };
+                        if rt.minidock_hover_idx.is_some() {
+                            IDC_HAND
+                        } else {
+                            IDC_ARROW
+                        }
                     } else {
                         IDC_ARROW
                     }
@@ -9493,7 +10787,9 @@ unsafe extern "system" fn widget_wndproc(
                 let x = (lparam.0 & 0xFFFF) as i16 as f32;
                 let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as f32;
                 st.hover_edge = st.hit_resize_edge(x, y);
-                if st.id == "todo_list" && !st.effective_minimized() {
+                if (st.id == "todo_list" || st.id == "desktop_minidock")
+                    && !st.effective_minimized()
+                {
                     let mut cur = POINT::default();
                     let _ = unsafe { GetCursorPos(&mut cur) };
                     let rect = D2D_RECT_F {
@@ -9530,6 +10826,11 @@ unsafe extern "system" fn widget_wndproc(
                 rt.hide_todo_tooltip();
                 st.refresh_timer();
                 if had_zone {
+                    st.render(&mut noop);
+                }
+            } else if st.id == "desktop_minidock" {
+                let rt = unsafe { &mut *st.runtime };
+                if rt.minidock_hover_idx.take().is_some() {
                     st.render(&mut noop);
                 }
             }
@@ -9865,5 +11166,19 @@ mod tests {
         assert!(reorder_visible_slot(&mut arr, |x| x.0, "t3", &vis2, 0));
         let ids2: Vec<&str> = arr.iter().map(|x| x.0).collect();
         assert_eq!(ids2, vec!["done1", "t3", "t2", "t1"]);
+    }
+
+    #[test]
+    fn notes_filter_respects_query_and_pinned_priority() {
+        let wobj = json!({
+            "active_category": "Todas",
+            "notes": [
+                {"id": "1", "title": "Normal", "content": "receta medica", "category": "General", "pinned": false},
+                {"id": "2", "title": "Oculta", "content": "otra cosa", "category": "Trabajo", "pinned": false},
+                {"id": "3", "title": "Importante", "content": "receta urgente", "category": "Trabajo", "pinned": true}
+            ]
+        });
+        let idx = notes_filtered_indices(Some(&wobj), "receta");
+        assert_eq!(idx, vec![2, 0]);
     }
 }

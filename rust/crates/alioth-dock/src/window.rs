@@ -1455,6 +1455,7 @@ pub fn run_dock(
         }
 
         if let Some((cx, cy)) = input.pending_click.take() {
+            settings_server::close_settings_ui(cfg.path(), false);
             input.lbtn_is_down = false;
             input.lbtn_down_at = None;
             cancel_timer_candidate(hwnd, TIMER_GROUP_HOVER_ID, &mut hover_group_candidate);

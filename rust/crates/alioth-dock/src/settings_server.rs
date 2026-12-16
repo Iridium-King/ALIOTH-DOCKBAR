@@ -1,6 +1,7 @@
 use crate::icon_extract;
 use alioth_core::config::Config;
 use alioth_core::paths::{app_dir, data_dir};
+use alioth_core::todo_store::{self, AddTaskOpts};
 use serde_json::{json, Map, Value};
 use std::collections::HashMap;
 use std::ffi::c_void;
@@ -93,6 +94,33 @@ pub fn open_settings_ui(
     let srv = ensure_started(config_path, notify_hwnd)?;
     srv.open_ui(pick_icon_id, child_id, section)?;
     Ok(srv.port())
+}
+
+pub fn close_settings_ui(config_path: &Path, force: bool) -> bool {
+    if !force {
+        if let Ok(cfg) = Config::load(config_path) {
+            if cfg.get_bool("general", "settings_keep_open", false) {
+                return false;
+            }
+        }
+    }
+    let Some(holder) = SERVER_SINGLETON.get() else {
+        return false;
+    };
+    let Ok(guard) = holder.lock() else {
+        return false;
+    };
+    let Some(srv) = guard.as_ref() else {
+        return false;
+    };
+    let Ok(mut st) = srv.panel_lock.lock() else {
+        return false;
+    };
+    let had = st.active_token.take().is_some() || !st.sse_clients.is_empty();
+    for (_, tx) in st.sse_clients.drain(..) {
+        let _ = tx.send(());
+    }
+    had
 }
 
 impl SettingsServer {
@@ -1608,7 +1636,45 @@ fn handle_post(
             srv.notify_hwnd_msg_wparam(crate::side_panels::WM_APP_PREVIEW_SIDE_PANEL_ZONE, wp);
             send_json(stream, 200, &json!({"status": "ok"}))
         }
-        "/api/todo/ingest" => send_json(stream, 200, &json!({"added": 0})),
+        "/api/todo/ingest" => {
+            let inbox = payload
+                .get("inbox_path")
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.trim().is_empty())
+                .map(PathBuf::from)
+                .unwrap_or_else(todo_store::default_inbox_path);
+            let nb = payload
+                .get("notebook")
+                .and_then(|v| v.as_str())
+                .unwrap_or("General");
+            let res = {
+                let _guard = match srv.mutation_lock.lock() {
+                    Ok(g) => g,
+                    Err(_) => {
+                        return send_json(
+                            stream,
+                            500,
+                            &json!({"error": "Mutex de mutación envenenado"}),
+                        )
+                    }
+                };
+                todo_store::ingest_inbox(&srv.config_path, &inbox, nb)
+            };
+            match res {
+                Ok(out) => {
+                    if out.get("ingested").and_then(|v| v.as_u64()).unwrap_or(0) > 0 {
+                        srv.notify_dock_reload();
+                    }
+                    let added = out.get("ingested").and_then(|v| v.as_u64()).unwrap_or(0);
+                    send_json(
+                        stream,
+                        200,
+                        &json!({"status": "ok", "added": added, "detail": out}),
+                    )
+                }
+                Err(e) => send_json(stream, 500, &json!({"error": e})),
+            }
+        }
         "/api/todo/add" => {
             let text = payload
                 .get("text")
@@ -1623,29 +1689,50 @@ fn handle_post(
                     &json!({"added": false, "reason": "empty_text"}),
                 );
             }
-            let task = json!({
-                "id": &new_uuid_v4()[..8],
-                "text": text,
-                "done": false,
-                "source": "http_api"
-            });
-            let res = srv.mutate_config(|root| {
-                let widgets = ensure_object_mut(root, "widgets");
-                let todo = widgets
-                    .entry("todo_list".to_string())
-                    .or_insert_with(|| Value::Object(Map::new()));
-                if let Some(t_obj) = todo.as_object_mut() {
-                    let tasks = t_obj
-                        .entry("tasks".to_string())
-                        .or_insert_with(|| Value::Array(Vec::new()));
-                    if let Some(arr) = tasks.as_array_mut() {
-                        arr.push(task.clone());
+            let nb = payload
+                .get("notebook")
+                .and_then(|v| v.as_str())
+                .unwrap_or("General")
+                .to_string();
+            let tag = payload
+                .get("tag")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string();
+            let dedup = payload
+                .get("deduplicate")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(true);
+            let res = {
+                let _guard = match srv.mutation_lock.lock() {
+                    Ok(g) => g,
+                    Err(_) => {
+                        return send_json(
+                            stream,
+                            500,
+                            &json!({"error": "Mutex de mutación envenenado"}),
+                        )
                     }
-                }
-                Ok(())
-            });
+                };
+                todo_store::add_task(
+                    &srv.config_path,
+                    &AddTaskOpts {
+                        text,
+                        notebook: nb,
+                        tag,
+                        source: "http_api".into(),
+                        deduplicate: dedup,
+                        ..Default::default()
+                    },
+                )
+            };
             match res {
-                Ok(_) => send_json(stream, 200, &json!({"added": true, "task": task})),
+                Ok(out) => {
+                    if out.get("added").and_then(|v| v.as_bool()).unwrap_or(false) {
+                        srv.notify_dock_reload();
+                    }
+                    send_json(stream, 200, &out)
+                }
                 Err(e) => send_json(stream, 500, &json!({"error": e})),
             }
         }

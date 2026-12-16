@@ -13,7 +13,7 @@ use serde_json::json;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
-use windows::core::{w, BOOL, PCWSTR};
+use windows::core::{w, BOOL, HSTRING, PCWSTR};
 use windows::Win32::Foundation::{HWND, LPARAM, POINT, WPARAM};
 use windows::Win32::Graphics::Direct2D::Common::D2D_RECT_F;
 use windows::Win32::Graphics::Direct2D::{
@@ -31,6 +31,9 @@ use windows::Win32::Graphics::Imaging::{CLSID_WICImagingFactory, IWICImagingFact
 use windows::Win32::System::Com::{CoCreateInstance, CLSCTX_INPROC_SERVER};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Input::KeyboardAndMouse::{TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT};
+use windows::Win32::UI::Shell::{
+    SHEmptyRecycleBinW, ShellExecuteExW, SEE_MASK_INVOKEIDLIST, SHELLEXECUTEINFOW,
+};
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, EnumWindows, FindWindowExW, FindWindowW,
     GetCursorPos, GetWindowLongPtrW, LoadCursorW, PostMessageW, RegisterClassExW,
@@ -1535,6 +1538,36 @@ fn ensure_popup_class() -> Result<(), String> {
     .clone()
 }
 
+fn open_item_location(target: &str, log: &mut dyn FnMut(&str)) {
+    let trimmed = target.trim();
+    if trimmed.is_empty() {
+        return;
+    }
+    let arg = format!("/select,\"{trimmed}\"");
+    let _ = shell_exec("open", "explorer.exe", &arg, "Ubicación", log);
+}
+
+fn show_item_properties(owner: HWND, target: &str) {
+    let trimmed = target.trim();
+    if trimmed.is_empty() || trimmed.starts_with("shell:") {
+        return;
+    }
+    let h_verb = HSTRING::from("properties");
+    let h_file = HSTRING::from(trimmed);
+    let mut info = SHELLEXECUTEINFOW {
+        cbSize: std::mem::size_of::<SHELLEXECUTEINFOW>() as u32,
+        fMask: SEE_MASK_INVOKEIDLIST,
+        hwnd: owner,
+        lpVerb: PCWSTR(h_verb.as_ptr()),
+        lpFile: PCWSTR(h_file.as_ptr()),
+        nShow: SW_SHOW.0,
+        ..Default::default()
+    };
+    unsafe {
+        let _ = ShellExecuteExW(&mut info);
+    }
+}
+
 unsafe extern "system" fn group_card_wndproc(
     hwnd: HWND,
     msg: u32,
@@ -1668,7 +1701,19 @@ unsafe extern "system" fn group_card_wndproc(
         WM_RBUTTONUP => {
             let mut pt = POINT::default();
             let _ = unsafe { GetCursorPos(&mut pt) };
-            let entries = vec![
+            let primary_target = st
+                .spec
+                .items
+                .first()
+                .map(|it| it.target.as_str())
+                .unwrap_or("");
+            let is_recycle = primary_target.eq_ignore_ascii_case("shell:RecycleBinFolder");
+            let is_local_item = !st.spec.is_group
+                && !primary_target.is_empty()
+                && !primary_target.starts_with("shell:")
+                && !primary_target.starts_with("http");
+
+            let mut entries = vec![
                 MenuEntry::header(&st.spec.name),
                 MenuEntry::action(
                     1,
@@ -1678,19 +1723,72 @@ unsafe extern "system" fn group_card_wndproc(
                         "Abrir"
                     },
                 ),
-                MenuEntry::separator(),
-                MenuEntry::accent(2, "Configurar grupos de escritorio..."),
             ];
-            let picked = unsafe { show_context_menu(&*st.gfx, hwnd, pt, &entries, 0.86) };
+            if is_recycle {
+                entries.push(MenuEntry::danger(3, "Vaciar Papelera de reciclaje"));
+            } else if is_local_item {
+                entries.push(MenuEntry::action(4, "Abrir ubicación del archivo"));
+                entries.push(MenuEntry::action(5, "Propiedades"));
+            }
+            entries.push(MenuEntry::separator());
+            entries.push(MenuEntry::checked(
+                6,
+                "Alinear iconos a cuadrícula",
+                st.spec.align_to_grid,
+            ));
+            entries.push(MenuEntry::action(7, "Restaurar iconos de Windows"));
+            entries.push(MenuEntry::separator());
+            entries.push(MenuEntry::accent(2, "Configurar grupos de escritorio..."));
+
+            let picked = unsafe { show_context_menu(&*st.gfx, hwnd, pt, &entries, 0.88) };
             match picked {
-                Some(1) if !st.dock_hwnd.0.is_null() => unsafe {
-                    let _ = PostMessageW(
-                        Some(st.dock_hwnd),
-                        WM_APP_DESKTOP_GROUP_OPEN_POPUP,
-                        WPARAM(st.idx),
-                        LPARAM(0),
-                    );
+                Some(1) => {
+                    if st.spec.is_group && !st.dock_hwnd.0.is_null() {
+                        unsafe {
+                            let _ = PostMessageW(
+                                Some(st.dock_hwnd),
+                                WM_APP_DESKTOP_GROUP_OPEN_POPUP,
+                                WPARAM(st.idx),
+                                LPARAM(0),
+                            );
+                        }
+                    } else if let Some(it) = st.spec.items.first() {
+                        if !it.target.is_empty() {
+                            let _ = shell_exec("open", &it.target, &it.args, &it.name, &mut noop);
+                        }
+                    }
+                }
+                Some(3) if is_recycle => unsafe {
+                    let _ = SHEmptyRecycleBinW(Some(hwnd), PCWSTR::null(), 0);
                 },
+                Some(4) if is_local_item => {
+                    open_item_location(primary_target, &mut noop);
+                }
+                Some(5) if is_local_item => {
+                    show_item_properties(hwnd, primary_target);
+                }
+                Some(6) => {
+                    let next_grid = !st.spec.align_to_grid;
+                    if Config::mutate_file(&st.config_path, |root| {
+                        root["widgets"]["desktop_groups"]["align_to_grid"] = json!(next_grid);
+                        Ok(())
+                    })
+                    .is_ok()
+                        && !st.dock_hwnd.0.is_null()
+                    {
+                        unsafe {
+                            let _ = PostMessageW(
+                                Some(st.dock_hwnd),
+                                WM_APP_RELOAD_CONFIG,
+                                WPARAM(0),
+                                LPARAM(0),
+                            );
+                        }
+                    }
+                }
+                Some(7) => {
+                    restore_explorer_desktop_icons();
+                }
                 Some(2) => {
                     let _ = settings_server::open_settings_ui(
                         &st.config_path,
@@ -1800,8 +1898,54 @@ unsafe extern "system" fn group_popup_wndproc(
             }
             windows::Win32::Foundation::LRESULT(0)
         }
+        WM_RBUTTONUP => {
+            let x = (lparam.0 & 0xFFFF) as i16 as f32;
+            let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as f32;
+            let mut pt = POINT::default();
+            let _ = unsafe { GetCursorPos(&mut pt) };
+            let d = st.spec.dpi;
+            let cols = st.spec.items.len().clamp(2, 4);
+            let cw = ((st.w as f32) - 24.0 * d) / (cols as f32);
+            if y >= 44.0 * d {
+                let col = ((x - 12.0 * d) / cw).floor() as isize;
+                let row = ((y - 44.0 * d) / (76.0 * d)).floor() as isize;
+                if col >= 0 && col < cols as isize && row >= 0 {
+                    let idx = (row as usize) * cols + (col as usize);
+                    if let Some(it) = st.spec.items.get(idx).cloned() {
+                        let is_local = !it.target.is_empty()
+                            && !it.target.starts_with("shell:")
+                            && !it.target.starts_with("http");
+                        let mut entries =
+                            vec![MenuEntry::header(&it.name), MenuEntry::action(1, "Abrir")];
+                        if is_local {
+                            entries.push(MenuEntry::action(2, "Abrir ubicación del archivo"));
+                            entries.push(MenuEntry::action(3, "Propiedades"));
+                        }
+                        let picked =
+                            unsafe { show_context_menu(&*st.gfx, hwnd, pt, &entries, 0.88) };
+                        match picked {
+                            Some(1) if !it.target.is_empty() => {
+                                let _ =
+                                    shell_exec("open", &it.target, &it.args, &it.name, &mut noop);
+                            }
+                            Some(2) if is_local => {
+                                open_item_location(&it.target, &mut noop);
+                            }
+                            Some(3) if is_local => {
+                                show_item_properties(hwnd, &it.target);
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+            }
+            windows::Win32::Foundation::LRESULT(0)
+        }
         WM_ACTIVATE => {
-            if (wparam.0 & 0xFFFF) == 0 && !st.dock_hwnd.0.is_null() {
+            if (wparam.0 & 0xFFFF) == 0
+                && !crate::menu::is_menu_active()
+                && !st.dock_hwnd.0.is_null()
+            {
                 unsafe {
                     let _ = PostMessageW(
                         Some(st.dock_hwnd),

@@ -2113,7 +2113,7 @@ unsafe extern "system" fn panel_wndproc(
                 IDC_HAND
             } else if rt.todo_drag_active {
                 IDC_SIZENS
-            } else if rt.todo_hover_zone.is_some() {
+            } else if rt.todo_hover_zone.is_some() || rt.minidock_hover_idx.is_some() {
                 IDC_HAND
             } else {
                 IDC_ARROW
@@ -2232,6 +2232,36 @@ unsafe extern "system" fn panel_wndproc(
                     rt.hide_todo_tooltip();
                 }
             }
+            let minidock_rect = stacked
+                .iter()
+                .find(|(wid, _)| wid == "desktop_minidock")
+                .map(|(_, r)| *r);
+            if let Some(mr) = minidock_rect {
+                if pt_in_f(x, y, mr) {
+                    let mut cur = POINT::default();
+                    let _ = unsafe { GetCursorPos(&mut cur) };
+                    let mv = handle_widget_mousemove(
+                        &st.cfg,
+                        "desktop_minidock",
+                        mr,
+                        x,
+                        y,
+                        cur,
+                        (
+                            st.bounds.left,
+                            st.bounds.top,
+                            st.bounds.right,
+                            st.bounds.bottom,
+                        ),
+                        rt,
+                    );
+                    if mv == WidgetMoveOutcome::Repaint {
+                        dirty = true;
+                    }
+                } else if rt.minidock_hover_idx.take().is_some() {
+                    dirty = true;
+                }
+            }
             if dirty {
                 st.render(&mut noop);
             }
@@ -2245,6 +2275,9 @@ unsafe extern "system" fn panel_wndproc(
             }
             let rt = unsafe { &mut *st.runtime };
             if rt.todo_hover_zone.take().is_some() {
+                dirty = true;
+            }
+            if rt.minidock_hover_idx.take().is_some() {
                 dirty = true;
             }
             rt.hide_todo_tooltip();
