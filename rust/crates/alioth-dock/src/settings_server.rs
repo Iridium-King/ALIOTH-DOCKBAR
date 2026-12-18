@@ -2552,7 +2552,26 @@ fn match_icon_for_item(item: &Value, index: &[(String, String)]) -> Option<Strin
     }
 }
 
-fn open_file_dialog(title: &str, filter_double_null: &str) -> Option<String> {
+/// Diálogo nativo para elegir un icono (PNG/ICO/JPG o EXE/DLL/LNK) y devolver la ruta lista para `icon_path`.
+pub(crate) fn pick_icon_file_import() -> Option<String> {
+    let p = open_file_dialog(
+        "Seleccionar Icono o Imagen (PNG, ICO, DLL, EXE)",
+        "Iconos e imágenes (*.png;*.ico;*.jpg;*.jpeg;*.bmp;*.exe;*.dll;*.lnk)\0*.png;*.ico;*.jpg;*.jpeg;*.bmp;*.exe;*.dll;*.lnk\0Todos (*.*)\0*.*\0\0",
+    )?;
+    let ext = Path::new(&p)
+        .extension()
+        .and_then(|s| s.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    if matches!(ext.as_str(), "exe" | "dll" | "lnk") {
+        let cache_dir = app_dir().join("cache").join("icons");
+        return icon_extract::extract_icon_to_png(&p, "", &cache_dir, 128)
+            .map(|ip| ip.to_string_lossy().into_owned());
+    }
+    Some(p)
+}
+
+pub(crate) fn open_file_dialog(title: &str, filter_double_null: &str) -> Option<String> {
     let mut file_buf = vec![0u16; 4096];
     let h_title = HSTRING::from(title);
     let filter_u16: Vec<u16> = filter_double_null.encode_utf16().collect();

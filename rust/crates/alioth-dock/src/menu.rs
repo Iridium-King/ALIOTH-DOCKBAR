@@ -62,6 +62,7 @@ pub enum MenuEntry {
         accent: bool,
         disabled: bool,
         swatch: Option<String>,
+        tone: u8,
     },
     Separator,
     Header(String),
@@ -80,6 +81,7 @@ impl MenuEntry {
             danger: false,
             accent: false,
             disabled: false,
+            tone: 0,
             swatch: None,
         }
     }
@@ -92,6 +94,7 @@ impl MenuEntry {
             danger: false,
             accent: false,
             disabled: false,
+            tone: 0,
             swatch: None,
         }
     }
@@ -109,6 +112,7 @@ impl MenuEntry {
             danger: false,
             accent: false,
             disabled: false,
+            tone: 0,
             swatch: swatch.filter(|s| !s.trim().is_empty()).map(str::to_string),
         }
     }
@@ -121,10 +125,36 @@ impl MenuEntry {
             danger: false,
             accent: true,
             disabled: false,
+            tone: 0,
             swatch: None,
         }
     }
 
+    pub fn yellow(id: usize, label: impl Into<String>) -> Self {
+        Self::Action {
+            id,
+            label: label.into(),
+            checked: false,
+            danger: false,
+            accent: true,
+            disabled: false,
+            tone: 1,
+            swatch: None,
+        }
+    }
+
+    pub fn red(id: usize, label: impl Into<String>) -> Self {
+        Self::Action {
+            id,
+            label: label.into(),
+            checked: false,
+            danger: false,
+            accent: true,
+            disabled: false,
+            tone: 2,
+            swatch: None,
+        }
+    }
     pub fn danger(id: usize, label: impl Into<String>) -> Self {
         Self::Action {
             id,
@@ -133,6 +163,7 @@ impl MenuEntry {
             danger: true,
             accent: false,
             disabled: false,
+            tone: 0,
             swatch: None,
         }
     }
@@ -538,6 +569,7 @@ impl MenuPopup {
                     accent,
                     disabled,
                     swatch,
+                    tone,
                     ..
                 } => {
                     let is_hovered = self.hovered_row == Some(row.index) && !disabled;
@@ -621,6 +653,10 @@ impl MenuPopup {
                     };
                     if *disabled {
                         set_rgba(&self.brush, 148, 163, 184, 115);
+                    } else if *tone == 1 {
+                        set_rgba(&self.brush, 255, 218, 76, 255);
+                    } else if *tone == 2 {
+                        set_rgba(&self.brush, 255, 116, 116, 255);
                     } else if *danger {
                         set_rgba(&self.brush, 252, 165, 165, 250);
                     } else if *accent || *checked {

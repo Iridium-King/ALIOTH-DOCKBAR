@@ -124,6 +124,113 @@ const CMD_CLK_SECONDS: usize = 1051;
 const CMD_CLK_DATE: usize = 1052;
 const CMD_CLK_STYLE_BASE: usize = 1100;
 const CMD_BAT_STYLE_BASE: usize = 1200;
+const CMD_PICK_ICON_FILE: usize = 2001;
+const CMD_SHARE_COPY_PATH: usize = 2002;
+const CMD_SHARE_PROPERTIES: usize = 2003;
+const CMD_ICON_NORMALIZE: usize = 2004;
+const CMD_ICON_SCALE_UP: usize = 2005;
+const CMD_ICON_SCALE_DOWN: usize = 2006;
+const CMD_STD_ALL: usize = 2007;
+const CMD_RESTORE_ICON: usize = 2008;
+const CMD_RENAME_ITEM: usize = 2009;
+const CMD_INSERT_SEPARATOR: usize = 2010;
+const CMD_MOVE_NEW_FOLDER: usize = 2011;
+const CMD_POWER_OPTIONS: usize = 2012;
+const CMD_DATETIME_SETTINGS: usize = 2013;
+const CMD_ADD_FILE: usize = 2014;
+const CMD_ADD_FOLDER: usize = 2015;
+const CMD_ADD_POWER_FOLDER: usize = 2016;
+const CMD_ICON_SCALE_BASE: usize = 2100;
+const CMD_MOVE_BASE: usize = 2200;
+const CMD_GROUP_ACT_BASE: usize = 2300;
+const CMD_ADD_BUTTON_BASE: usize = 2400;
+const CMD_WINACT_BASE: usize = 2500;
+const CMD_OWP_BASE: usize = 2600;
+const CMD_CLK_ASPECT_BASE: usize = 2700;
+const CMD_CLK_SCALE_BASE: usize = 2710;
+
+const ICON_SCALE_PRESETS: &[u32] = &[80, 90, 100, 110, 120];
+const OWP_VALUES: &[&str] = &["left", "center", "right"];
+const CLOCK_ASPECTS: &[(&str, &str)] = &[
+    ("1_1", "Cuadrado (1:1)"),
+    ("4_3", "Compacto (4:3)"),
+    ("5_3", "Horizontal (5:3)"),
+    ("2_1", "Panorámico (2:1)"),
+];
+const CLOCK_SCALES: &[(f64, &str)] = &[
+    (0.80, "Compacto (80%)"),
+    (1.0, "Estándar (100%)"),
+    (1.15, "Grande (115%)"),
+    (1.30, "Extra Grande (130%)"),
+];
+
+/// Botones de sistema añadibles al Dock: (action_type, etiqueta del menú, nombre del botón).
+const DOCK_BUTTONS: &[(&str, &str, &str)] = &[
+    (
+        "app_launcher",
+        "Botón: Lanzador de Apps (Inicio)",
+        "Aplicaciones",
+    ),
+    ("spotlight", "Botón: Spotlight Universal", "Spotlight"),
+    (
+        "launchpad",
+        "Botón: Launchpad Pantalla Completa",
+        "Launchpad",
+    ),
+    ("dock_settings", "Botón: Ajustes del Dock", "Ajustes Dock"),
+    ("dock_exit", "Botón: Detener Dockbar", "Detener Dock"),
+];
+
+/// Acciones de Windows (action_type, etiqueta, nombre corto, peligrosa); `None` = separador.
+type WinAction = Option<(&'static str, &'static str, &'static str, bool)>;
+const WIN_ACTIONS: &[WinAction] = &[
+    Some((
+        "show_desktop",
+        "Mostrar Escritorio",
+        "Mostrar Escritorio",
+        false,
+    )),
+    Some((
+        "display_settings",
+        "Configuración de Pantalla",
+        "Pantalla",
+        false,
+    )),
+    Some((
+        "control_panel",
+        "Panel de Control",
+        "Panel de Control",
+        false,
+    )),
+    Some((
+        "settings",
+        "Configuración de Windows",
+        "Configuración",
+        false,
+    )),
+    Some((
+        "apps_features",
+        "Desinstalar Aplicaciones",
+        "Desinstalar Apps",
+        false,
+    )),
+    Some(("sound_settings", "Sonido y Volumen", "Sonido", false)),
+    Some(("network_settings", "Red e Internet", "Red", false)),
+    Some((
+        "bluetooth_settings",
+        "Bluetooth y Dispositivos",
+        "Bluetooth",
+        false,
+    )),
+    Some(("taskmgr", "Administrador de Tareas", "Admin. Tareas", false)),
+    Some(("recycle_bin", "Papelera de Reciclaje", "Papelera", false)),
+    Some(("snipping_tool", "Recortes", "Recortes", false)),
+    None,
+    Some(("lock_pc", "Bloquear Equipo", "Bloquear Equipo", false)),
+    Some(("logoff_pc", "Cerrar Sesión", "Cerrar Sesión", false)),
+    Some(("restart_pc", "Reiniciar Equipo", "Reiniciar", false)),
+    Some(("shutdown_pc", "Apagar Equipo", "Apagar", true)),
+];
 
 const CLOCK_STYLES: &[(&str, &str)] = &[
     ("cristal", "Cristal"),
@@ -2445,6 +2552,7 @@ fn handle_context_menu(
             } else {
                 it.name.as_str()
             };
+            let pinned_idx = disp_to_pinned.get(idx).copied().flatten();
             matching_hwnds = match_item_windows(it, records)
                 .into_iter()
                 .map(|w| w.hwnd_raw)
@@ -2533,6 +2641,35 @@ fn handle_context_menu(
                         })
                         .collect();
                     entries.push(MenuEntry::submenu("Estilo del Reloj", clk_sub));
+                    let (cur_ap, cur_sc) = Config::load(config_path)
+                        .map(|c| {
+                            (
+                                c.get_str("appearance", "dock_clock_aspect", "5_3")
+                                    .to_string(),
+                                c.get_f64("appearance", "dock_clock_scale", 1.0),
+                            )
+                        })
+                        .unwrap_or_else(|_| ("5_3".to_string(), 1.0));
+                    let ap_sub: Vec<MenuEntry> = CLOCK_ASPECTS
+                        .iter()
+                        .enumerate()
+                        .map(|(k, (id_str, lbl))| {
+                            MenuEntry::checked(CMD_CLK_ASPECT_BASE + k, *lbl, cur_ap == *id_str)
+                        })
+                        .collect();
+                    entries.push(MenuEntry::submenu("Proporción del Reloj", ap_sub));
+                    let sc_sub: Vec<MenuEntry> = CLOCK_SCALES
+                        .iter()
+                        .enumerate()
+                        .map(|(k, (v, lbl))| {
+                            MenuEntry::checked(
+                                CMD_CLK_SCALE_BASE + k,
+                                *lbl,
+                                (cur_sc - *v).abs() < 0.06,
+                            )
+                        })
+                        .collect();
+                    entries.push(MenuEntry::submenu("Tamaño del Reloj", sc_sub));
                     entries.push(MenuEntry::checked(
                         CMD_CLK_24H,
                         "Formato 24 horas",
@@ -2566,22 +2703,167 @@ fn handle_context_menu(
                 ItemKind::Separator => {}
             }
 
-            if !it.id.is_empty()
-                && matches!(
+            if !it.is_dynamic && !it.id.is_empty() && pinned_idx.is_some() {
+                let editable_kind = matches!(
                     it.layout.kind,
                     ItemKind::App | ItemKind::Action | ItemKind::Group
-                )
-            {
-                entries.push(MenuEntry::action(
-                    CMD_PICK_ICON,
-                    format!("Cambiar icono de \"{label_name}\"..."),
-                ));
+                );
+                if editable_kind {
+                    let hdr = match it.layout.kind {
+                        ItemKind::Group => format!("Carpeta · {label_name}"),
+                        ItemKind::Action => format!("Acción · {label_name}"),
+                        _ => format!("Elemento · {label_name}"),
+                    };
+                    entries.insert(0, MenuEntry::header(hdr));
+                    entries.push(MenuEntry::yellow(CMD_PICK_ICON, "Cambiar icono..."));
+                    entries.push(MenuEntry::action(
+                        CMD_PICK_ICON_FILE,
+                        "Elegir imagen desde archivo...",
+                    ));
+                    let clean_t = it.target.trim().trim_matches('"');
+                    if it.layout.kind == ItemKind::App
+                        && !clean_t.is_empty()
+                        && Path::new(clean_t).exists()
+                    {
+                        entries.push(MenuEntry::submenu(
+                            "Compartir",
+                            vec![
+                                MenuEntry::action(CMD_SHARE_COPY_PATH, "Copiar ruta del archivo"),
+                                MenuEntry::action(
+                                    CMD_SHARE_PROPERTIES,
+                                    "Propiedades de Windows...",
+                                ),
+                            ],
+                        ));
+                    }
+                    let pct = (it.icon_scale * 100.0).round() as i32;
+                    let mut size_sub = vec![
+                        MenuEntry::checked(
+                            CMD_ICON_NORMALIZE,
+                            "Ajustar al tamaño estándar del Dock",
+                            it.normalize_icon || style.standardize_icon_sizes,
+                        ),
+                        MenuEntry::separator(),
+                        MenuEntry::action(CMD_ICON_SCALE_UP, "Aumentar tamaño (+10%)"),
+                        MenuEntry::action(CMD_ICON_SCALE_DOWN, "Reducir tamaño (-10%)"),
+                    ];
+                    for (k, v) in ICON_SCALE_PRESETS.iter().enumerate() {
+                        size_sub.push(MenuEntry::checked(
+                            CMD_ICON_SCALE_BASE + k,
+                            format!("Escala fija: {v}%"),
+                            (it.icon_scale * 100.0 - f64::from(*v)).abs() < 3.0,
+                        ));
+                    }
+                    size_sub.push(MenuEntry::separator());
+                    size_sub.push(MenuEntry::checked(
+                        CMD_STD_ALL,
+                        "Estandarizar TODOS los iconos del Dock",
+                        style.standardize_icon_sizes,
+                    ));
+                    entries.push(MenuEntry::submenu(
+                        format!("Tamaño de este icono ({pct}%)"),
+                        size_sub,
+                    ));
+
+                    let mut edit_sub =
+                        vec![MenuEntry::red(CMD_RESTORE_ICON, "Restaurar icono original")];
+                    edit_sub.push(MenuEntry::action(CMD_RENAME_ITEM, "Cambiar nombre..."));
+                    edit_sub.push(MenuEntry::action(
+                        CMD_INSERT_SEPARATOR,
+                        "Insertar separador aquí",
+                    ));
+                    if it.layout.kind == ItemKind::Group {
+                        edit_sub.push(MenuEntry::action(
+                            CMD_UNGROUP_FOLDER,
+                            "Desagrupar elementos",
+                        ));
+                    }
+                    entries.push(MenuEntry::submenu(
+                        if it.layout.kind == ItemKind::Group {
+                            "Opciones de carpeta"
+                        } else {
+                            "Editar y gestionar"
+                        },
+                        edit_sub,
+                    ));
+
+                    if it.layout.kind != ItemKind::Group {
+                        let mut mv_sub = vec![MenuEntry::action(
+                            CMD_MOVE_NEW_FOLDER,
+                            "Crear nueva carpeta con este elemento...",
+                        )];
+                        let groups: Vec<&DockItemEntry> = items
+                            .iter()
+                            .filter(|g| {
+                                g.layout.kind == ItemKind::Group
+                                    && !g.is_dynamic
+                                    && !g.id.is_empty()
+                            })
+                            .take(40)
+                            .collect();
+                        if !groups.is_empty() {
+                            mv_sub.push(MenuEntry::separator());
+                        }
+                        for (k, g) in groups.iter().enumerate() {
+                            mv_sub.push(MenuEntry::action(
+                                CMD_MOVE_BASE + k,
+                                format!("Carpeta: {}", g.name),
+                            ));
+                        }
+                        entries.push(MenuEntry::submenu("Mover a carpeta", mv_sub));
+                    } else {
+                        let act_sub: Vec<MenuEntry> = WIN_ACTIONS
+                            .iter()
+                            .enumerate()
+                            .map(|(k, a)| match a {
+                                Some((_, lbl, _, danger)) => {
+                                    if *danger {
+                                        MenuEntry::danger(CMD_GROUP_ACT_BASE + k, *lbl)
+                                    } else {
+                                        MenuEntry::action(CMD_GROUP_ACT_BASE + k, *lbl)
+                                    }
+                                }
+                                None => MenuEntry::separator(),
+                            })
+                            .collect();
+                        entries.push(MenuEntry::submenu("Añadir acción a esta carpeta", act_sub));
+                    }
+                }
             }
-            if !policy.locked
-                && !it.is_dynamic
-                && disp_to_pinned.get(idx).copied().flatten().is_some()
+            if matches!(
+                it.layout.kind,
+                ItemKind::Clock | ItemKind::Battery | ItemKind::Separator
+            ) && !it.is_dynamic
+                && pinned_idx.is_some()
             {
-                entries.push(MenuEntry::danger(CMD_REMOVE_ITEM, "Quitar de la Dockbar"));
+                if it.layout.kind == ItemKind::Battery {
+                    entries.push(MenuEntry::action(
+                        CMD_POWER_OPTIONS,
+                        "Configuración de Energía Windows...",
+                    ));
+                }
+                if it.layout.kind == ItemKind::Clock {
+                    entries.push(MenuEntry::action(
+                        CMD_DATETIME_SETTINGS,
+                        "Fecha y Hora de Windows...",
+                    ));
+                }
+                if it.layout.kind != ItemKind::Separator {
+                    entries.push(MenuEntry::action(
+                        CMD_INSERT_SEPARATOR,
+                        "Insertar separador aquí",
+                    ));
+                }
+            }
+            if !policy.locked && !it.is_dynamic && pinned_idx.is_some() {
+                let rm_lbl = match it.layout.kind {
+                    ItemKind::Clock => "Quitar reloj del Dock",
+                    ItemKind::Battery => "Quitar batería del Dock",
+                    ItemKind::Separator => "Quitar separador",
+                    ItemKind::Group => "Quitar carpeta del Dock",
+                    _ => "Quitar del Dock",
+                };
+                entries.push(MenuEntry::red(CMD_REMOVE_ITEM, rm_lbl));
             }
             if !entries.is_empty() {
                 entries.push(MenuEntry::separator());
@@ -2589,10 +2871,66 @@ fn handle_context_menu(
         }
     }
 
-    let add_sub = vec![
-        MenuEntry::action(CMD_ADD_SEPARATOR, "Separador"),
-        MenuEntry::action(CMD_ADD_CLOCK, "Reloj en el Dock"),
-        MenuEntry::action(CMD_ADD_BATTERY, "Indicador de Batería"),
+    let add_sub = {
+        let mut v = vec![
+            MenuEntry::action(CMD_ADD_FILE, "Añadir programa o archivo..."),
+            MenuEntry::action(CMD_ADD_FOLDER, "Crear nueva carpeta..."),
+            MenuEntry::action(CMD_ADD_CLOCK, "Widget: Reloj y Fecha en Dockbar"),
+            MenuEntry::action(CMD_ADD_BATTERY, "Widget: Porcentaje de Batería"),
+        ];
+        for (k, (_, lbl, _)) in DOCK_BUTTONS.iter().enumerate() {
+            v.push(MenuEntry::action(CMD_ADD_BUTTON_BASE + k, *lbl));
+        }
+        v.push(MenuEntry::action(
+            CMD_ADD_SEPARATOR,
+            "Insertar separador al final",
+        ));
+        v
+    };
+    let win_sub = {
+        let mut v = vec![
+            MenuEntry::action(
+                CMD_ADD_POWER_FOLDER,
+                "Carpeta: Energía (Apagar, Reiniciar, Bloquear...)",
+            ),
+            MenuEntry::separator(),
+        ];
+        for (k, a) in WIN_ACTIONS.iter().enumerate() {
+            match a {
+                Some((_, lbl, _, danger)) => {
+                    if *danger {
+                        v.push(MenuEntry::danger(CMD_WINACT_BASE + k, *lbl));
+                    } else {
+                        v.push(MenuEntry::action(CMD_WINACT_BASE + k, *lbl));
+                    }
+                }
+                None => v.push(MenuEntry::separator()),
+            }
+        }
+        v
+    };
+    let ow_sub = vec![
+        MenuEntry::checked(
+            CMD_TOGGLE_OPEN_WINDOWS,
+            "Mostrar abiertas en Dockbar",
+            policy.show_open_windows,
+        ),
+        MenuEntry::separator(),
+        MenuEntry::checked(
+            CMD_OWP_BASE,
+            "Posición: Izquierda",
+            policy.open_windows_position == "left",
+        ),
+        MenuEntry::checked(
+            CMD_OWP_BASE + 1,
+            "Posición: En medio (Centro)",
+            policy.open_windows_position == "center",
+        ),
+        MenuEntry::checked(
+            CMD_OWP_BASE + 2,
+            "Posición: Derecha",
+            policy.open_windows_position == "right",
+        ),
     ];
     let pos_sub = vec![
         MenuEntry::checked(
@@ -2612,13 +2950,21 @@ fn handle_context_menu(
             policy.position == DockPosition::Right,
         ),
     ];
-    entries.push(MenuEntry::header("Alioth Dockbar"));
-    entries.push(MenuEntry::submenu("Añadir al Dock", add_sub));
+    entries.push(MenuEntry::header("Añadir"));
+    entries.push(MenuEntry::submenu("Añadir a la Dockbar", add_sub));
+    entries.push(MenuEntry::submenu("Acciones de Windows", win_sub));
+    entries.push(MenuEntry::separator());
+    entries.push(MenuEntry::header("Dockbar"));
     entries.push(MenuEntry::submenu("Ubicación en Pantalla", pos_sub));
+    entries.push(MenuEntry::submenu("Apps / carpetas abiertas", ow_sub));
+    entries.push(MenuEntry::accent(
+        CMD_OPEN_SETTINGS,
+        "Configuración de Alioth Dockbar...",
+    ));
     entries.push(MenuEntry::checked(
-        CMD_TOGGLE_OPEN_WINDOWS,
-        "Mostrar programas abiertos",
-        policy.show_open_windows,
+        CMD_STD_ALL,
+        "Estandarizar tamaño de todos los iconos",
+        style.standardize_icon_sizes,
     ));
     entries.push(MenuEntry::checked(
         CMD_TOGGLE_LOCKED,
@@ -2628,10 +2974,6 @@ fn handle_context_menu(
     entries.push(MenuEntry::separator());
     entries.push(MenuEntry::action(CMD_OPEN_SPOTLIGHT, "Abrir Spotlight"));
     entries.push(MenuEntry::action(CMD_OPEN_LAUNCHPAD, "Abrir Launchpad"));
-    entries.push(MenuEntry::accent(
-        CMD_OPEN_SETTINGS,
-        "Configuración de Alioth Dockbar...",
-    ));
     entries.push(MenuEntry::separator());
     entries.push(MenuEntry::danger(
         CMD_EXIT,
@@ -2647,6 +2989,8 @@ fn handle_context_menu(
     }
 
     let cmd = show_context_menu(gfx, hwnd, pt, &entries, style.bg_opacity).unwrap_or(0);
+    let pinned_hit = hit_idx.and_then(|d| disp_to_pinned.get(d).copied().flatten());
+    let hit_item = hit_idx.and_then(|i| items.get(i));
 
     match cmd {
         CMD_ACTIVATE_WIN => {
@@ -2883,6 +3227,288 @@ fn handle_context_menu(
                 return ContextMenuResult::ReloadConfig;
             }
         }
+        CMD_PICK_ICON_FILE | CMD_RESTORE_ICON => {
+            if let Some(p) = pinned_hit {
+                let icon = if cmd == CMD_RESTORE_ICON {
+                    Some(String::new())
+                } else {
+                    settings_server::pick_icon_file_import()
+                };
+                if let Some(icon) = icon {
+                    let ok = mutate_pinned(config_path, p, |o| {
+                        o.insert("icon_path".to_string(), json!(icon));
+                    })
+                    .is_ok();
+                    if ok {
+                        return ContextMenuResult::ReloadConfig;
+                    }
+                }
+            }
+        }
+        CMD_ICON_NORMALIZE => {
+            if let (Some(p), Some(it)) = (pinned_hit, hit_item) {
+                let nv = !it.normalize_icon;
+                if mutate_pinned(config_path, p, |o| {
+                    o.insert("normalize_icon".to_string(), json!(nv));
+                })
+                .is_ok()
+                {
+                    return ContextMenuResult::ReloadConfig;
+                }
+            }
+        }
+        CMD_ICON_SCALE_UP | CMD_ICON_SCALE_DOWN => {
+            if let (Some(p), Some(it)) = (pinned_hit, hit_item) {
+                let delta = if cmd == CMD_ICON_SCALE_UP { 0.10 } else { -0.10 };
+                let ns = ((it.icon_scale + delta).clamp(0.65, 1.35) * 100.0).round() / 100.0;
+                if mutate_pinned(config_path, p, |o| {
+                    o.insert("icon_scale".to_string(), json!(ns));
+                })
+                .is_ok()
+                {
+                    return ContextMenuResult::ReloadConfig;
+                }
+            }
+        }
+        c if (CMD_ICON_SCALE_BASE..CMD_ICON_SCALE_BASE + ICON_SCALE_PRESETS.len()).contains(&c) => {
+            if let Some(p) = pinned_hit {
+                let ns = f64::from(ICON_SCALE_PRESETS[c - CMD_ICON_SCALE_BASE]) / 100.0;
+                if mutate_pinned(config_path, p, |o| {
+                    o.insert("icon_scale".to_string(), json!(ns));
+                })
+                .is_ok()
+                {
+                    return ContextMenuResult::ReloadConfig;
+                }
+            }
+        }
+        CMD_STD_ALL => {
+            if mutate_setting(
+                config_path,
+                "appearance",
+                "standardize_icon_sizes",
+                json!(!style.standardize_icon_sizes),
+            )
+            .is_ok()
+            {
+                return ContextMenuResult::ReloadConfig;
+            }
+        }
+        CMD_RENAME_ITEM => {
+            if let Err(e) = settings_server::open_settings_ui(
+                config_path,
+                notify_hwnd,
+                None,
+                None,
+                Some("items"),
+            ) {
+                log(&format!("[Settings] Error abriendo panel de elementos: {e}"));
+            }
+        }
+        CMD_INSERT_SEPARATOR => {
+            if let Some(p) = pinned_hit {
+                let sep = json!({"id": new_item_id("sep"), "type": "separator"});
+                if mutate_items(config_path, |arr| {
+                    arr.insert(p.min(arr.len()), sep);
+                })
+                .is_ok()
+                {
+                    return ContextMenuResult::ReloadConfig;
+                }
+            }
+        }
+        CMD_MOVE_NEW_FOLDER => {
+            if let Some(p) = pinned_hit {
+                let gid = new_item_id("grp");
+                if mutate_items(config_path, |arr| {
+                    if p < arr.len() {
+                        let orig = arr[p].clone();
+                        arr[p] = json!({
+                            "id": gid,
+                            "type": "group",
+                            "name": "Nueva Carpeta",
+                            "items": [orig]
+                        });
+                    }
+                })
+                .is_ok()
+                {
+                    return ContextMenuResult::ReloadConfig;
+                }
+            }
+        }
+        c if (CMD_MOVE_BASE..CMD_MOVE_BASE + 40).contains(&c) => {
+            let target_id = items
+                .iter()
+                .filter(|g| g.layout.kind == ItemKind::Group && !g.is_dynamic && !g.id.is_empty())
+                .nth(c - CMD_MOVE_BASE)
+                .map(|g| g.id.clone());
+            if let (Some(p), Some(tid)) = (pinned_hit, target_id) {
+                if mutate_items(config_path, |arr| {
+                    if p >= arr.len() {
+                        return;
+                    }
+                    let moved = arr.remove(p);
+                    if let Some(g) = arr
+                        .iter_mut()
+                        .find(|v| v.get("id").and_then(|x| x.as_str()) == Some(tid.as_str()))
+                        .and_then(|v| v.as_object_mut())
+                    {
+                        let key = if g.contains_key("children") && !g.contains_key("items") {
+                            "children"
+                        } else {
+                            "items"
+                        };
+                        let ch = g
+                            .entry(key.to_string())
+                            .or_insert_with(|| Value::Array(Vec::new()));
+                        if let Some(a) = ch.as_array_mut() {
+                            a.push(moved);
+                        }
+                    } else {
+                        arr.insert(p.min(arr.len()), moved);
+                    }
+                })
+                .is_ok()
+                {
+                    return ContextMenuResult::ReloadConfig;
+                }
+            }
+        }
+        CMD_POWER_OPTIONS => {
+            shell_exec("open", "powercfg.cpl", "", "Energía", log);
+        }
+        CMD_DATETIME_SETTINGS => {
+            shell_exec("open", "ms-settings:dateandtime", "", "Fecha y hora", log);
+        }
+        CMD_SHARE_COPY_PATH => {
+            if let Some(it) = hit_item {
+                copy_text_to_clipboard(it.target.trim().trim_matches('"'));
+            }
+        }
+        CMD_SHARE_PROPERTIES => {
+            if let Some(it) = hit_item {
+                shell_exec(
+                    "properties",
+                    it.target.trim().trim_matches('"'),
+                    "",
+                    "Propiedades",
+                    log,
+                );
+            }
+        }
+        CMD_ADD_FILE => {
+            if let Some(path) = settings_server::open_file_dialog(
+                "Seleccionar Programa o Archivo",
+                "Programas y archivos (*.exe;*.lnk;*.bat;*.cmd)\0*.exe;*.lnk;*.bat;*.cmd\0Todos los archivos (*.*)\0*.*\0\0",
+            ) {
+                let name = Path::new(&path)
+                    .file_stem()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("Aplicación")
+                    .to_string();
+                let cache_dir = app_dir().join("cache").join("icons");
+                let icon = icon_extract::extract_icon_to_png(&path, "", &cache_dir, 128)
+                    .map(|p| p.to_string_lossy().into_owned())
+                    .unwrap_or_default();
+                let it = json!({
+                    "id": new_item_id("app"),
+                    "type": "app",
+                    "name": name,
+                    "target": path,
+                    "args": "",
+                    "icon_path": icon,
+                    "run_as_admin": false
+                });
+                if mutate_config_push_item(config_path, it).is_ok() {
+                    return ContextMenuResult::ReloadConfig;
+                }
+            }
+        }
+        CMD_ADD_FOLDER => {
+            let it = json!({
+                "id": new_item_id("grp"),
+                "type": "group",
+                "name": "Nueva Carpeta",
+                "items": []
+            });
+            if mutate_config_push_item(config_path, it).is_ok() {
+                return ContextMenuResult::ReloadConfig;
+            }
+        }
+        CMD_ADD_POWER_FOLDER => {
+            let kids: Vec<Value> = [
+                ("lock_pc", "Bloquear"),
+                ("logoff_pc", "Cerrar sesión"),
+                ("restart_pc", "Reiniciar"),
+                ("shutdown_pc", "Apagar"),
+            ]
+            .iter()
+            .map(|(t, n)| action_json(t, n))
+            .collect();
+            let it = json!({
+                "id": new_item_id("grp"),
+                "type": "group",
+                "name": "Energía",
+                "items": kids
+            });
+            if mutate_config_push_item(config_path, it).is_ok() {
+                return ContextMenuResult::ReloadConfig;
+            }
+        }
+        c if (CMD_ADD_BUTTON_BASE..CMD_ADD_BUTTON_BASE + DOCK_BUTTONS.len()).contains(&c) => {
+            let (t, _, n) = DOCK_BUTTONS[c - CMD_ADD_BUTTON_BASE];
+            if mutate_config_push_item(config_path, action_json(t, n)).is_ok() {
+                return ContextMenuResult::ReloadConfig;
+            }
+        }
+        c if (CMD_WINACT_BASE..CMD_WINACT_BASE + WIN_ACTIONS.len()).contains(&c) => {
+            if let Some((t, _, n, _)) = WIN_ACTIONS[c - CMD_WINACT_BASE] {
+                if mutate_config_push_item(config_path, action_json(t, n)).is_ok() {
+                    return ContextMenuResult::ReloadConfig;
+                }
+            }
+        }
+        c if (CMD_GROUP_ACT_BASE..CMD_GROUP_ACT_BASE + WIN_ACTIONS.len()).contains(&c) => {
+            if let (Some(p), Some((t, _, n, _))) = (pinned_hit, WIN_ACTIONS[c - CMD_GROUP_ACT_BASE]) {
+                let act = action_json(t, n);
+                if mutate_pinned(config_path, p, |o| {
+                    let key = if o.contains_key("children") && !o.contains_key("items") {
+                        "children"
+                    } else {
+                        "items"
+                    };
+                    let ch = o
+                        .entry(key.to_string())
+                        .or_insert_with(|| Value::Array(Vec::new()));
+                    if let Some(a) = ch.as_array_mut() {
+                        a.push(act);
+                    }
+                })
+                .is_ok()
+                {
+                    return ContextMenuResult::ReloadConfig;
+                }
+            }
+        }
+        c if (CMD_OWP_BASE..CMD_OWP_BASE + OWP_VALUES.len()).contains(&c) => {
+            let v = OWP_VALUES[c - CMD_OWP_BASE];
+            if mutate_setting(config_path, "general", "open_windows_position", json!(v)).is_ok() {
+                return ContextMenuResult::ReloadConfig;
+            }
+        }
+        c if (CMD_CLK_ASPECT_BASE..CMD_CLK_ASPECT_BASE + CLOCK_ASPECTS.len()).contains(&c) => {
+            let v = CLOCK_ASPECTS[c - CMD_CLK_ASPECT_BASE].0;
+            if mutate_setting(config_path, "appearance", "dock_clock_aspect", json!(v)).is_ok() {
+                return ContextMenuResult::ReloadConfig;
+            }
+        }
+        c if (CMD_CLK_SCALE_BASE..CMD_CLK_SCALE_BASE + CLOCK_SCALES.len()).contains(&c) => {
+            let v = CLOCK_SCALES[c - CMD_CLK_SCALE_BASE].0;
+            if mutate_setting(config_path, "appearance", "dock_clock_scale", json!(v)).is_ok() {
+                return ContextMenuResult::ReloadConfig;
+            }
+        }
         CMD_OPEN_SPOTLIGHT => return ContextMenuResult::OpenSpotlight,
         CMD_OPEN_LAUNCHPAD => return ContextMenuResult::OpenLaunchpad,
         CMD_OPEN_SETTINGS => {
@@ -2899,6 +3525,67 @@ fn handle_context_menu(
     }
 
     ContextMenuResult::None
+}
+
+fn action_json(action_type: &str, name: &str) -> Value {
+    json!({
+        "id": new_item_id("act"),
+        "type": "action",
+        "name": name,
+        "action_type": action_type
+    })
+}
+
+fn mutate_items(path: &Path, f: impl FnOnce(&mut Vec<Value>)) -> Result<(), String> {
+    Config::mutate_file(path, |root| {
+        let arr = root
+            .get_mut("items")
+            .and_then(|v| v.as_array_mut())
+            .ok_or_else(|| "items inválido".to_string())?;
+        f(arr);
+        Ok(())
+    })
+    .map(|_| ())
+}
+
+fn mutate_pinned(
+    path: &Path,
+    idx: usize,
+    f: impl FnOnce(&mut serde_json::Map<String, Value>),
+) -> Result<(), String> {
+    Config::mutate_file(path, |root| {
+        let obj = root
+            .get_mut("items")
+            .and_then(|v| v.as_array_mut())
+            .and_then(|a| a.get_mut(idx))
+            .and_then(|v| v.as_object_mut())
+            .ok_or_else(|| "Ítem inválido".to_string())?;
+        f(obj);
+        Ok(())
+    })
+    .map(|_| ())
+}
+
+/// Copia texto al portapapeles vía `clip.exe` (UTF-16 con BOM) sin hooks ni APIs de portapapeles directas.
+fn copy_text_to_clipboard(text: &str) {
+    use std::io::Write;
+    use std::os::windows::process::CommandExt;
+    use std::process::{Command, Stdio};
+    let Ok(mut child) = Command::new("clip.exe")
+        .stdin(Stdio::piped())
+        .creation_flags(0x0800_0000)
+        .spawn()
+    else {
+        return;
+    };
+    if let Some(mut stdin) = child.stdin.take() {
+        let mut bytes = vec![0xFF, 0xFE];
+        for u in text.encode_utf16() {
+            bytes.extend_from_slice(&u.to_le_bytes());
+        }
+        let _ = stdin.write_all(&bytes);
+    }
+    let _ = child.wait();
 }
 
 fn new_item_id(prefix: &str) -> String {

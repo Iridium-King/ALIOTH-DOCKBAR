@@ -69,6 +69,10 @@ const CMD_FLY_REMOVE_CHILD: usize = 2006;
 const CMD_FLY_PICK_GROUP_ICON: usize = 2010;
 const CMD_FLY_UNGROUP: usize = 2011;
 const CMD_FLY_CLOSE: usize = 2012;
+const CMD_FLY_PICK_CHILD_FILE: usize = 2020;
+const CMD_FLY_RESTORE_CHILD: usize = 2021;
+const CMD_FLY_PICK_GROUP_FILE: usize = 2022;
+const CMD_FLY_RESTORE_GROUP: usize = 2023;
 
 pub enum FlyoutEvent {
     None,
@@ -782,24 +786,41 @@ impl GroupFlyout {
                 }
             }
             entries.push(MenuEntry::separator());
-            entries.push(MenuEntry::action(
+            entries.push(MenuEntry::yellow(
                 CMD_FLY_PICK_CHILD_ICON,
                 "Cambiar icono...",
+            ));
+            entries.push(MenuEntry::action(
+                CMD_FLY_PICK_CHILD_FILE,
+                "Elegir imagen desde archivo...",
+            ));
+            entries.push(MenuEntry::red(
+                CMD_FLY_RESTORE_CHILD,
+                "Restaurar icono original",
             ));
             entries.push(MenuEntry::action(
                 CMD_FLY_EXTRACT_CHILD,
                 "Sacar a la Dockbar",
             ));
-            entries.push(MenuEntry::danger(
+            entries.push(MenuEntry::red(
                 CMD_FLY_REMOVE_CHILD,
                 "Quitar de esta carpeta",
             ));
             entries.push(MenuEntry::separator());
         }
 
-        entries.push(MenuEntry::action(
+        entries.push(MenuEntry::header("Opciones de carpeta"));
+        entries.push(MenuEntry::yellow(
             CMD_FLY_PICK_GROUP_ICON,
             "Cambiar icono de la carpeta...",
+        ));
+        entries.push(MenuEntry::action(
+            CMD_FLY_PICK_GROUP_FILE,
+            "Elegir imagen desde archivo...",
+        ));
+        entries.push(MenuEntry::red(
+            CMD_FLY_RESTORE_GROUP,
+            "Restaurar icono original de la carpeta",
         ));
         entries.push(MenuEntry::action(
             CMD_FLY_UNGROUP,
@@ -880,6 +901,34 @@ impl GroupFlyout {
                         log(&format!("[Flyout] Error quitando elemento de carpeta: {e}"));
                     } else {
                         return FlyoutEvent::ReloadConfig;
+                    }
+                }
+            }
+            CMD_FLY_PICK_CHILD_FILE | CMD_FLY_RESTORE_CHILD => {
+                if let Some(ch) = hit_idx.and_then(|i| self.children.get(i)) {
+                    let icon = if cmd == CMD_FLY_RESTORE_CHILD {
+                        Some(String::new())
+                    } else {
+                        settings_server::pick_icon_file_import()
+                    };
+                    if let Some(icon) = icon {
+                        match set_icon_in_config(config_path, &self.group_id, Some(&ch.id), &icon) {
+                            Ok(()) => return FlyoutEvent::ReloadConfig,
+                            Err(e) => log(&format!("[Flyout] Error cambiando icono: {e}")),
+                        }
+                    }
+                }
+            }
+            CMD_FLY_PICK_GROUP_FILE | CMD_FLY_RESTORE_GROUP => {
+                let icon = if cmd == CMD_FLY_RESTORE_GROUP {
+                    Some(String::new())
+                } else {
+                    settings_server::pick_icon_file_import()
+                };
+                if let Some(icon) = icon {
+                    match set_icon_in_config(config_path, &self.group_id, None, &icon) {
+                        Ok(()) => return FlyoutEvent::ReloadConfig,
+                        Err(e) => log(&format!("[Flyout] Error cambiando icono: {e}")),
                     }
                 }
             }
@@ -1937,6 +1986,47 @@ fn build_caret_geometry(
             .map_err(|e| format!("GeometrySink::Close: {e}"))?;
     }
     Ok(geom)
+}
+
+/// Fija `icon_path` de la carpeta (o de uno de sus hijos si se indica `child_id`).
+fn set_icon_in_config(
+    config_path: &Path,
+    group_id: &str,
+    child_id: Option<&str>,
+    icon: &str,
+) -> Result<(), String> {
+    Config::mutate_file(config_path, |root| {
+        let items = root
+            .get_mut("items")
+            .and_then(|v| v.as_array_mut())
+            .ok_or_else(|| "items inválido".to_string())?;
+        let grp = items
+            .iter_mut()
+            .find(|it| it.get("id").and_then(|v| v.as_str()) == Some(group_id))
+            .and_then(|v| v.as_object_mut())
+            .ok_or_else(|| "carpeta no encontrada".to_string())?;
+        let Some(cid) = child_id else {
+            grp.insert("icon_path".to_string(), serde_json::json!(icon));
+            return Ok(());
+        };
+        let key = if grp.contains_key("items") {
+            "items"
+        } else {
+            "children"
+        };
+        let child = grp
+            .get_mut(key)
+            .and_then(|v| v.as_array_mut())
+            .and_then(|a| {
+                a.iter_mut()
+                    .find(|c| c.get("id").and_then(|v| v.as_str()) == Some(cid))
+            })
+            .and_then(|v| v.as_object_mut())
+            .ok_or_else(|| "hijo no encontrado".to_string())?;
+        child.insert("icon_path".to_string(), serde_json::json!(icon));
+        Ok(())
+    })
+    .map(|_| ())
 }
 
 pub fn ungroup_in_config(config_path: &Path, group_id: &str) -> Result<(), String> {
