@@ -379,6 +379,46 @@ def update_layered_pos_alpha(top_hwnd, x, y, alpha=255):
         return False
 
 
+def _copy_layered_pixels(image, address):
+    """Stream premultiplied BGRA into the DIB without cropping each strip."""
+    from PIL import Image
+
+    w, h = image.size
+    row_bytes = w * 4
+    size = row_bytes * h
+    limit = max(128 * 1024, row_bytes)
+    if size > limit:
+        try:
+            image.load()
+            encoder = Image._getencoder("RGBA", "raw", ("BGRa",))
+            encoder.setimage(image.im)
+            offset = 0
+            while True:
+                _, status, data = encoder.encode(limit)
+                if status < 0 or not data or offset + len(data) > size:
+                    break
+                ctypes.memmove(address + offset, data, len(data))
+                offset += len(data)
+                del data
+                if status:
+                    if offset == size:
+                        return
+                    break
+        except (AttributeError, TypeError, ValueError, OSError):
+            pass
+
+    # Small surfaces and Pillow versions without a compatible streaming encoder.
+    rows = limit // row_bytes
+    for top in range(0, h, rows):
+        block = image if h <= rows else image.crop((0, top, w, min(h, top + rows)))
+        try:
+            data = block.tobytes('raw', 'BGRa')
+        except ValueError:
+            data = block.convert('RGBa').tobytes('raw', 'BGRa')
+        ctypes.memmove(address + top * row_bytes, data, len(data))
+        del block, data
+
+
 def update_layered_pil(top_hwnd, x, y, pil_rgba, alpha=255):
     """
     Renders a PIL RGBA Image directly to a WS_EX_LAYERED HWND with true 32-bit
@@ -408,31 +448,30 @@ def update_layered_pil(top_hwnd, x, y, pil_rgba, alpha=255):
                 if not (style & WS_EX_LAYERED):
                     user32.SetWindowLongW(top_hwnd, GWL_EXSTYLE, style | WS_EX_LAYERED)
                 hdc_mem = gdi32.CreateCompatibleDC(hdc_screen)
+                if not hdc_mem:
+                    return False
                 bmi = BITMAPINFOHEADER(
                     ctypes.sizeof(BITMAPINFOHEADER),
                     w, -h, 1, 32, 0, 0, 0, 0, 0, 0
                 )
                 bits = ctypes.c_void_p()
                 hbm = gdi32.CreateDIBSection(hdc_mem, ctypes.byref(bmi), 0, ctypes.byref(bits), None, 0)
-                if not hbm:
+                if not hbm or not bits.value:
+                    if hbm:
+                        gdi32.DeleteObject(hbm)
                     gdi32.DeleteDC(hdc_mem)
                     return False
                 old_bm = gdi32.SelectObject(hdc_mem, hbm)
+                if not old_bm or old_bm == ctypes.c_void_p(-1).value:
+                    gdi32.DeleteObject(hbm)
+                    gdi32.DeleteDC(hdc_mem)
+                    return False
                 entry = (w, h, hdc_mem, hbm, old_bm, bits)
                 _surface_cache[top_hwnd] = entry
             else:
                 _, _, hdc_mem, _, _, bits = entry
 
-            # Pillow packs and premultiplies RGBA in one pass. Bound temporary buffers on large windows.
-            rows = max(1, 32768 // w)  # 128 KiB of BGRA per block
-            for top in range(0, h, rows):
-                block = pil_rgba if h <= rows else pil_rgba.crop((0, top, w, min(h, top + rows)))
-                try:
-                    data = block.tobytes('raw', 'BGRa')
-                except ValueError:
-                    data = block.convert('RGBa').tobytes('raw', 'BGRa')
-                ctypes.memmove(bits.value + top * w * 4, data, len(data))
-                del block, data
+            _copy_layered_pixels(pil_rgba, bits.value)
 
             pt_dst = wintypes.POINT(int(x), int(y))
             sz = wintypes.SIZE(int(w), int(h))

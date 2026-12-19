@@ -332,17 +332,24 @@ class SidePanelController:
         current = self._panels[side]["active_tab"]
         return next((tab for tab in tabs if tab["id"] == current), tabs[0])
 
-    def _tab_at_edge(self, side, metrics, x, y):
-        for tab, (x1,y1,x2,y2,_) in self._activation_zones(side,metrics):
-            if x1 <= x <= x2 and y1 <= y < y2:
+    def _activation_rect(self, side, metrics):
+        cfg = self._get_panel_cfg(side)
+        return compute_zone_rect(metrics, side, cfg.get("act_start_pct", 20),
+                                 cfg.get("act_end_pct", 80), cfg.get("act_thickness_px", 6))
+
+    def _tab_at_edge(self, side, metrics, x, y, rect=None):
+        rect = rect or self._activation_rect(side, metrics)
+        x1, y1, x2, y2, _ = rect
+        if not (x1 <= x <= x2 and y1 <= y < y2):
+            return None
+        for tab, (_, top, _, bottom, _) in self._activation_zones(side, metrics, rect):
+            if top <= y < bottom:
                 return tab["id"]
         return None
 
-    def _activation_zones(self, side, metrics):
-        cfg = self._get_panel_cfg(side)
+    def _activation_zones(self, side, metrics, rect=None):
         tabs = self._tabs(side)
-        x1,y1,x2,y2,thickness = compute_zone_rect(metrics,side,cfg.get('act_start_pct',20),
-                                                cfg.get('act_end_pct',80),cfg.get('act_thickness_px',6))
+        x1,y1,x2,y2,thickness = rect or self._activation_rect(side, metrics)
         height = y2-y1
         return [(tab,(x1,y1+height*i//len(tabs),x2,y1+height*(i+1)//len(tabs),thickness))
                 for i,tab in enumerate(tabs)]
@@ -569,7 +576,8 @@ class SidePanelController:
                     continue
                 if metrics is None:
                     metrics = get_screen_metrics(point=(0, 0))
-                candidate = self._tab_at_edge(side, metrics, px, py)
+                rect = self._activation_rect(side, metrics)
+                candidate = self._tab_at_edge(side, metrics, px, py, rect)
                 if candidate != st["hover_tab"]:
                     st["hover_tab"] = candidate
                     st["hover_enter_ts"] = now if candidate else 0.0
@@ -582,8 +590,7 @@ class SidePanelController:
                         self.open_panel(side, animate=not st["is_open"], tab_id=candidate)
                         st["hover_enter_ts"] = 0.0
                 if not st["is_open"]:
-                    ax1, ay1, ax2, ay2, _ = compute_zone_rect(metrics,side,cfg.get('act_start_pct',20),
-                                                            cfg.get('act_end_pct',80),cfg.get('act_thickness_px',6))
+                    ax1, ay1, ax2, ay2, _ = rect
                     st['act_rect'] = (ax1,ay1,ax2,ay2)
                     near = max(18, int(round(20*metrics.get("dpi_scale", 1.0))))
                     guide_hovered = candidate is not None or ax1-near <= px <= ax2+near and ay1-near <= py <= ay2+near

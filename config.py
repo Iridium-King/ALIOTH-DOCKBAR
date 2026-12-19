@@ -130,6 +130,7 @@ DEFAULT_CONFIG = {
         "media_capsule_keep_audio_on_blur": True # Auto-resume apps that pause on focus loss
     },
     "appearance": {
+        "dock_menu_theme": "black",
         "edge_offset": 6,                    # Distance between dock and screen edge (0 to 60px)
         "base_icon_size": 48,                # Normal icon size in pixels (32 to 96)
         "standardize_icon_sizes": False,     # Optically normalize all dock icons to uniform visual bounds
@@ -616,6 +617,8 @@ class ConfigManager:
         if "position" in general and general["position"] not in ("top", "bottom", "left", "right"):
             raise ValueError("Posición del dock inválida.")
         appearance = updates.get("appearance", {})
+        if appearance.get("dock_menu_theme", "black") not in ("black", "porcelain"):
+            raise ValueError("Tema del menú de la Dockbar inválido.")
         ranges = {
             "folder_group_opacity": (0, 1), "folder_group_outline_width": (0.5, 3),
             "folder_label_lines": (1, 4), "folder_label_width": (0, 260),

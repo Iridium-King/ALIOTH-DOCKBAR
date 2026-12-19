@@ -304,6 +304,7 @@ class CustomMenu:
         return max(min_w, min(max_cap, int(round(max_w + extra))))
 
     def _build_layout(self, compact_ratio=1.0):
+        compact_ratio = max(0.62, compact_ratio)
         s = self.scale
         self.width = self._compute_width()
         if compact_ratio < 1.0:
@@ -398,9 +399,11 @@ class CustomMenu:
         self._cur_h = total_h
         return rows, bands, total_h
 
-    def _row_index_at(self, y):
+    def _row_index_at(self, y, x=None):
         for i, (y1, y2, row) in enumerate(self._layout):
             if y1 <= y < y2 and row["kind"] in ("item", "section"):
+                if "bounds" in row and (x is None or not row["bounds"][0] <= x < row["bounds"][1]):
+                    continue
                 return i
         return -1
 
@@ -435,7 +438,7 @@ class CustomMenu:
 
         _, _, h = self._build_layout(compact_ratio=1.0)
         if h > max_h:
-            _, _, h = self._build_layout(compact_ratio=max(0.62, max_h / h))
+            _, _, h = self._build_layout(compact_ratio=max_h / h)
 
         x = min(max(wl + 8, int(x)), wr - self.width - 8)
         if not self._is_submenu and int(y) + h > wb - 8:
@@ -722,27 +725,13 @@ class CustomMenu:
         if not children or not self.menu_window or not self.menu_window.winfo_exists():
             return
 
-        sub = CustomMenu(
+        sub = type(self)(
             self.parent,
             _is_submenu=True,
             _root_menu=self._root_menu,
             _parent_menu=self,
         )
-        for ch in children:
-            t = ch.get("type")
-            if t == "separator":
-                sub.add_separator()
-            elif t == "header":
-                sub.add_header(ch.get("label", ""))
-            else:
-                sub.add_command(
-                    ch.get("label", ""),
-                    ch.get("command"),
-                    danger=ch.get("danger", False),
-                    checked=ch.get("checked"),
-                    swatch=ch.get("swatch"),
-                    accent=ch.get("accent"),
-                )
+        sub.items.extend(children)
 
         m = get_screen_metrics(self.parent, point=(int(self._cur_x), int(self._cur_y + row_y1)))
         wl, wt, wr, wb = m["work_left"], m["work_top"], m["work_right"], m["work_bottom"]
@@ -750,7 +739,7 @@ class CustomMenu:
         max_sub_h = max(160, work_h - 20)
         _, _, sub_h = sub._build_layout(compact_ratio=1.0)
         if sub_h > max_sub_h:
-            _, _, sub_h = sub._build_layout(compact_ratio=max(0.62, max_sub_h / sub_h))
+            _, _, sub_h = sub._build_layout(compact_ratio=max_sub_h / sub_h)
         sub_w = sub.width
 
         overlap = int(4 * self.scale)
@@ -788,7 +777,7 @@ class CustomMenu:
                 pass
             self._parent_menu._submenu_close_job = None
 
-        new_hover = self._row_index_at(event.y)
+        new_hover = self._row_index_at(event.y, event.x)
         if new_hover != self.hovered_row_idx:
             self.hovered_row_idx = new_hover
             self._render(self._cur_h)
@@ -880,7 +869,7 @@ class CustomMenu:
             self._submenu_close_job = self.parent.after(260, self._maybe_close_submenu_if_outside)
 
     def _on_click(self, event):
-        idx = self._row_index_at(event.y)
+        idx = self._row_index_at(event.y, event.x)
         if idx == -1 or not (0 <= idx < len(self._layout)):
             return
 

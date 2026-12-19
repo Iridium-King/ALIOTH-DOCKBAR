@@ -12,7 +12,7 @@ from PIL import Image, ImageDraw
 from desktop_widgets import BaseDesktopWidget, TodoListWidget, _apply_win11_rounded_modal, _hex_to_rgb
 from window_utils import (
     alpha_rounded_rect, animate_window, enable_frameless_resize,
-    resolve_styled_font, set_tool_window,
+    resolve_styled_font, set_tool_window, settings_gear_icon,
 )
 
 
@@ -559,7 +559,11 @@ class NotesWidget(BaseDesktopWidget):
                            outline=(*rgb, 220 if selected or hover else 85), width=1)
         font = resolve_styled_font("Segoe UI", max(9, int(10 * self._get_effective_scale())), bold=True)
         cx, cy = (rect[0] + rect[2]) / 2, (rect[1] + rect[3]) / 2
-        if text == "⋯":
+        if text == "⋯" and self._panel_side is not None:
+            size = round((rect[3]-rect[1])*.72)
+            image.alpha_composite(settings_gear_icon(size, (226, 232, 240, 245)),
+                                  (round(cx-size/2), round(cy-size/2)))
+        elif text == "⋯":
             r = max(1, self._get_effective_scale())
             for offset in (-4 * r, 0, 4 * r):
                 draw.ellipse((cx + offset - r, cy - r, cx + offset + r, cy + r), fill=FG)
@@ -806,22 +810,23 @@ class NotesWidget(BaseDesktopWidget):
     def _menu(self, event=None):
         if not self._close_modal():
             return
-        from custom_menu import CustomMenu
-        menu = CustomMenu(self.window)
-        menu.add_command("Nueva nota", self._open_editor)
+        menu = self._new_context_menu()
+        menu.add_command("Nueva nota", self._open_editor, icon="add")
         note = self._selected()
         if note:
-            menu.add_command("Editar nota seleccionada", lambda: self._open_editor(note["id"]))
-            menu.add_command("Copiar texto", self._copy)
-            menu.add_command("Copiar como imagen", lambda: self._copy(True))
+            menu.add_command("Editar nota seleccionada", lambda: self._open_editor(note["id"]), icon="rename")
+            menu.add_command("Copiar texto", self._copy, icon="copy")
+            menu.add_command("Copiar como imagen", lambda: self._copy(True), icon="picture")
             menu.add_command("Desfijar nota" if note.get("pinned") else "Fijar nota primero",
-                             lambda: self._save_note(dict(note, pinned=not note.get("pinned", False))))
-            menu.add_command("Eliminar nota", lambda: self._delete_note(note["id"]), danger=True, accent=CustomMenu.RED)
+                             lambda: self._save_note(dict(note, pinned=not note.get("pinned", False))),
+                             icon="unpin" if note.get("pinned") else "pin")
+            menu.add_command("Eliminar nota", lambda: self._delete_note(note["id"]), danger=True, icon="delete")
         menu.add_separator()
-        menu.add_command("Buscar, categorías, etiquetas y grupos", self._open_filters)
-        menu.add_command("Administrar categorías", lambda: self._open_organizer("categories"))
-        menu.add_command("Administrar grupos", lambda: self._open_organizer("groups"))
-        menu.add_command("Alternar cuadrícula / lista", self._toggle_view)
+        menu.add_command("Buscar, categorías, etiquetas y grupos", self._open_filters, icon="search")
+        menu.add_command("Administrar categorías", lambda: self._open_organizer("categories"), icon="tag")
+        menu.add_command("Administrar grupos", lambda: self._open_organizer("groups"), icon="folder")
+        menu.add_command("Alternar cuadrícula / lista", self._toggle_view, icon="icons")
+        menu.add_separator()
         self._append_common_menu_items(menu)
         x = event.x_root if event else self.window.winfo_rootx() + self.win_w - 35
         y = event.y_root if event else self.window.winfo_rooty() + 40
@@ -1217,44 +1222,43 @@ class NotesWidget(BaseDesktopWidget):
     def _note_menu(self, nid, event=None):
         if not self._finish_inline():
             return
-        from custom_menu import CustomMenu
         note = next((n for n in self._notes() if n["id"] == nid), None)
         if not note:
             return
         self.set_cfg("selected_id", nid)
-        menu = CustomMenu(self.window)
-        menu.add_command("Editar texto", lambda: self._open_editor(nid))
-        menu.add_command("Cambiar título", lambda: self._open_editor(nid, "title"))
-        sizes = menu.add_section("Alto de tarjeta")
+        menu = self._new_context_menu()
+        menu.add_command("Editar texto", lambda: self._open_editor(nid), icon="rename")
+        menu.add_command("Cambiar título", lambda: self._open_editor(nid, "title"), icon="font")
+        sizes = menu.add_section("Alto de tarjeta", icon="size")
         for label, height in (("Automático", None), ("Compacta (140)", 140), ("Mediana (220)", 220), ("Grande (320)", 320)):
             sizes.add_command(label, lambda value=height: self._set_card_height(nid, value),
                               checked=note.get("card_height") == height)
-        colors = menu.add_section("Color")
+        colors = menu.add_section("Color", icon="style")
         for color, label in zip(PALETTE, TodoListWidget.COLOR_NAMES):
             colors.add_command(label, lambda c=color: self._change_note(nid, color=c), checked=note.get("color") == color, swatch=color)
-        text_colors = menu.add_section("Color de fuente")
+        text_colors = menu.add_section("Color de fuente", icon="font")
         for color, label in ((None, "Automático"), ("#000000", "Negro"), ("#ffffff", "Blanco")):
             text_colors.add_command(label, lambda c=color: self._change_note(nid, text_color=c),
                                     checked=note.get("text_color") == color, swatch=color)
-        opacity = menu.add_section("Opacidad")
+        opacity = menu.add_section("Opacidad", icon="picture")
         for value in (0.15, 0.35, 0.65, 0.85, 1.0):
             opacity.add_command(f"{round(value * 100)}%", lambda v=value: self._change_note(nid, opacity=v),
                                 checked=abs(note.get("opacity", 0.35) - value) < 0.02)
-        categories = menu.add_section("Categoría")
+        categories = menu.add_section("Categoría", icon="folder")
         for category in self._categories():
             categories.add_command(category["name"], lambda c=category["id"]: self._change_note(nid, category=c),
                                    checked=note.get("category") == category["id"])
         categories.add_command("+ Nueva categoría", lambda: self._open_editor(nid, "new_category"))
-        menu.add_command("Etiquetas…", lambda: self._open_editor(nid, "tags"))
-        groups = menu.add_section("Grupos")
+        menu.add_command("Etiquetas…", lambda: self._open_editor(nid, "tags"), icon="tag")
+        groups = menu.add_section("Grupos", icon="apps")
         for group in self.get_cfg("groups", []):
             gid = group["id"]
             selected = gid in note.get("groups", [])
             members = [g for g in note.get("groups", []) if g != gid] if selected else [*note.get("groups", []), gid]
             groups.add_command(group["name"], lambda values=members: self._change_note(nid, groups=values), checked=selected)
         groups.add_command("+ Nuevo grupo", lambda: self._open_editor(nid, "new_group"))
-        menu.add_command("Dibujar", lambda: self._open_editor(nid, "draw"))
-        tools = menu.add_section("Lápiz")
+        menu.add_command("Dibujar", lambda: self._open_editor(nid, "draw"), icon="rename")
+        tools = menu.add_section("Lápiz", icon="style")
         tools.add_command("Lápiz", lambda: self._set_draw_tool(nid, "pencil"), checked=self._draw_tool == "pencil")
         tools.add_command("Borrador por trazos", lambda: self._set_draw_tool(nid, "eraser"), checked=self._draw_tool == "eraser")
         palette = tools.add_section("Color del lápiz")
@@ -1264,9 +1268,10 @@ class NotesWidget(BaseDesktopWidget):
         for width in (1, 3, 5, 8, 12, 20):
             widths.add_command(str(width), lambda v=width: self._set_draw_tool(nid, "pencil", width=v), checked=self._pen_width == width)
         menu.add_command("Desfijar nota" if note.get("pinned") else "Fijar nota",
-                         lambda: self._change_note(nid, pinned=not note.get("pinned", False)))
-        menu.add_command("Copiar como imagen", lambda: self._copy(True, note))
-        menu.add_command("Eliminar nota", lambda: self._delete_note(nid), danger=True, accent=CustomMenu.RED)
+                         lambda: self._change_note(nid, pinned=not note.get("pinned", False)),
+                         icon="unpin" if note.get("pinned") else "pin")
+        menu.add_command("Copiar como imagen", lambda: self._copy(True, note), icon="copy")
+        menu.add_command("Eliminar nota", lambda: self._delete_note(nid), danger=True, icon="delete")
         x = event.x_root if event else self.window.winfo_rootx() + self.win_w - 30
         y = event.y_root if event else self.window.winfo_rooty() + 100
         menu.show(x, y)
