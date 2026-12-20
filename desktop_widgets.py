@@ -1172,8 +1172,7 @@ class BaseDesktopWidget:
 
     def _new_context_menu(self):
         from dock_menu import DockMenu
-        theme = self.config_mgr.data.get("appearance", {}).get("dock_menu_theme", "black")
-        return DockMenu(self.window, theme=theme)
+        return DockMenu.for_desktop(self.window, self.config_mgr)
 
     def _append_common_menu_items(self, menu):
         if self._panel_side is not None:

@@ -19,6 +19,7 @@ import desktop_group_recovery as recovery
 import window_utils
 from desktop_group_shell import _FileDragSource, file_identity, file_key
 from desktop_widgets import DesktopWidgetManager
+from dock_menu import DockMenu
 from dock_window import DockWindow
 import winerror
 import win32api
@@ -58,6 +59,7 @@ class DesktopRecoveryTests(unittest.TestCase):
 
 class _FakeConfig:
     def __init__(self, groups=None, positions=None):
+        self.data = {"appearance": {}}
         self.groups = groups or []
         self.positions = positions or {}
         self.saved_calls = 0
@@ -69,6 +71,9 @@ class _FakeConfig:
 
     def load(self):
         return {}
+
+    def get(self, section, key, default=None):
+        return self.data.get(section, {}).get(key, default)
 
     def get_widget(self, key, field, default=None):
         return default
@@ -280,24 +285,22 @@ class DesktopGroupsReconciliationTests(unittest.TestCase):
 
     def test_desktop_context_menu_includes_refresh_option(self):
         ctrl = _make_group_controller(self.desktop, [])
-
-        class _FakeMenu:
-            def __init__(self):
-                self.items = [("existing", None)]
-                self.commands = []
-
-            def add_separator(self):
-                self.items.append(("sep", None))
-
-            def add_command(self, label, cb, checked=False):
-                self.items.append(("cmd", label))
-                self.commands.append((label, cb, checked))
-
-        menu = _FakeMenu()
-        ctrl._add_desktop_options(menu)
-        self.assertEqual(menu.items[1], ("sep", None))
-        commands = {label: callback for label, callback, _ in menu.commands}
-        self.assertEqual(commands["Actualizar escritorio\tF5"], ctrl._refresh_desktop)
+        ctrl._cancel = Mock()
+        ctrl._hit = Mock(return_value=None)
+        event = SimpleNamespace(widget=Mock(), x_root=25, y_root=35, state=0)
+        with patch.object(DockMenu, "show", autospec=True) as show, patch.object(dfg, "has_clipboard_files", return_value=True):
+            for theme in ("black", "porcelain"):
+                ctrl.config.data["appearance"]["dock_menu_theme"] = theme
+                ctrl._context(event, panel=False)
+                menu = show.call_args.args[0]
+                self.assertEqual(menu.light, theme == "porcelain")
+                rows = [row for _, _, row in menu._build_layout()[0]]
+                self.assertEqual(rows[1]["kind"], "separator")
+                self.assertTrue(all(row["icon"] for row in rows if row["kind"] == "item"))
+                refresh = next(r for r in rows if r.get("label") == "Actualizar escritorio")
+                self.assertEqual(refresh["shortcut"], "F5")
+                self.assertEqual(refresh["command"], ctrl._refresh_desktop)
+                self.assertEqual(menu.render_to_pil().getpixel((0, 0))[3], 0)
 
     def test_recycle_bin_right_click_shows_only_item_actions(self):
         ctrl = _make_group_controller(self.desktop, [])
@@ -306,16 +309,16 @@ class DesktopGroupsReconciliationTests(unittest.TestCase):
         ctrl._focus_tile = Mock()
         ctrl._file_action = Mock()
         event = SimpleNamespace(widget=Mock(), x_root=25, y_root=35, state=0)
-        with patch("custom_menu.CustomMenu") as custom, patch("desktop_folder_groups.shell_menu") as native:
+        with patch.object(DockMenu, "show", autospec=True) as show, patch("desktop_folder_groups.shell_menu") as native:
             self.assertEqual(ctrl._context(event, panel=False), "break")
 
         native.assert_not_called()
-        menu = custom.return_value
-        menu.show.assert_called_once_with(25, 35)
-        commands = {call.args[0]: call.args[1:] for call in menu.add_command.call_args_list}
+        menu = show.call_args.args[0]
+        show.assert_called_once_with(menu, 25, 35)
+        commands = {item["label"]: item["command"] for item in menu.items}
         self.assertEqual({"Abrir", "Vaciar Papelera…", "Propiedades"}, commands.keys())
         ctrl._file_action.assert_not_called()
-        commands["Vaciar Papelera…"][0]()
+        commands["Vaciar Papelera…"]()
         ctrl._file_action.assert_called_once_with("empty_recycle_bin", (dfg.RECYCLE_BIN,), event.widget.winfo_toplevel.return_value)
 
     def test_wallpaper_menu_opens_the_wallpaper_controls(self):
@@ -329,20 +332,123 @@ class DesktopGroupsReconciliationTests(unittest.TestCase):
 
 
 class GroupFolderAppearanceTests(unittest.TestCase):
-    def test_group_menu_keeps_action_colors_on_hover(self):
-        from custom_menu import CustomMenu
+    def test_file_folder_and_multiselection_use_transfer_buttons(self):
+        ctrl = _make_group_controller(None, [{"id": "g", "name": "Grupo", "items": []}])
+        ctrl._cancel = ctrl._focus_tile = ctrl._hide_tooltip = ctrl._select_index = Mock()
+        ctrl._set_clipboard, ctrl._paste_files, ctrl._move_to_group = Mock(), Mock(), Mock()
+        ctrl._row_at = Mock(return_value=0)
+        ctrl._panel_item_available = Mock(return_value=True)
+        event = SimpleNamespace(widget=Mock(), x=2, y=3, x_root=20, y_root=30, state=0)
+        show = self.enterContext(patch.object(DockMenu, "show", autospec=True))
+        clipboard = self.enterContext(patch.object(dfg, "has_clipboard_files"))
+        self.enterContext(patch.object(dfg, "can_open_with", return_value=True))
+        self.enterContext(patch.object(dfg, "folder_target", return_value="Destino"))
+        for paths, panel in [(("a.pdf",), False), (("Destino",), False), (("a.pdf", "b.txt"), False), (("a.pdf",), True)]:
+            with self.subTest(paths=paths, panel=panel):
+                ctrl.items = paths
+                ctrl.group = "g" if panel else None
+                ctrl.cells = [("file", p, 0, 0) for p in paths]
+                ctrl._hit = Mock(return_value=ctrl.cells[0])
+                ctrl.entries = {file_key(p): p for p in paths}
+                ctrl.desktop_selection = ctrl.panel_selection = set(paths)
+                clipboard.return_value = paths == ("Destino",)
+                ctrl._context(event, panel)
+                menu = show.call_args.args[0]
+                rows = [row for _, _, row in menu._build_layout()[0]]
+                buttons = [row for row in rows if "bounds" in row]
+                self.assertEqual([r["label"] for r in buttons], ["Cortar", "Copiar", "Mover a"])
+                buttons[1]["command"]()
+                ctrl._set_clipboard.assert_called_with(paths, cut=False)
+                targets = {item.get("label"): item.get("command") for item in buttons[2]["children"]}
+                if panel:
+                    self.assertIn("Escritorio", targets)
+                    self.assertNotIn("Grupo", targets)
+                else:
+                    targets["Grupo"]()
+                    ctrl._move_to_group.assert_called_with(paths, "g", source=None)
+                if clipboard.return_value:
+                    next(r for r in rows if r.get("label") == "Pegar")["command"]()
+                    ctrl._paste_files.assert_called_once_with("folder", "Destino")
 
+    def test_group_buttons_match_dock_and_dispatch_independently(self):
+        ctrl = _make_group_controller(None, [{"id": "g", "items": [{"path": "a.txt"}, {"path": "b.txt"}]}])
+        ctrl._cancel = ctrl._focus_tile = Mock()
+        ctrl._set_clipboard = Mock()
+        ctrl._matches = Mock(return_value=True)
+        ctrl._hit = Mock(return_value=("group", "g", 0, 0))
+        ctrl.expanded_group = "g"
+        event = SimpleNamespace(widget=Mock(), x_root=20, y_root=30, state=0)
+        with patch.object(DockMenu, "show", autospec=True) as show, patch.object(dfg, "has_clipboard_files", return_value=False):
+            ctrl._context(event, panel=False)
+        menu = show.call_args.args[0]
+        dock = DockMenu(Mock())
+        dock.add_identity("App", "En ejecución", None, [
+            ("show", "Mostrar", Mock()), ("pin", "Anclar", Mock()), ("close", "Cerrar", Mock())
+        ])
+        for scale in (1, 1.25, 1.5, 2):
+            menu.scale = dock.scale = scale
+            rows = menu._build_layout()[0]
+            buttons = dock._build_layout()[0][2:5]
+            self.assertEqual(menu.width, round(324 * scale))
+            self.assertLessEqual(rows[3][0], round((8 + 3 * 33) * scale))
+            self.assertEqual([row["label"] for _, _, row in rows[:3]], ["Cortar", "Copiar", "Mover a"])
+            for i, (top, bottom, row) in enumerate(rows[:3]):
+                start, end, button = buttons[i]
+                self.assertEqual((bottom - top, row["bounds"]), (end - start, button["bounds"]))
+                self.assertEqual((top, bottom), rows[0][:2])
+                self.assertEqual(menu._row_index_at(top, sum(row["bounds"]) // 2), i)
+                self.assertEqual(menu._row_index_at(top, row["bounds"][1]), -1)
+            menu.render_to_pil()
+
+        menu.close = Mock()
+        for top, _, row in rows[:2]:
+            ctrl._set_clipboard.reset_mock()
+            menu._on_click(SimpleNamespace(x=sum(row["bounds"]) // 2, y=top))
+            ctrl._set_clipboard.assert_called_once_with(("a.txt", "b.txt"), cut=row["icon"] == "cut")
+
+        top, _, move = rows[2]
+        point = ctypes.wintypes.POINT(sum(move["bounds"]) // 2, top + 5)
+        menu.menu_window = Mock()
+        menu._render = Mock()
+        work = dict(work_left=0, work_right=1920, work_top=0, work_bottom=1080)
+        with patch("custom_menu.get_screen_metrics", return_value=work), patch.object(DockMenu, "show"):
+            menu._on_click(point)
+            self.assertIn("Escritorio", [item.get("label") for item in menu._active_submenu.items])
+            menu._close_submenu()
+            with patch("custom_menu.user32") as user32, patch("custom_menu.wintypes.POINT", return_value=point):
+                user32.GetCursorPos.return_value = True
+                menu._on_motion(point)
+                menu.parent.after.call_args.args[1]()
+                self.assertIs(menu._active_section_ref, move["ref"])
+
+    def test_group_controls_and_folder_drop_follow_desktop_theme(self):
+        ctrl = _make_group_controller(None, [{"id": "g", "items": []}])
+        ctrl._cancel = ctrl._hide_tooltip = ctrl._schedule_close = Mock()
+        ctrl.panel, ctrl.group = Mock(), "g"
+        ctrl.config.data["appearance"]["dock_menu_theme"] = "porcelain"
+        with patch.object(DockMenu, "show", autospec=True) as show:
+            ctrl._view_menu(20, 30)
+            ctrl._group_settings_menu(20, 30)
+            ctrl._folder_drop_menu(("a.txt",), None, "dest", 20, 30)
+        self.assertEqual(show.call_count, 3)
+        for call in show.call_args_list:
+            menu = call.args[0]
+            self.assertIs(menu.parent, ctrl.panel)
+            self.assertTrue(menu.light)
+            self.assertEqual(menu.render_to_pil().getpixel((10, 25))[0], 248)
+
+    def test_group_menu_keeps_action_colors_on_hover(self):
         ctrl = _make_group_controller(None, [{"id": "g", "items": [], "view": "small_list"}])
         ctrl._cancel = ctrl._focus_tile = Mock()
         ctrl._hit = Mock(return_value=("group", "g", 0, 0))
         ctrl.expanded_group = None
         event = SimpleNamespace(widget=Mock(), x_root=20, y_root=30, state=0)
-        with patch.object(CustomMenu, "show", autospec=True) as show, patch.object(dfg, "has_clipboard_files", return_value=False):
+        with patch.object(DockMenu, "show", autospec=True) as show, patch.object(dfg, "has_clipboard_files", return_value=False):
             ctrl._context(event, panel=False)
         menu = show.call_args.args[0]
         rows, _, _ = menu._build_layout()
-        expected = {"Cambiar icono…": CustomMenu.YELLOW, "Restaurar icono del grupo": CustomMenu.RED,
-                    "Eliminar grupo": CustomMenu.RED}
+        expected = {"Cambiar icono…": DockMenu.YELLOW, "Restaurar icono del grupo": DockMenu.RED,
+                    "Eliminar grupo": DockMenu.RED}
         self.assertEqual({row["label"]: row["accent"] for _, _, row in rows if row.get("accent")}, expected)
         for index, (top, bottom, row) in enumerate(rows):
             if row.get("accent"):

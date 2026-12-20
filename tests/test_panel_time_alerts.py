@@ -145,7 +145,8 @@ class TimerTests(TestCase):
             self.assertIn("edit:alarm:5", {action for _, action in widget._zones})
             widget._act("previous")
             zones = {action:rect for rect, action in widget._zones}
-            self.assertTrue({"add", "previous", "next", "edit:alarm", "switch:alarm:4"} <= zones.keys())
+            self.assertTrue({"add", "previous", "next", "edit:alarm", "switch:alarm:4", "delete:alarm:4"} <= zones.keys())
+            self.assertLess(zones["switch:alarm:4"][2], zones["delete:alarm:4"][0])
             for action, (x, y, right, bottom) in zones.items():
                 self.assertEqual(widget._hit((x+right)/2, (y+bottom)/2), action)
                 self.assertTrue(0 <= x < right <= width and 0 <= y < bottom <= widget.win_h)
@@ -155,10 +156,41 @@ class TimerTests(TestCase):
             widget._act("add")
             edit.assert_called_with("alarm:6")
         self.advance(70)
-        self.assertIn("snooze:alarm:2", {key for _, key in widget._zones})
+        zones = {action:rect for rect, action in widget._zones}
+        self.assertLess(zones["delete:alarm:2"][3], zones["snooze:alarm:2"][1])
         widget._act("snooze:alarm:2")
         self.assertEqual(self.alerts.remaining("alarm:2"), 420)
         self.assertIn("finished", self.alerts.items["alarm"])
+
+    def test_delete_button_confirms_only_selected_alarm_and_refreshes_list(self):
+        w, a = self.owner, self.alerts
+        w._act("alarm")
+        a.start("alarm", 0, self.options)
+        a.save_alarm("alarm:2", 52260, dict(a.options("alarm:2"), name="Salida"), False)
+        w.window = w.canvas = True
+        w._panel_side, w._panel_target_w = "left", 320
+        w._render_to_canvas, w._set_window_size_live = Mock(), Mock()
+        w.win_w, w.win_h = w._compute_full_dims()
+        w._render()
+
+        def click_delete(key):
+            x, y, right, bottom = next(r for r, action in w._zones if action == "delete:"+key)
+            w._click(SimpleNamespace(x=(x+right)//2, y=(y+bottom)//2))
+
+        with patch("time_widgets.messagebox.askyesno", side_effect=[False, True, True]) as confirm:
+            click_delete("alarm:2")
+            self.assertIn("Salida · 14:31:00", confirm.call_args.args[1])
+            self.assertEqual(a.alarm_keys(), ["alarm", "alarm:2"])
+            self.assertNotIn("at", a.items["alarm:2"])
+            self.assertFalse(w._confirming_alarm)
+            click_delete("alarm:2")
+            self.assertEqual(TimeAlerts(w).alarm_keys(), ["alarm"])
+            self.assertIn("at", a.items["alarm"])
+            self.assertNotIn("delete:alarm:2", {action for _, action in w._zones})
+            click_delete("alarm")
+            self.assertEqual(a.alarm_keys(), [])
+            self.assertIsNone(a.job)
+            self.assertIn("edit", {action for _, action in w._zones})
 
     def test_simultaneous_popups_use_names_and_nonoverlapping_positions(self):
         a = self.alerts

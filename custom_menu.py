@@ -833,7 +833,7 @@ class CustomMenu:
             return
         if not self._contains_screen_point(pt.x, pt.y, pad=2):
             return
-        idx = self._row_index_at(pt.y - self._cur_y)
+        idx = self._row_index_at(pt.y - self._cur_y, pt.x - self._cur_x)
         if 0 <= idx < len(self._layout):
             y1, _, row = self._layout[idx]
             if row["kind"] == "section" and row.get("ref") is sec_ref:
@@ -848,7 +848,7 @@ class CustomMenu:
             if self._active_submenu._contains_in_hierarchy(pt.x, pt.y, pad=6):
                 return
             if self._contains_screen_point(pt.x, pt.y, pad=2):
-                idx = self._row_index_at(pt.y - self._cur_y)
+                idx = self._row_index_at(pt.y - self._cur_y, pt.x - self._cur_x)
                 if 0 <= idx < len(self._layout) and self._layout[idx][2].get("ref") is self._active_section_ref:
                     return
         self._close_submenu()

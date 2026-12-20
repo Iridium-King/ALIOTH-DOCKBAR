@@ -9,7 +9,7 @@ from types import SimpleNamespace
 from ctypes import wintypes
 from datetime import datetime, timezone
 from functools import lru_cache
-from tkinter import colorchooser
+from tkinter import colorchooser, messagebox
 from urllib.parse import urlencode
 import webbrowser
 
@@ -241,6 +241,7 @@ class StopwatchWidget(_TimeWidget):
         self.timer = Stopwatch()
         self._lap_offset = 0
         self._alarm_page = 0
+        self._confirming_alarm = False
         self.alerts = TimeAlerts(self)
 
     def _min_w(self):
@@ -320,6 +321,17 @@ class StopwatchWidget(_TimeWidget):
                 self.alerts.edit(self.alerts.new_alarm_key())
             elif action == "switch":
                 self.alerts.toggle_alarm(kind)
+            elif action == "delete" and key in self.alerts.alarm_keys():
+                label = f"{item.get('name') or 'Alarma'} · {hms(item['seconds'])}"
+                self._confirming_alarm = True
+                try:
+                    confirmed = messagebox.askyesno("Eliminar alarma", f"¿Eliminar «{label}»?",
+                                                    parent=self.window, default="no")
+                finally:
+                    self._confirming_alarm = False
+                if confirmed and self.alerts.items.get(key) is item:
+                    self._hover = None
+                    self.alerts.remove_alarm(key)
             elif action in ("previous", "next"):
                 self._alarm_page += 1 if action == "next" else -1
                 self._render()
@@ -478,15 +490,25 @@ class StopwatchWidget(_TimeWidget):
         on = "at" in item or bool(actions)
         alpha_rounded_rect(image, rect, radius=round(11*s),
                            fill=(*accent, 45 if self._hover == edit else 24 if on else 12))
-        x, end = left+round(10*s), right-round(10*s)
         stacked = not actions and right-left < 245*s
+        inset = round((7 if stacked else 10)*s)
+        x, end = left+inset, right-inset
+        delete = "delete:"+key
+        size = round((22 if actions else 28)*s)
+        y = round(((top+cy)/2 if actions else cy) - size/2)
+        trash = (end-size, y, end, y+size)
+        alpha_rounded_rect(image, trash, radius=round(7*s),
+                           fill=(251, 113, 133, 65 if self._hover == delete else 24))
+        icon = self._trash_icon(round(16*s))
+        image.alpha_composite(icon, (round(end-(size+icon.width)/2), round(y+(size-icon.height)/2)))
+        controls_end = end-size-round(8*s)
         title_y = cy - (15 if stacked else 13 if actions else 9)*s
         font = self._fit_font(draw, value, (15 if stacked else 17)*s, 78*s)
         draw.text((x, title_y), value, font=font, fill=accent if on else (150, 164, 186), anchor="lm")
         name_x = x if stacked else x + draw.textlength(value, font=font) + 8*s
         name_y = cy+s if stacked else title_y
         caption_y = cy+(15 if stacked else 10)*s
-        text_end = end if actions else end-round(41*s)
+        text_end = controls_end if actions else controls_end-round((37 if stacked else 41)*s)
         for text, tx, ty, size, bold in [(item.get("name") or "Alarma", name_x, name_y, 12, True),
                                         (caption, x, caption_y, 10.5, False)]:
             if actions and not bold:
@@ -497,19 +519,33 @@ class StopwatchWidget(_TimeWidget):
             draw.text((tx, ty), text, font=font, fill=(238, 242, 255) if bold and on else (172, 188, 209), anchor="lm")
         if actions:
             mid = self.win_w//2
-            self._zones.append(((left, top, right, round(cy)), edit))
+            self._zones.append(((left, top, controls_end, round(cy)-1), edit))
             for i, (title, action) in enumerate(actions):
                 area = (mid+round(3*s) if i else x, round(cy), end if i else mid-round(3*s), bottom-round(3*s))
                 self._button(image, draw, area, title, action+":"+key, i == 0)
         else:
-            sx, r = end-round(33*s), round(9*s)
-            alpha_rounded_rect(image, (sx, cy-r, end, cy+r), radius=r,
+            sx, r = controls_end-round(33*s), round(9*s)
+            alpha_rounded_rect(image, (sx, cy-r, controls_end, cy+r), radius=r,
                                fill=(*accent, 250) if on else (140, 156, 184, 120))
-            cx = end-r if on else sx+r
+            cx = controls_end-r if on else sx+r
             dot = max(2, r-(2 if self._hover == switch else 3))
             draw.ellipse((cx-dot, cy-dot, cx+dot, cy+dot), fill=(29, 22, 46) if on else (230, 236, 246))
             split = sx-round(5*s)
-            self._zones.extend([((left, top, split-1, bottom), edit), ((split, top, right, bottom), switch)])
+            self._zones.extend([((left, top, split-1, bottom), edit), ((split, top, controls_end+round(3*s), bottom), switch)])
+        self._zones.append((trash, delete))
+
+    @staticmethod
+    @lru_cache(maxsize=8)
+    def _trash_icon(size):
+        icon = Image.new("RGBA", (64, 64))
+        d = ImageDraw.Draw(icon)
+        color = (255, 146, 157)
+        d.rounded_rectangle((22, 5, 42, 15), radius=4, outline=color, width=5)
+        d.line((6, 15, 58, 15), fill=color, width=5)
+        d.rounded_rectangle((12, 13, 52, 59), radius=6, outline=color, width=5)
+        for x in (26, 38):
+            d.line((x, 26, x, 46), fill=color, width=4)
+        return icon.resize((size, size), Image.Resampling.LANCZOS)
 
     @staticmethod
     @lru_cache(maxsize=8)

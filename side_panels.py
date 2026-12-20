@@ -395,7 +395,7 @@ class SidePanelController:
             if not self.manager.widgets.is_instantiated(wid):
                 continue
             w = self.manager.widgets[wid]
-            if getattr(w, '_city_dragging', False):
+            if getattr(w, '_city_dragging', False) or getattr(w, '_confirming_alarm', False):
                 return True
             if getattr(w, "_inline_editor", None) is not None or getattr(w, "_editing_note", None) is not None:
                 return True

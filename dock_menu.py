@@ -20,6 +20,8 @@ _GLYPHS = {
     "tag": "\ue8ec", "city": "\ue707", "alarm": "\uea8f", "timer": "\ue916",
     "minimize": "\ue921", "up": "\ue70e", "down": "\ue70d", "panel": "\ue8a1",
     "check": "\ue73e", "left": "\ue76b", "right": "\ue76c",
+    "cut": "\ue8c6", "paste": "\ue77f", "undo": "\ue7a7",
+    "info": "\ue946", "archive": "\ue7b8",
 }
 
 
@@ -54,10 +56,19 @@ class DockMenu(CustomMenu):
         self.light = self._root_menu.light if self._is_submenu else theme == "porcelain"
         self.blurred = False
 
+    @classmethod
+    def for_desktop(cls, parent, config):
+        return cls(parent, theme=config.data.get("appearance", {}).get("dock_menu_theme", "black"))
+
     def add_identity(self, name, subtitle, image, actions):
         self.items.append(dict(type="identity", label=name, subtitle=subtitle, image=image))
         self.add_separator()
-        self.items.append(dict(type="buttons", actions=actions))
+        self.items.append(dict(type="buttons", actions=[
+            dict(type="item", icon=icon, label=label, command=command) for icon, label, command in actions
+        ]))
+
+    def arrange_as_buttons(self, count):
+        self.items[-count:] = [dict(type="buttons", actions=self.items[-count:])]
 
     def add_command(self, label, command, *, icon=None, **kwargs):
         super().add_command(label, command, **kwargs)
@@ -86,12 +97,15 @@ class DockMenu(CustomMenu):
                 actions = item["actions"]
                 gap, margin = round(6 * self._draw_scale), round(12 * self._draw_scale)
                 step = (self.width - 2 * margin + gap) / len(actions)
-                for i, (icon, label, command) in enumerate(actions):
+                for i, action in enumerate(actions):
                     bounds = (margin + round(i * step), margin + round((i + 1) * step) - gap)
-                    row = dict(kind="item", bounds=bounds, label=label, icon=icon, command=command)
+                    row = dict(action, kind=action["type"], bounds=bounds, ref=action)
                     rows.append((top, bottom - round(6 * s * compact_ratio), row))
             else:
-                rows.append((top, bottom, dict(item, kind=kind, ref=item)))
+                row = dict(item, kind=kind, ref=item)
+                if kind == "item" and "\t" in row["label"]:
+                    row["label"], row["shortcut"] = row["label"].split("\t", 1)
+                rows.append((top, bottom, row))
             y += h
         self._layout = rows
         self._cur_h = round((y + 8) * s * compact_ratio)
@@ -171,6 +185,10 @@ class DockMenu(CustomMenu):
                     draw.rounded_rectangle((round(8 * s), top, w - round(8 * s), bottom - 1),
                                            round(8 * s), fill=danger_hover if danger else hover)
                 color = red if danger else accent if active else fg
+                if active and row.get("accent"):
+                    color = row["accent"]
+                    if light:
+                        color = "#805600" if color == self.YELLOW else red
                 icon = row.get("icon")
                 x = pad
                 if gutter:
@@ -183,6 +201,9 @@ class DockMenu(CustomMenu):
                                                fill=row["swatch"], outline=divider)
                     x += round(23 * s)
                 right = w - pad
+                if row.get("shortcut"):
+                    draw.text((right, mid), row["shortcut"], fill=muted, font=small, anchor="rm")
+                    right -= round(small.getlength(row["shortcut"]) + 12 * s)
                 if kind == "section":
                     side = self._submenu_side if self._active_section_ref is row["ref"] else "right"
                     symbol(side, right - round(6 * s), mid, 11, color if active else muted)

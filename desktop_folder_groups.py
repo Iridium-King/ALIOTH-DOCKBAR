@@ -34,6 +34,7 @@ from desktop_group_shell import (
     has_clipboard_files, icon_bitmap, move_files, open_shortcut_location, open_with, scan_folder,
     set_clipboard_files, shell_menu, show_in_explorer, show_item_properties,
 )
+from dock_menu import DockMenu
 from window_utils import (attach_paths_to_outlook_async, draw_tooltip, find_lowest_app_above_desktop,
                           get_hidden_owner_hwnd, is_hwnd_behind, is_outlook_hwnd, release_layered_surface,
                           resolve_styled_font, set_tool_window, tooltip_size, tooltip_style,
@@ -3115,7 +3116,17 @@ class DesktopFolderGroups:
         else:
             self._schedule_close()
 
-    def _populate_move_submenu(self, move_menu, paths, x, y, source=None):
+    def _add_transfer_actions(self, menu, paths, x, y, source):
+        if source == OVERFLOW:
+            source = None
+            menu.add_command("Copiar elementos\tCtrl+C", lambda: self._set_clipboard(paths, cut=False), icon="copy")
+            move_menu = menu.add_section("Mover elementos a", icon="move")
+        else:
+            menu.add_command("Cortar", lambda: self._set_clipboard(paths, cut=True), icon="cut")
+            menu.add_command("Copiar", lambda: self._set_clipboard(paths, cut=False), icon="copy")
+            move_menu = menu.add_section("Mover a", icon="move")
+            menu.arrange_as_buttons(3)
+
         move_menu.add_header("Grupos")
         targets = [g for g in self.groups if g["id"] != source]
         for g in targets:
@@ -3303,20 +3314,18 @@ class DesktopFolderGroups:
             self._schedule_close()
 
     def _folder_drop_menu(self, paths, target_path, destination, x, y, preferred_copy=False):
-        from custom_menu import CustomMenu
-
         paths = tuple(paths)
         self._cancel("hover_job")
         self._cancel("leave_job")
-        menu = CustomMenu(self.panel if self.group and self.panel else self.root)
+        menu = DockMenu.for_desktop(self.panel if self.group and self.panel else self.root, self.config)
         choices = (True, False) if preferred_copy else (False, True)
         for copy in choices:
             menu.add_command("Copiar a esta carpeta" if copy else "Mover a esta carpeta",
-                             lambda copy=copy: self._transfer_files(paths, destination, copy))
+                             lambda copy=copy: self._transfer_files(paths, destination, copy), icon="copy" if copy else "move")
         if (target_path and file_key(target_path) in self.entries
                 and all(file_key(path) in self.entries for path in paths)):
             menu.add_separator()
-            menu.add_command("Crear grupo", lambda: self._create_drop_group(paths, target_path, x, y))
+            menu.add_command("Crear grupo", lambda: self._create_drop_group(paths, target_path, x, y), icon="add")
         menu.show(x, y)
 
     def _create_drop_group(self, paths, target_path, x, y):
@@ -3542,17 +3551,17 @@ class DesktopFolderGroups:
     def _add_desktop_options(self, menu):
         if menu.items:
             menu.add_separator()
-        menu.add_command("Nueva carpeta…", self._create_folder)
-        menu.add_command("Actualizar escritorio\tF5", self._refresh_desktop)
+        menu.add_command("Nueva carpeta…", self._create_folder, icon="folder")
+        menu.add_command("Actualizar escritorio\tF5", self._refresh_desktop, icon="refresh")
         menu.add_command("Alinear iconos a la cuadrícula",
                          lambda: self._set_desktop_option("align_to_grid", not self.config.get_widget(KEY, "align_to_grid", False)),
-                         checked=bool(self.config.get_widget(KEY, "align_to_grid", False)))
+                         checked=bool(self.config.get_widget(KEY, "align_to_grid", False)), icon="icons")
         menu.add_command("Traer iconos al frente de los widgets",
-                         lambda: self._set_desktop_option("icon_layer", "front"))
+                         lambda: self._set_desktop_option("icon_layer", "front"), icon="up")
         menu.add_command("Enviar iconos detrás de los widgets",
-                         lambda: self._set_desktop_option("icon_layer", "back"))
+                         lambda: self._set_desktop_option("icon_layer", "back"), icon="down")
         menu.add_separator()
-        menu.add_command("Cambiar fondo de escritorio…", self._open_wallpaper_settings)
+        menu.add_command("Cambiar fondo de escritorio…", self._open_wallpaper_settings, icon="picture")
 
     def _open_wallpaper_settings(self):
         import settings_server
@@ -3765,7 +3774,7 @@ class DesktopFolderGroups:
 
     def _add_group_appearance_options(self, menu, group_id):
         group = self._get_group(group_id)
-        background = menu.add_section("Fondo del grupo")
+        background = menu.add_section("Fondo del grupo", icon="style")
         background.add_command("Usar fondo global",
                                lambda: self._set_view(group_id, background_color=None, background_opacity=None),
                                checked=group.get("background_color") is None and group.get("background_opacity") is None)
@@ -3776,7 +3785,7 @@ class DesktopFolderGroups:
             value = 1-transparency/100
             background.add_command(f"{transparency} %", lambda v=value: self._set_view(group_id, background_opacity=v),
                                    checked=abs(opacity-value) < 0.01)
-        sizes = menu.add_section("Tamaño del icono del grupo")
+        sizes = menu.add_section("Tamaño del icono del grupo", icon="size")
         sizes.add_command("Como los demás iconos", lambda: self._set_view(group_id, desktop_size=None),
                           checked=group.get("desktop_size") not in ICON_SIZES)
         for value in ICON_SIZES:
@@ -3784,24 +3793,20 @@ class DesktopFolderGroups:
                               checked=group.get("desktop_size") == value)
 
     def _view_menu(self, x, y):
-        from custom_menu import CustomMenu
-
         self._cancel("leave_job")
         self._hide_tooltip()
-        menu = CustomMenu(self.panel)
+        menu = DockMenu.for_desktop(self.panel, self.config)
         self._add_view_options(menu, self.group)
         menu.show(x, y)
         self._schedule_close()
 
     def _group_settings_menu(self, x, y):
-        from custom_menu import CustomMenu
-
         if not self.group:
             return
         self._cancel("leave_job")
         self._hide_tooltip()
-        menu = CustomMenu(self.panel)
-        self._add_view_options(menu.add_section("Vista del grupo"), self.group)
+        menu = DockMenu.for_desktop(self.panel, self.config)
+        self._add_view_options(menu.add_section("Vista del grupo", icon="icons"), self.group)
         self._add_group_appearance_options(menu, self.group)
         menu.show(x, y)
         self._schedule_close()
@@ -4024,8 +4029,6 @@ class DesktopFolderGroups:
             self._schedule_close()
 
     def _context(self, event, panel):
-        from custom_menu import CustomMenu
-
         if panel and not self.group:
             return
         self._cancel("leave_job")
@@ -4062,10 +4065,11 @@ class DesktopFolderGroups:
                 self._schedule_close()
         if recycle_bin:
             parent = event.widget.winfo_toplevel()
-            menu = CustomMenu(parent)
-            menu.add_command("Abrir", lambda: self._open_item(RECYCLE_BIN))
-            menu.add_command("Vaciar Papelera…", lambda: self._file_action("empty_recycle_bin", (RECYCLE_BIN,), parent), danger=True)
-            menu.add_command("Propiedades", lambda: self._file_action("properties", (RECYCLE_BIN,), parent))
+            menu = DockMenu.for_desktop(parent, self.config)
+            menu.add_command("Abrir", lambda: self._open_item(RECYCLE_BIN), icon="open")
+            menu.add_command("Vaciar Papelera…", lambda: self._file_action("empty_recycle_bin", (RECYCLE_BIN,), parent),
+                             danger=True, icon="delete")
+            menu.add_command("Propiedades", lambda: self._file_action("properties", (RECYCLE_BIN,), parent), icon="info")
             menu.show(event.x_root, event.y_root)
             return "break"
         path = self.items[row] if row >= 0 else (cell[1] if cell and cell[0] == "file" else None)
@@ -4106,47 +4110,55 @@ class DesktopFolderGroups:
             finally:
                 self.menu_open = False
                 self._schedule_close()
-        menu = CustomMenu(event.widget.winfo_toplevel())
+        menu = DockMenu.for_desktop(event.widget.winfo_toplevel(), self.config)
         if path:
             if available:
                 if len(paths) == 1:
-                    menu.add_command("Abrir", lambda: self._open_item(path))
+                    menu.add_command("Abrir", lambda: self._open_item(path), icon="open")
                     if can_open_with(path):
-                        menu.add_command("Abrir con…", lambda: self._file_action("open_with", paths, event.widget.winfo_toplevel()))
+                        menu.add_command("Abrir con…", lambda: self._file_action("open_with", paths, event.widget.winfo_toplevel()),
+                                         icon="open")
                         menu.add_command("Elegir aplicación predeterminada…",
-                                         lambda: self._file_action("default_application", paths, event.widget.winfo_toplevel()))
+                                         lambda: self._file_action("default_application", paths, event.widget.winfo_toplevel()),
+                                         icon="apps")
                     menu.add_separator()
-                menu.add_command("Cortar\tCtrl+X", lambda: self._set_clipboard(paths, cut=True))
-                menu.add_command("Copiar\tCtrl+C", lambda: self._set_clipboard(paths, cut=False))
+                self._add_transfer_actions(menu, paths, event.x_root, event.y_root, source)
                 if has_clipboard_files():
                     dest_folder = folder_target(path) if len(paths) == 1 else None
                     if dest_folder:
-                        menu.add_command("Pegar\tCtrl+V", lambda d=dest_folder: self._paste_files("folder", d))
+                        menu.add_command("Pegar\tCtrl+V", lambda d=dest_folder: self._paste_files("folder", d), icon="paste")
                     elif panel:
-                        menu.add_command("Pegar\tCtrl+V", lambda: self._paste_at_context(True))
+                        menu.add_command("Pegar\tCtrl+V", lambda: self._paste_at_context(True), icon="paste")
                     else:
-                        menu.add_command("Pegar\tCtrl+V", lambda x=event.x_root, y=event.y_root: self._paste_files("desktop", drop_point=(x, y)))
-                self._populate_move_submenu(menu.add_section("Mover a"), paths, event.x_root, event.y_root, source=source)
+                        menu.add_command("Pegar\tCtrl+V",
+                                         lambda x=event.x_root, y=event.y_root: self._paste_files("desktop", drop_point=(x, y)), icon="paste")
                 menu.add_separator()
                 if len(paths) == 1:
-                    menu.add_command("Renombrar\tF2", lambda: self._rename_path(path))
-                    menu.add_command("Cambiar icono…", lambda: self._change_icon(path), accent=CustomMenu.YELLOW)
-                    menu.add_command("Restaurar icono o miniatura", lambda: self._change_icon(path, reset=True), accent=CustomMenu.RED)
-                menu.add_command("Mostrar en el Explorador", lambda: show_in_explorer(paths))
+                    menu.add_command("Renombrar\tF2", lambda: self._rename_path(path), icon="rename")
+                    menu.add_command("Cambiar icono…", lambda: self._change_icon(path),
+                                     accent=DockMenu.YELLOW, icon="picture")
+                    menu.add_command("Restaurar icono o miniatura", lambda: self._change_icon(path, reset=True),
+                                     accent=DockMenu.RED, icon="undo")
+                menu.add_command("Mostrar en el Explorador", lambda: show_in_explorer(paths), icon="folder")
                 if all(p.lower().endswith(".lnk") for p in paths):
                     menu.add_command("Abrir ubicación del archivo",
-                                     lambda: self._file_action("shortcut_location", paths, event.widget.winfo_toplevel()))
-                menu.add_command("Propiedades", lambda: self._file_action("properties", paths, event.widget.winfo_toplevel()))
-                menu.add_command("Comprimir a ZIP…", lambda: self._compress(paths))
+                                     lambda: self._file_action("shortcut_location", paths, event.widget.winfo_toplevel()),
+                                     icon="folder")
+                menu.add_command("Propiedades", lambda: self._file_action("properties", paths, event.widget.winfo_toplevel()),
+                                 icon="info")
+                menu.add_command("Comprimir a ZIP…", lambda: self._compress(paths), icon="archive")
             if source:
-                menu.add_command("Sacar del grupo", lambda: self._move_icons(paths, None, source=source), accent=CustomMenu.RED)
+                menu.add_command("Sacar del grupo", lambda: self._move_icons(paths, None, source=source),
+                                 accent=DockMenu.RED, icon="unpin")
             if available:
                 menu.add_separator()
-                menu.add_command("Eliminar…\tSupr", lambda: self._delete_paths(paths), danger=True, accent=CustomMenu.RED)
+                menu.add_command("Eliminar…\tSupr", lambda: self._delete_paths(paths), danger=True,
+                                 accent=DockMenu.RED, icon="delete")
         elif panel and self.folder:
-            menu.add_command("Nueva carpeta…", lambda folder=self.folder: self._create_folder(folder))
+            menu.add_command("Nueva carpeta…", lambda folder=self.folder: self._create_folder(folder), icon="folder")
             if has_clipboard_files():
-                menu.add_command("Pegar\tCtrl+V", lambda folder=self.folder: self._paste_files("folder", folder))
+                menu.add_command("Pegar\tCtrl+V", lambda folder=self.folder: self._paste_files("folder", folder),
+                                 icon="paste")
                 menu.add_separator()
         else:
             group_id = cell[1] if cell and cell[0] == "group" else (self.group if panel else None)
@@ -4154,22 +4166,19 @@ class DesktopFolderGroups:
                 group = self._get_group(group_id)
                 members = tuple(item["path"] for item in group["items"] if self._matches(item)) if group else ()
                 if has_clipboard_files() and group_id != OVERFLOW:
-                    menu.add_command("Pegar\tCtrl+V", lambda gid=group_id: self._paste_files("group", gid))
+                    menu.add_command("Pegar\tCtrl+V", lambda gid=group_id: self._paste_files("group", gid), icon="paste")
                 if members:
-                    if group_id != OVERFLOW:
-                        menu.add_command("Cortar elementos\tCtrl+X", lambda m=members: self._set_clipboard(m, cut=True))
-                    menu.add_command("Copiar elementos\tCtrl+C", lambda m=members: self._set_clipboard(m, cut=False))
-                    self._populate_move_submenu(menu.add_section("Mover elementos a"), members, event.x_root, event.y_root,
-                                                source=group_id if group_id != OVERFLOW else None)
+                    self._add_transfer_actions(menu, members, event.x_root, event.y_root, group_id)
                 if (has_clipboard_files() and group_id != OVERFLOW) or members:
                     menu.add_separator()
                 expanded = self.expanded_group == group_id
                 menu.add_command("Contraer grupo" if expanded else "Expandir grupo",
-                                 (lambda: self.close_panel()) if expanded else (lambda: self.open_panel(group_id, focus=True)))
-                self._add_view_options(menu.add_section("Vista del grupo"), group_id)
+                                 (lambda: self.close_panel()) if expanded else (lambda: self.open_panel(group_id, focus=True)),
+                                 icon="up" if expanded else "down")
+                self._add_view_options(menu.add_section("Vista del grupo", icon="icons"), group_id)
                 self._add_group_appearance_options(menu, group_id)
                 if panel and len(self.groups) > 1:
-                    switch_menu = menu.add_section("Cambiar a grupo")
+                    switch_menu = menu.add_section("Cambiar a grupo", icon="folder")
                     for g in self.groups:
                         switch_menu.add_command(
                             g.get("name") or "Grupo sin nombre",
@@ -4177,15 +4186,19 @@ class DesktopFolderGroups:
                             checked=(g["id"] == group_id),
                         )
             elif has_clipboard_files():
-                menu.add_command("Pegar\tCtrl+V", lambda x=event.x_root, y=event.y_root: self._paste_files("desktop", drop_point=(x, y)))
+                menu.add_command("Pegar\tCtrl+V",
+                                 lambda x=event.x_root, y=event.y_root: self._paste_files("desktop", drop_point=(x, y)), icon="paste")
                 menu.add_separator()
             if group_id and group_id != OVERFLOW:
-                menu.add_command("Renombrar", lambda: self._edit_group(group_id))
-                menu.add_command("Cambiar icono…", lambda: self._change_icon("group:"+group_id), accent=CustomMenu.YELLOW)
-                menu.add_command("Restaurar icono del grupo", lambda: self._change_icon("group:"+group_id, reset=True), accent=CustomMenu.RED)
-                menu.add_command("Eliminar grupo", lambda: self._edit_group(group_id, remove=True), accent=CustomMenu.RED)
+                menu.add_command("Renombrar", lambda: self._edit_group(group_id), icon="rename")
+                menu.add_command("Cambiar icono…", lambda: self._change_icon("group:"+group_id),
+                                 accent=DockMenu.YELLOW, icon="picture")
+                menu.add_command("Restaurar icono del grupo", lambda: self._change_icon("group:"+group_id, reset=True),
+                                 accent=DockMenu.RED, icon="undo")
+                menu.add_command("Eliminar grupo", lambda: self._edit_group(group_id, remove=True),
+                                 accent=DockMenu.RED, icon="delete")
                 if members:
-                    menu.add_command("Comprimir a ZIP…", lambda: self._compress(members))
+                    menu.add_command("Comprimir a ZIP…", lambda: self._compress(members), icon="archive")
         if not panel and not cell:
             self._add_desktop_options(menu)
         if menu.items:
