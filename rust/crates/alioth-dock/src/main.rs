@@ -22,6 +22,7 @@ mod settings_server;
 mod side_panels;
 mod spotlight;
 mod surface;
+mod time_alerts;
 mod wallpaper_layer;
 mod weather;
 mod window;

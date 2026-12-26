@@ -5,9 +5,13 @@ use crate::icon_extract;
 use crate::icons::load_png_bitmap;
 use crate::launch::{execute_item, shell_exec};
 use crate::layout::ItemKind;
-use crate::menu::{show_context_menu, MenuEntry};
+use crate::menu::{prompt_text_modal, show_dock_menu, MenuEntry, MenuTheme};
 use crate::settings_server::{self, WM_APP_RELOAD_CONFIG};
 use crate::surface::{paint_surface_d2d, set_native_blur, surface_style_spec, system_dpi_scale};
+use crate::time_alerts::{
+    self, format_day_month, format_time_hms, hms, is_alarm_key, repeat_text, AlertEditorAction,
+    TimeAlertsManager,
+};
 use crate::weather::{wmo_weather_info, WeatherCache};
 use alioth_core::config::Config;
 use alioth_core::paths::data_dir;
@@ -105,6 +109,31 @@ pub const WIDGET_IDS: [&str; 11] = [
     "pwa_apps",
     "desktop_minidock",
 ];
+
+pub const PANEL_GEAR_WIDGETS: [&str; 6] = [
+    "clock",
+    "system_monitor",
+    "battery",
+    "quick_access",
+    "pwa_apps",
+    "desktop_minidock",
+];
+
+#[derive(Clone, Debug)]
+pub struct PanelWidgetContext {
+    pub widget_style: String,
+    pub widget_color: String,
+    pub panel_style: String,
+    pub panel_color: String,
+    pub widget_opacity: f32,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StopwatchView {
+    Stopwatch,
+    Alarm,
+    Countdown,
+}
 
 #[derive(Clone, Copy, Debug, Default)]
 pub struct SystemStats {
@@ -686,6 +715,11 @@ pub struct SharedWidgetRuntime {
     pub sw_acc_ms: u64,
     pub sw_started_at: Option<Instant>,
     pub sw_laps: Vec<u64>,
+    pub sw_view: StopwatchView,
+    pub sw_alarm_page: usize,
+    pub sw_lap_scroll: usize,
+    pub sw_confirming_alarm: bool,
+    pub alerts: TimeAlertsManager,
     pub todo_input: String,
     pub todo_input_active: bool,
     pub todo_edit_task_id: Option<String>,
@@ -740,6 +774,11 @@ impl SharedWidgetRuntime {
             sw_acc_ms: 0,
             sw_started_at: None,
             sw_laps: Vec::new(),
+            sw_view: StopwatchView::Stopwatch,
+            sw_alarm_page: 0,
+            sw_lap_scroll: 0,
+            sw_confirming_alarm: false,
+            alerts: TimeAlertsManager::new(),
             todo_input: String::new(),
             todo_input_active: false,
             todo_edit_task_id: None,
@@ -892,6 +931,15 @@ impl SharedWidgetRuntime {
 }
 
 pub fn widget_natural_size(cfg: &Config, id: &str, panel_inner_w: Option<f32>) -> (f32, f32) {
+    widget_natural_size_with_runtime(cfg, id, panel_inner_w, None)
+}
+
+pub fn widget_natural_size_with_runtime(
+    cfg: &Config,
+    id: &str,
+    panel_inner_w: Option<f32>,
+    runtime_opt: Option<&SharedWidgetRuntime>,
+) -> (f32, f32) {
     let dpi = system_dpi_scale();
     let root = cfg.raw_data();
     let wobj = root.get("widgets").and_then(|w| w.get(id));
@@ -977,10 +1025,39 @@ pub fn widget_natural_size(cfg: &Config, id: &str, panel_inner_w: Option<f32>) -
             }
         }
         "stopwatch" => {
-            if has_custom {
-                (cw.clamp(180.0, 800.0), ch.clamp(110.0, 500.0))
+            let view = runtime_opt
+                .map(|r| r.sw_view)
+                .unwrap_or(StopwatchView::Stopwatch);
+            let num_alarms = runtime_opt
+                .map(|r| r.alerts.alarm_keys().len())
+                .unwrap_or(0);
+            let num_laps = runtime_opt.map(|r| r.sw_laps.len()).unwrap_or(0);
+            let base_h = match view {
+                StopwatchView::Alarm => {
+                    let count = num_alarms.min(4) as f32;
+                    (91.0 + 57.0 * count).max(168.0)
+                }
+                StopwatchView::Stopwatch => {
+                    if panel_inner_w.is_some() {
+                        168.0
+                    } else {
+                        let shown_laps = if has_custom {
+                            num_laps.min(1)
+                        } else {
+                            num_laps.min(4)
+                        };
+                        168.0 + (shown_laps as f32) * 23.0
+                    }
+                }
+                StopwatchView::Countdown => 172.0,
+            };
+            if has_custom && panel_inner_w.is_none() {
+                (
+                    cw.clamp(180.0, 800.0),
+                    ch.max(base_h * size_scale * dpi).clamp(110.0, 620.0),
+                )
             } else {
-                (280.0 * size_scale * dpi, 168.0 * size_scale * dpi)
+                (280.0 * size_scale * dpi, base_h * size_scale * dpi)
             }
         }
         "weather" => {
@@ -1131,6 +1208,17 @@ fn minimize_btn_rect(rect: D2D_RECT_F, dpi: f32) -> D2D_RECT_F {
     }
 }
 
+fn panel_gear_rect(rect: D2D_RECT_F, dpi: f32) -> D2D_RECT_F {
+    let sz = 23.0 * dpi;
+    let m = 9.0 * dpi;
+    D2D_RECT_F {
+        left: rect.right - m - sz,
+        top: rect.top + m,
+        right: rect.right - m,
+        bottom: rect.top + m + sz,
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn draw_widget_card(
     ctx: &ID2D1DeviceContext,
@@ -1141,31 +1229,69 @@ pub fn draw_widget_card(
     id: &str,
     rect: D2D_RECT_F,
     runtime: &mut SharedWidgetRuntime,
-    opacity_override: Option<f32>,
+    panel_ctx: Option<&PanelWidgetContext>,
     log: &mut dyn FnMut(&str),
 ) {
     let dpi = system_dpi_scale();
     let root = cfg.raw_data();
     let wobj = root.get("widgets").and_then(|w| w.get(id));
-    let style_name = wobj
-        .and_then(|o| o.get("widget_style"))
-        .and_then(|v| v.as_str())
-        .unwrap_or("cristal");
-    let op = opacity_override
-        .unwrap_or_else(|| {
-            wobj.and_then(|o| o.get("opacity"))
-                .and_then(|v| v.as_f64())
-                .unwrap_or(0.88) as f32
-        })
-        .clamp(0.12, 1.0);
-    let bg_color = wobj
-        .and_then(|o| o.get("bg_color"))
-        .and_then(|v| v.as_str())
-        .unwrap_or("");
-    let bg_image_path = wobj
-        .and_then(|o| o.get("bg_image"))
-        .and_then(|v| v.as_str())
-        .unwrap_or("");
+    let pa = panel_ctx.and_then(|_| {
+        wobj.and_then(|o| o.get("panel_appearance"))
+            .and_then(|v| v.as_object())
+    });
+
+    let style_name: &str = if let Some(pc) = panel_ctx {
+        pa.and_then(|m| m.get("widget_style"))
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| {
+                if !pc.widget_style.trim().is_empty() {
+                    pc.widget_style.as_str()
+                } else if !pc.panel_style.trim().is_empty() {
+                    pc.panel_style.as_str()
+                } else {
+                    "cristal"
+                }
+            })
+    } else {
+        wobj.and_then(|o| o.get("widget_style"))
+            .and_then(|v| v.as_str())
+            .unwrap_or("cristal")
+    };
+    let op = if let Some(pc) = panel_ctx {
+        pa.and_then(|m| m.get("opacity"))
+            .and_then(|v| v.as_f64())
+            .map(|v| v as f32)
+            .unwrap_or(pc.widget_opacity)
+            .clamp(0.12, 1.0)
+    } else {
+        wobj.and_then(|o| o.get("opacity"))
+            .and_then(|v| v.as_f64())
+            .unwrap_or(0.88) as f32
+    }
+    .clamp(0.12, 1.0);
+    let bg_color: &str = if let Some(pc) = panel_ctx {
+        if let Some(c) = pa.and_then(|m| m.get("bg_color")).and_then(|v| v.as_str()) {
+            c
+        } else if !pc.widget_color.trim().is_empty() {
+            pc.widget_color.as_str()
+        } else {
+            pc.panel_color.as_str()
+        }
+    } else {
+        wobj.and_then(|o| o.get("bg_color"))
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+    };
+    let bg_image_path: &str = if panel_ctx.is_some() {
+        pa.and_then(|m| m.get("bg_image"))
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+    } else {
+        wobj.and_then(|o| o.get("bg_image"))
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+    };
     let bg_image_dim = wobj
         .and_then(|o| o.get("bg_image_dim"))
         .and_then(|v| v.as_f64())
@@ -1186,7 +1312,8 @@ pub fn draw_widget_card(
         dpi,
     );
 
-    let is_standalone = opacity_override.is_none();
+    let is_standalone = panel_ctx.is_none();
+    let in_panel = panel_ctx.is_some();
     let minimized = is_standalone
         && wobj
             .and_then(|o| o.get("minimized"))
@@ -1269,12 +1396,23 @@ pub fn draw_widget_card(
         "battery" => draw_battery_widget(ctx, gfx, brush, stroke, wobj, inner, dpi, font_scale),
         "system_monitor" => {
             runtime.refresh_stats_if_needed(1200);
-            draw_system_monitor_widget(ctx, gfx, brush, runtime.stats, inner, dpi, font_scale);
+            draw_system_monitor_widget(
+                ctx,
+                gfx,
+                brush,
+                runtime.stats,
+                inner,
+                dpi,
+                font_scale,
+                in_panel,
+            );
         }
         "world_clock" => {
             draw_world_clock_widget(ctx, gfx, brush, wobj, inner, dpi, font_scale, item_spacing)
         }
-        "stopwatch" => draw_stopwatch_widget(ctx, gfx, brush, runtime, inner, dpi, font_scale),
+        "stopwatch" => {
+            draw_stopwatch_widget(ctx, gfx, brush, stroke, runtime, inner, dpi, font_scale)
+        }
         "weather" => draw_weather_widget(
             ctx, gfx, brush, stroke, wobj, runtime, inner, dpi, font_scale,
         ),
@@ -1293,8 +1431,37 @@ pub fn draw_widget_card(
         "notes" => draw_notes_widget(ctx, gfx, brush, wobj, runtime, inner, dpi, font_scale),
         "quick_access" => draw_quick_access_widget(ctx, gfx, brush, wobj, runtime, inner, dpi, log),
         "pwa_apps" => draw_pwa_widget(ctx, gfx, brush, wobj, runtime, inner, dpi, log),
-        "desktop_minidock" => draw_minidock_widget(ctx, gfx, brush, stroke, runtime, inner, dpi),
+        "desktop_minidock" => {
+            draw_minidock_widget(ctx, gfx, brush, stroke, runtime, inner, dpi, item_spacing)
+        }
         _ => {}
+    }
+
+    if in_panel && PANEL_GEAR_WIDGETS.contains(&id) {
+        let gr = panel_gear_rect(rect, dpi);
+        set_rgba(brush, 148, 163, 184, 30);
+        unsafe {
+            ctx.FillRoundedRectangle(
+                &D2D1_ROUNDED_RECT {
+                    rect: gr,
+                    radiusX: 6.0 * dpi,
+                    radiusY: 6.0 * dpi,
+                },
+                brush,
+            );
+        }
+        draw_text(
+            ctx,
+            gfx,
+            brush,
+            "⚙",
+            11.0 * dpi,
+            false,
+            1,
+            false,
+            gr,
+            (226, 232, 240, 235),
+        );
     }
 
     if is_standalone {
@@ -2691,6 +2858,7 @@ fn draw_battery_widget(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn draw_system_monitor_widget(
     ctx: &ID2D1DeviceContext,
     gfx: &GfxContext,
@@ -2699,12 +2867,19 @@ fn draw_system_monitor_widget(
     inner: D2D_RECT_F,
     dpi: f32,
     font_scale: f32,
+    reserve_gear: bool,
 ) {
+    let title_reserve = if reserve_gear { 32.0 * dpi } else { 22.0 * dpi };
+    let title = if reserve_gear && (inner.right - inner.left - title_reserve) < 175.0 * dpi {
+        "RENDIMIENTO"
+    } else {
+        "MONITOR DEL SISTEMA"
+    };
     draw_text(
         ctx,
         gfx,
         brush,
-        "MONITOR DEL SISTEMA",
+        title,
         10.0 * dpi * font_scale.min(1.25),
         true,
         0,
@@ -2712,7 +2887,7 @@ fn draw_system_monitor_widget(
         D2D_RECT_F {
             left: inner.left,
             top: inner.top,
-            right: inner.right - 22.0 * dpi,
+            right: (inner.right - title_reserve).max(inner.left + 40.0 * dpi),
             bottom: inner.top + 18.0 * dpi,
         },
         (148, 163, 184, 220),
@@ -2955,67 +3130,399 @@ fn draw_world_clock_widget(
     }
 }
 
-fn stopwatch_button_rects(inner: D2D_RECT_F, dpi: f32) -> (D2D_RECT_F, D2D_RECT_F, D2D_RECT_F) {
-    let gap = 8.0 * dpi;
-    let bw = ((inner.right - inner.left) - gap * 2.0) / 3.0;
-    let top = inner.bottom - 52.0 * dpi;
-    let bot = inner.bottom - 22.0 * dpi;
-    (
-        D2D_RECT_F {
-            left: inner.left,
-            top,
-            right: inner.left + bw,
-            bottom: bot,
-        },
-        D2D_RECT_F {
-            left: inner.left + bw + gap,
-            top,
-            right: inner.left + bw * 2.0 + gap,
-            bottom: bot,
-        },
-        D2D_RECT_F {
-            left: inner.left + bw * 2.0 + gap * 2.0,
-            top,
-            right: inner.right,
-            bottom: bot,
-        },
-    )
+const SW_TAB_STOPWATCH_RGB: (u8, u8, u8) = (87, 225, 179);
+const SW_TAB_ALARM_RGB: (u8, u8, u8) = (193, 165, 255);
+const SW_TAB_COUNTDOWN_RGB: (u8, u8, u8) = (106, 210, 255);
+const SW_ALARMS_PER_PAGE: usize = 4;
+
+#[derive(Clone, Debug)]
+enum StopwatchZone {
+    Tab(StopwatchView),
+    Gear,
+    Toggle,
+    Lap,
+    Reset,
+    AddAlarm,
+    PrevPage,
+    NextPage,
+    Edit(String),
+    Switch(String),
+    Delete(String),
+    Snooze(String),
+    Dismiss(String),
+    StartCountdown,
+    PauseCountdown,
+    DismissCountdown,
+    EditCountdown,
 }
 
+fn stopwatch_accent(view: StopwatchView) -> (u8, u8, u8) {
+    match view {
+        StopwatchView::Stopwatch => SW_TAB_STOPWATCH_RGB,
+        StopwatchView::Alarm => SW_TAB_ALARM_RGB,
+        StopwatchView::Countdown => SW_TAB_COUNTDOWN_RGB,
+    }
+}
+
+fn stopwatch_tab_rects(
+    inner: D2D_RECT_F,
+    dpi: f32,
+) -> (
+    D2D_RECT_F,
+    D2D_RECT_F,
+    [(StopwatchView, &'static str, D2D_RECT_F); 3],
+) {
+    let gear_s = 23.0 * dpi;
+    let gear_r = D2D_RECT_F {
+        left: inner.right - gear_s,
+        top: inner.top,
+        right: inner.right,
+        bottom: inner.top + gear_s,
+    };
+    let bar = D2D_RECT_F {
+        left: inner.left,
+        top: inner.top,
+        right: (gear_r.left - 6.0 * dpi).max(inner.left + 120.0 * dpi),
+        bottom: inner.top + 24.0 * dpi,
+    };
+    let inset = 2.0 * dpi;
+    let space = (bar.right - bar.left - inset * 2.0).max(90.0 * dpi);
+    // Proportional widths for Cronómetro / Alarma / Temporizador
+    let weights = [0.35f32, 0.27f32, 0.38f32];
+    let mut x = bar.left + inset;
+    let defs = [
+        (StopwatchView::Stopwatch, "Cronómetro"),
+        (StopwatchView::Alarm, "Alarma"),
+        (StopwatchView::Countdown, "Temporizador"),
+    ];
+    let mut out = [
+        (StopwatchView::Stopwatch, "Cronómetro", bar),
+        (StopwatchView::Alarm, "Alarma", bar),
+        (StopwatchView::Countdown, "Temporizador", bar),
+    ];
+    for i in 0..3 {
+        let w = space * weights[i];
+        out[i] = (
+            defs[i].0,
+            defs[i].1,
+            D2D_RECT_F {
+                left: x,
+                top: bar.top + inset,
+                right: x + w,
+                bottom: bar.bottom - inset,
+            },
+        );
+        x += w;
+    }
+    (bar, gear_r, out)
+}
+
+fn stopwatch_button_rects_n(
+    inner: D2D_RECT_F,
+    dpi: f32,
+    count: usize,
+    top_y: f32,
+) -> Vec<D2D_RECT_F> {
+    if count == 0 {
+        return Vec::new();
+    }
+    let gap = 7.0 * dpi;
+    let avail = (inner.right - inner.left - gap * ((count - 1) as f32)).max(60.0 * dpi);
+    let bw = avail / (count as f32);
+    let bh = 32.0 * dpi;
+    (0..count)
+        .map(|i| {
+            let lx = inner.left + (i as f32) * (bw + gap);
+            D2D_RECT_F {
+                left: lx,
+                top: top_y,
+                right: lx + bw,
+                bottom: top_y + bh,
+            }
+        })
+        .collect()
+}
+
+fn stopwatch_hit_zones(
+    runtime: &SharedWidgetRuntime,
+    inner: D2D_RECT_F,
+    dpi: f32,
+) -> Vec<(D2D_RECT_F, StopwatchZone)> {
+    let mut zones = Vec::new();
+    let (_, gear_r, tabs) = stopwatch_tab_rects(inner, dpi);
+    zones.push((gear_r, StopwatchZone::Gear));
+    for (v, _, r) in tabs {
+        zones.push((r, StopwatchZone::Tab(v)));
+    }
+
+    match runtime.sw_view {
+        StopwatchView::Stopwatch => {
+            let has_laps = !runtime.sw_laps.is_empty();
+            let top = if has_laps {
+                inner.top + 96.0 * dpi
+            } else {
+                (inner.bottom - 36.0 * dpi).max(inner.top + 76.0 * dpi)
+            };
+            let btns = stopwatch_button_rects_n(inner, dpi, 3, top);
+            zones.push((btns[0], StopwatchZone::Toggle));
+            zones.push((btns[1], StopwatchZone::Lap));
+            zones.push((btns[2], StopwatchZone::Reset));
+        }
+        StopwatchView::Alarm => {
+            let keys = runtime.alerts.alarm_keys();
+            if keys.is_empty() {
+                let top = (inner.bottom - 36.0 * dpi).max(inner.top + 76.0 * dpi);
+                let btns = stopwatch_button_rects_n(inner, dpi, 1, top);
+                zones.push((btns[0], StopwatchZone::AddAlarm));
+                return zones;
+            }
+            let pages = keys.len().div_ceil(SW_ALARMS_PER_PAGE);
+            let page = runtime.sw_alarm_page.min(pages.saturating_sub(1));
+            let bar_top = inner.top + 32.0 * dpi;
+            let bar_bot = inner.top + 56.0 * dpi;
+            let mut add_right = inner.right;
+            if pages > 1 {
+                let step = 24.0 * dpi;
+                zones.push((
+                    D2D_RECT_F {
+                        left: inner.right - step,
+                        top: bar_top,
+                        right: inner.right,
+                        bottom: bar_bot,
+                    },
+                    StopwatchZone::NextPage,
+                ));
+                let prev_l = inner.right - 84.0 * dpi;
+                zones.push((
+                    D2D_RECT_F {
+                        left: prev_l,
+                        top: bar_top,
+                        right: prev_l + step,
+                        bottom: bar_bot,
+                    },
+                    StopwatchZone::PrevPage,
+                ));
+                add_right = prev_l - 6.0 * dpi;
+            }
+            zones.push((
+                D2D_RECT_F {
+                    left: inner.left,
+                    top: bar_top,
+                    right: add_right,
+                    bottom: bar_bot,
+                },
+                StopwatchZone::AddAlarm,
+            ));
+
+            let list_top = bar_bot + 6.0 * dpi;
+            let visible = keys.len().min(SW_ALARMS_PER_PAGE);
+            let row_h = ((inner.bottom - list_top).max(52.0 * dpi)) / (visible as f32);
+            let slice =
+                &keys[page * SW_ALARMS_PER_PAGE..((page + 1) * SW_ALARMS_PER_PAGE).min(keys.len())];
+            for (i, key) in slice.iter().enumerate() {
+                let ry1 = list_top + (i as f32) * row_h;
+                let ry2 = (ry1 + row_h - 4.0 * dpi).max(ry1 + 36.0 * dpi);
+                let cy = (ry1 + ry2) * 0.5;
+                let item = runtime.alerts.items.get(key);
+                let ringing = item.is_some_and(|it| it.finished.is_some());
+                let trash_s = if ringing { 22.0 * dpi } else { 26.0 * dpi };
+                let trash_y = if ringing {
+                    ((ry1 + cy) * 0.5) - trash_s * 0.5
+                } else {
+                    cy - trash_s * 0.5
+                };
+                let trash_r = D2D_RECT_F {
+                    left: inner.right - 8.0 * dpi - trash_s,
+                    top: trash_y,
+                    right: inner.right - 8.0 * dpi,
+                    bottom: trash_y + trash_s,
+                };
+                let ctrl_end = trash_r.left - 8.0 * dpi;
+                if ringing {
+                    let mid = (inner.left + inner.right) * 0.5;
+                    zones.push((
+                        D2D_RECT_F {
+                            left: inner.left,
+                            top: ry1,
+                            right: ctrl_end,
+                            bottom: cy - 1.0,
+                        },
+                        StopwatchZone::Edit(key.clone()),
+                    ));
+                    zones.push((
+                        D2D_RECT_F {
+                            left: inner.left + 8.0 * dpi,
+                            top: cy + 1.0,
+                            right: mid - 3.0 * dpi,
+                            bottom: ry2 - 4.0 * dpi,
+                        },
+                        StopwatchZone::Snooze(key.clone()),
+                    ));
+                    zones.push((
+                        D2D_RECT_F {
+                            left: mid + 3.0 * dpi,
+                            top: cy + 1.0,
+                            right: inner.right - 8.0 * dpi,
+                            bottom: ry2 - 4.0 * dpi,
+                        },
+                        StopwatchZone::Dismiss(key.clone()),
+                    ));
+                } else {
+                    let sw_l = ctrl_end - 34.0 * dpi;
+                    zones.push((
+                        D2D_RECT_F {
+                            left: inner.left,
+                            top: ry1,
+                            right: sw_l - 4.0 * dpi,
+                            bottom: ry2,
+                        },
+                        StopwatchZone::Edit(key.clone()),
+                    ));
+                    zones.push((
+                        D2D_RECT_F {
+                            left: sw_l - 4.0 * dpi,
+                            top: ry1,
+                            right: ctrl_end + 3.0 * dpi,
+                            bottom: ry2,
+                        },
+                        StopwatchZone::Switch(key.clone()),
+                    ));
+                }
+                zones.push((trash_r, StopwatchZone::Delete(key.clone())));
+            }
+        }
+        StopwatchView::Countdown => {
+            let top = (inner.bottom - 36.0 * dpi).max(inner.top + 76.0 * dpi);
+            let item = runtime.alerts.items.get("countdown");
+            if item.is_some_and(|it| it.finished.is_some()) {
+                let btns = stopwatch_button_rects_n(inner, dpi, 2, top);
+                zones.push((btns[0], StopwatchZone::StartCountdown));
+                zones.push((btns[1], StopwatchZone::DismissCountdown));
+            } else if item.is_some_and(|it| it.at.is_some() || it.remaining.is_some()) {
+                let btns = stopwatch_button_rects_n(inner, dpi, 3, top);
+                zones.push((btns[0], StopwatchZone::PauseCountdown));
+                zones.push((btns[1], StopwatchZone::EditCountdown));
+                zones.push((btns[2], StopwatchZone::DismissCountdown));
+            } else {
+                let btns = stopwatch_button_rects_n(inner, dpi, 2, top);
+                zones.push((btns[0], StopwatchZone::StartCountdown));
+                zones.push((btns[1], StopwatchZone::EditCountdown));
+            }
+        }
+    }
+    zones
+}
+
+#[allow(clippy::too_many_arguments)]
 fn draw_stopwatch_widget(
     ctx: &ID2D1DeviceContext,
     gfx: &GfxContext,
     brush: &ID2D1SolidColorBrush,
+    stroke: &ID2D1StrokeStyle,
     runtime: &SharedWidgetRuntime,
     inner: D2D_RECT_F,
     dpi: f32,
     font_scale: f32,
 ) {
-    draw_text(
-        ctx,
-        gfx,
-        brush,
-        "Cronómetro",
-        13.0 * dpi,
-        true,
-        0,
-        false,
-        D2D_RECT_F {
-            left: inner.left,
-            top: inner.top,
-            right: inner.right - 28.0 * dpi,
-            bottom: inner.top + 22.0 * dpi,
-        },
-        (248, 250, 252, 245),
-    );
-    let btn_s = 22.0 * dpi;
-    let gear_r = D2D_RECT_F {
-        left: inner.right - btn_s,
-        top: inner.top,
-        right: inner.right,
-        bottom: inner.top + btn_s,
-    };
-    set_rgba(brush, 255, 255, 255, 20);
+    let accent = stopwatch_accent(runtime.sw_view);
+    let (bar_r, gear_r, tabs) = stopwatch_tab_rects(inner, dpi);
+
+    // Tab bar container
+    set_rgba(brush, 110, 132, 162, 34);
+    unsafe {
+        ctx.FillRoundedRectangle(
+            &D2D1_ROUNDED_RECT {
+                rect: bar_r,
+                radiusX: 8.0 * dpi,
+                radiusY: 8.0 * dpi,
+            },
+            brush,
+        );
+    }
+    set_rgba(brush, 180, 197, 219, 34);
+    unsafe {
+        ctx.DrawRoundedRectangle(
+            &D2D1_ROUNDED_RECT {
+                rect: bar_r,
+                radiusX: 8.0 * dpi,
+                radiusY: 8.0 * dpi,
+            },
+            brush,
+            1.0,
+            Some(stroke),
+        );
+    }
+
+    for (view, lbl, tr) in tabs {
+        let active = runtime.sw_view == view;
+        let va = stopwatch_accent(view);
+        if active {
+            set_rgba(brush, va.0, va.1, va.2, 48);
+            unsafe {
+                ctx.FillRoundedRectangle(
+                    &D2D1_ROUNDED_RECT {
+                        rect: tr,
+                        radiusX: 6.0 * dpi,
+                        radiusY: 6.0 * dpi,
+                    },
+                    brush,
+                );
+            }
+            set_rgba(brush, va.0, va.1, va.2, 110);
+            unsafe {
+                ctx.DrawRoundedRectangle(
+                    &D2D1_ROUNDED_RECT {
+                        rect: tr,
+                        radiusX: 6.0 * dpi,
+                        radiusY: 6.0 * dpi,
+                    },
+                    brush,
+                    1.0,
+                    Some(stroke),
+                );
+            }
+        }
+        draw_text(
+            ctx,
+            gfx,
+            brush,
+            lbl,
+            9.2 * dpi,
+            true,
+            1,
+            false,
+            tr,
+            if active {
+                (va.0, va.1, va.2, 255)
+            } else {
+                (201, 212, 228, 225)
+            },
+        );
+        let pending = match view {
+            StopwatchView::Stopwatch => runtime.sw_running,
+            StopwatchView::Alarm => runtime.alerts.has_pending_alarms(),
+            StopwatchView::Countdown => runtime.alerts.has_pending_countdown(),
+        };
+        if pending && !active {
+            set_rgba(brush, va.0, va.1, va.2, 255);
+            unsafe {
+                ctx.FillEllipse(
+                    &D2D1_ELLIPSE {
+                        point: Vector2 {
+                            x: (tr.left + tr.right) * 0.5,
+                            y: tr.bottom - 2.0 * dpi,
+                        },
+                        radiusX: (1.8 * dpi).max(1.5),
+                        radiusY: (1.8 * dpi).max(1.5),
+                    },
+                    brush,
+                );
+            }
+        }
+    }
+
+    // Gear button
+    set_rgba(brush, 148, 163, 184, 28);
     unsafe {
         ctx.FillRoundedRectangle(
             &D2D1_ROUNDED_RECT {
@@ -3036,100 +3543,610 @@ fn draw_stopwatch_widget(
         1,
         false,
         gear_r,
-        (226, 232, 240, 215),
+        (226, 232, 240, 235),
     );
 
-    let disp = format_stopwatch_hms_cs(runtime.current_stopwatch_ms());
-    draw_text_styled(
-        ctx,
-        gfx,
-        brush,
-        "Consolas",
-        &disp,
-        26.0 * dpi * font_scale.clamp(0.8, 1.3),
-        true,
-        false,
-        1,
-        false,
-        D2D_RECT_F {
-            left: inner.left,
-            top: inner.top + 28.0 * dpi,
-            right: inner.right,
-            bottom: inner.top + 74.0 * dpi,
-        },
-        (248, 250, 252, 252),
-    );
-
-    let (b1, b2, b3) = stopwatch_button_rects(inner, dpi);
-    let btns = [
-        (
-            b1,
-            if runtime.sw_running {
-                "Pausar"
-            } else {
-                "Iniciar"
-            },
-            if runtime.sw_running {
-                (245, 158, 11, 225)
-            } else {
-                (16, 185, 129, 225)
-            },
-        ),
-        (b2, "Vuelta", (255, 255, 255, 24)),
-        (b3, "Reiniciar", (255, 255, 255, 24)),
-    ];
-    for (r, lbl, rgba) in btns {
-        set_rgba(brush, rgba.0, rgba.1, rgba.2, rgba.3);
+    let draw_sw_btn = |r: D2D_RECT_F, lbl: &str, primary: bool, disabled: bool| {
+        if primary {
+            set_rgba(brush, accent.0, accent.1, accent.2, 226);
+        } else {
+            set_rgba(brush, 144, 165, 197, 30);
+        }
         unsafe {
             ctx.FillRoundedRectangle(
                 &D2D1_ROUNDED_RECT {
                     rect: r,
-                    radiusX: 8.0 * dpi,
-                    radiusY: 8.0 * dpi,
+                    radiusX: 9.0 * dpi,
+                    radiusY: 9.0 * dpi,
                 },
                 brush,
             );
         }
-        draw_text(
-            ctx,
-            gfx,
-            brush,
-            lbl,
-            11.0 * dpi,
-            true,
-            1,
-            false,
-            r,
-            (255, 255, 255, 245),
-        );
-    }
-
-    let footer_txt = if let Some(last_lap) = runtime.sw_laps.last() {
-        format!(
-            "Vuelta {} · {}",
-            runtime.sw_laps.len(),
-            format_stopwatch_hms_cs(*last_lap)
-        )
-    } else {
-        "Sin vueltas registradas".to_string()
+        let fg = if primary {
+            (10, 24, 34, 255)
+        } else if disabled {
+            (139, 152, 173, 180)
+        } else {
+            (228, 236, 247, 255)
+        };
+        draw_text(ctx, gfx, brush, lbl, 10.5 * dpi, true, 1, false, r, fg);
     };
-    draw_text(
-        ctx,
-        gfx,
-        brush,
-        &footer_txt,
-        9.6 * dpi,
-        false,
-        1,
-        false,
-        D2D_RECT_F {
-            left: inner.left,
-            top: b1.bottom + 4.0 * dpi,
-            right: inner.right,
-            bottom: inner.bottom,
-        },
-        (148, 163, 184, 195),
-    );
+
+    match runtime.sw_view {
+        StopwatchView::Stopwatch => {
+            let has_laps = !runtime.sw_laps.is_empty();
+            let top = if has_laps {
+                inner.top + 96.0 * dpi
+            } else {
+                (inner.bottom - 36.0 * dpi).max(inner.top + 76.0 * dpi)
+            };
+            let disp = format_stopwatch_hms_cs(runtime.current_stopwatch_ms());
+            draw_text_styled(
+                ctx,
+                gfx,
+                brush,
+                "Consolas",
+                &disp,
+                (28.0 * dpi * font_scale.clamp(0.8, 1.25)).min(36.0 * dpi),
+                true,
+                false,
+                1,
+                false,
+                D2D_RECT_F {
+                    left: inner.left,
+                    top: bar_r.bottom + 8.0 * dpi,
+                    right: inner.right,
+                    bottom: top - 6.0 * dpi,
+                },
+                (246, 249, 255, 255),
+            );
+            let toggle_lbl = if runtime.sw_running {
+                "Pausar"
+            } else if runtime.sw_acc_ms > 0 {
+                "Reanudar"
+            } else {
+                "Iniciar"
+            };
+            let btns = stopwatch_button_rects_n(inner, dpi, 3, top);
+            draw_sw_btn(btns[0], toggle_lbl, true, false);
+            draw_sw_btn(
+                btns[1],
+                "Vuelta",
+                false,
+                !runtime.sw_running || runtime.sw_laps.len() >= 100,
+            );
+            draw_sw_btn(btns[2], "Reiniciar", false, false);
+
+            if has_laps {
+                let mut ly = top + 38.0 * dpi;
+                let row_h = 21.0 * dpi;
+                let start = runtime
+                    .sw_laps
+                    .len()
+                    .saturating_sub(1 + runtime.sw_lap_scroll);
+                for idx in (0..=start).rev() {
+                    if ly + 10.0 * dpi > inner.bottom {
+                        break;
+                    }
+                    let cur = runtime.sw_laps[idx];
+                    let prev = if idx > 0 { runtime.sw_laps[idx - 1] } else { 0 };
+                    let delta = cur.saturating_sub(prev);
+                    let lr = D2D_RECT_F {
+                        left: inner.left,
+                        top: ly,
+                        right: inner.right,
+                        bottom: ly + row_h,
+                    };
+                    draw_text(
+                        ctx,
+                        gfx,
+                        brush,
+                        &format!("Vuelta {:02}", idx + 1),
+                        9.6 * dpi,
+                        false,
+                        0,
+                        false,
+                        lr,
+                        (169, 184, 207, 235),
+                    );
+                    draw_text(
+                        ctx,
+                        gfx,
+                        brush,
+                        &format!("+{}", format_stopwatch_hms_cs(delta)),
+                        9.6 * dpi,
+                        false,
+                        2,
+                        false,
+                        lr,
+                        (226, 232, 240, 245),
+                    );
+                    ly += row_h;
+                }
+            }
+        }
+        StopwatchView::Alarm => {
+            let keys = runtime.alerts.alarm_keys();
+            if keys.is_empty() {
+                let top = (inner.bottom - 36.0 * dpi).max(inner.top + 76.0 * dpi);
+                draw_text(
+                    ctx,
+                    gfx,
+                    brush,
+                    "⏰",
+                    24.0 * dpi,
+                    false,
+                    1,
+                    false,
+                    D2D_RECT_F {
+                        left: inner.left,
+                        top: bar_r.bottom + 8.0 * dpi,
+                        right: inner.right,
+                        bottom: top - 28.0 * dpi,
+                    },
+                    (accent.0, accent.1, accent.2, 245),
+                );
+                draw_text(
+                    ctx,
+                    gfx,
+                    brush,
+                    "Sin alarmas",
+                    10.5 * dpi,
+                    false,
+                    1,
+                    false,
+                    D2D_RECT_F {
+                        left: inner.left,
+                        top: top - 28.0 * dpi,
+                        right: inner.right,
+                        bottom: top - 6.0 * dpi,
+                    },
+                    (184, 198, 218, 235),
+                );
+                let btns = stopwatch_button_rects_n(inner, dpi, 1, top);
+                draw_sw_btn(btns[0], "+ Nueva alarma", true, false);
+                return;
+            }
+            let pages = keys.len().div_ceil(SW_ALARMS_PER_PAGE);
+            let page = runtime.sw_alarm_page.min(pages.saturating_sub(1));
+            let bar_top = inner.top + 32.0 * dpi;
+            let bar_bot = inner.top + 56.0 * dpi;
+            let mut add_right = inner.right;
+            if pages > 1 {
+                let step = 24.0 * dpi;
+                let next_r = D2D_RECT_F {
+                    left: inner.right - step,
+                    top: bar_top,
+                    right: inner.right,
+                    bottom: bar_bot,
+                };
+                let prev_l = inner.right - 84.0 * dpi;
+                let prev_r = D2D_RECT_F {
+                    left: prev_l,
+                    top: bar_top,
+                    right: prev_l + step,
+                    bottom: bar_bot,
+                };
+                for (br, lbl) in [(prev_r, "‹"), (next_r, "›")] {
+                    set_rgba(brush, 148, 163, 184, 28);
+                    unsafe {
+                        ctx.FillRoundedRectangle(
+                            &D2D1_ROUNDED_RECT {
+                                rect: br,
+                                radiusX: 6.0 * dpi,
+                                radiusY: 6.0 * dpi,
+                            },
+                            brush,
+                        );
+                    }
+                    draw_text(
+                        ctx,
+                        gfx,
+                        brush,
+                        lbl,
+                        12.0 * dpi,
+                        true,
+                        1,
+                        false,
+                        br,
+                        (241, 245, 249, 250),
+                    );
+                }
+                draw_text(
+                    ctx,
+                    gfx,
+                    brush,
+                    &format!("{}/{}", page + 1, pages),
+                    9.4 * dpi,
+                    true,
+                    1,
+                    false,
+                    D2D_RECT_F {
+                        left: prev_r.right,
+                        top: bar_top,
+                        right: next_r.left,
+                        bottom: bar_bot,
+                    },
+                    (accent.0, accent.1, accent.2, 255),
+                );
+                add_right = prev_l - 6.0 * dpi;
+            }
+            let add_r = D2D_RECT_F {
+                left: inner.left,
+                top: bar_top,
+                right: add_right,
+                bottom: bar_bot,
+            };
+            set_rgba(brush, 148, 163, 184, 28);
+            unsafe {
+                ctx.FillRoundedRectangle(
+                    &D2D1_ROUNDED_RECT {
+                        rect: add_r,
+                        radiusX: 7.0 * dpi,
+                        radiusY: 7.0 * dpi,
+                    },
+                    brush,
+                );
+            }
+            let add_lbl = if add_right - inner.left > 104.0 * dpi {
+                "+ Nueva alarma"
+            } else {
+                "+"
+            };
+            draw_text(
+                ctx,
+                gfx,
+                brush,
+                add_lbl,
+                9.8 * dpi,
+                true,
+                1,
+                false,
+                add_r,
+                (241, 245, 249, 250),
+            );
+
+            let list_top = bar_bot + 6.0 * dpi;
+            let visible = keys.len().min(SW_ALARMS_PER_PAGE);
+            let row_h = ((inner.bottom - list_top).max(52.0 * dpi)) / (visible as f32);
+            let slice =
+                &keys[page * SW_ALARMS_PER_PAGE..((page + 1) * SW_ALARMS_PER_PAGE).min(keys.len())];
+            for (i, key) in slice.iter().enumerate() {
+                let Some(item) = runtime.alerts.items.get(key) else {
+                    continue;
+                };
+                let ry1 = list_top + (i as f32) * row_h;
+                let ry2 = (ry1 + row_h - 4.0 * dpi).max(ry1 + 36.0 * dpi);
+                let cy = (ry1 + ry2) * 0.5;
+                let ringing = item.finished.is_some();
+                let on = item.at.is_some() || ringing;
+                set_rgba(
+                    brush,
+                    accent.0,
+                    accent.1,
+                    accent.2,
+                    if on { 26 } else { 12 },
+                );
+                unsafe {
+                    ctx.FillRoundedRectangle(
+                        &D2D1_ROUNDED_RECT {
+                            rect: D2D_RECT_F {
+                                left: inner.left,
+                                top: ry1,
+                                right: inner.right,
+                                bottom: ry2,
+                            },
+                            radiusX: 10.0 * dpi,
+                            radiusY: 10.0 * dpi,
+                        },
+                        brush,
+                    );
+                }
+
+                let trash_s = if ringing { 22.0 * dpi } else { 26.0 * dpi };
+                let trash_y = if ringing {
+                    ((ry1 + cy) * 0.5) - trash_s * 0.5
+                } else {
+                    cy - trash_s * 0.5
+                };
+                let trash_r = D2D_RECT_F {
+                    left: inner.right - 8.0 * dpi - trash_s,
+                    top: trash_y,
+                    right: inner.right - 8.0 * dpi,
+                    bottom: trash_y + trash_s,
+                };
+                set_rgba(brush, 251, 113, 133, 30);
+                unsafe {
+                    ctx.FillRoundedRectangle(
+                        &D2D1_ROUNDED_RECT {
+                            rect: trash_r,
+                            radiusX: 6.0 * dpi,
+                            radiusY: 6.0 * dpi,
+                        },
+                        brush,
+                    );
+                }
+                draw_text(
+                    ctx,
+                    gfx,
+                    brush,
+                    "🗑",
+                    10.5 * dpi,
+                    false,
+                    1,
+                    false,
+                    trash_r,
+                    (255, 146, 157, 245),
+                );
+
+                let (time_txt, cap_txt) = if let Some(fin) = item.finished {
+                    (format_time_hms(fin), "Alarma cumplida".to_string())
+                } else if item.snoozed {
+                    (
+                        format_time_hms(item.at.unwrap_or(0.0)),
+                        format!("Aplazada · {}", hms(f64::from(item.seconds))),
+                    )
+                } else {
+                    let mut c = repeat_text(&item.days);
+                    if item.at.is_none() {
+                        c = format!("Desactivada · {c}");
+                    } else if item.days.is_empty() {
+                        if let Some(at) = item.at {
+                            c = format!("{c} · {}", format_day_month(at));
+                        }
+                    }
+                    (hms(f64::from(item.seconds)), c)
+                };
+                let ctrl_end = trash_r.left - 8.0 * dpi;
+                let text_end = if ringing {
+                    ctrl_end
+                } else {
+                    ctrl_end - 40.0 * dpi
+                };
+                let tx = inner.left + 8.0 * dpi;
+                draw_text(
+                    ctx,
+                    gfx,
+                    brush,
+                    &time_txt,
+                    13.5 * dpi,
+                    true,
+                    0,
+                    false,
+                    D2D_RECT_F {
+                        left: tx,
+                        top: ry1 + 2.0 * dpi,
+                        right: (tx + 76.0 * dpi).min(text_end),
+                        bottom: if ringing { cy } else { cy + 2.0 * dpi },
+                    },
+                    if on {
+                        (accent.0, accent.1, accent.2, 255)
+                    } else {
+                        (150, 164, 186, 220)
+                    },
+                );
+                let alarm_name = if item.name.trim().is_empty() {
+                    "Alarma"
+                } else {
+                    item.name.trim()
+                };
+                draw_text(
+                    ctx,
+                    gfx,
+                    brush,
+                    alarm_name,
+                    10.2 * dpi,
+                    true,
+                    0,
+                    false,
+                    D2D_RECT_F {
+                        left: tx + 78.0 * dpi,
+                        top: ry1 + 2.0 * dpi,
+                        right: text_end.max(tx + 84.0 * dpi),
+                        bottom: if ringing { cy } else { cy + 2.0 * dpi },
+                    },
+                    if on {
+                        (238, 242, 255, 250)
+                    } else {
+                        (172, 188, 209, 210)
+                    },
+                );
+                if !ringing {
+                    draw_text(
+                        ctx,
+                        gfx,
+                        brush,
+                        &cap_txt,
+                        9.2 * dpi,
+                        false,
+                        0,
+                        false,
+                        D2D_RECT_F {
+                            left: tx,
+                            top: cy - 1.0 * dpi,
+                            right: text_end.max(tx + 40.0 * dpi),
+                            bottom: ry2 - 2.0 * dpi,
+                        },
+                        (172, 188, 209, 215),
+                    );
+                    let sw_r = D2D_RECT_F {
+                        left: ctrl_end - 32.0 * dpi,
+                        top: cy - 8.5 * dpi,
+                        right: ctrl_end,
+                        bottom: cy + 8.5 * dpi,
+                    };
+                    let sr = 8.5 * dpi;
+                    if on {
+                        set_rgba(brush, accent.0, accent.1, accent.2, 250);
+                    } else {
+                        set_rgba(brush, 140, 156, 184, 120);
+                    }
+                    unsafe {
+                        ctx.FillRoundedRectangle(
+                            &D2D1_ROUNDED_RECT {
+                                rect: sw_r,
+                                radiusX: sr,
+                                radiusY: sr,
+                            },
+                            brush,
+                        );
+                    }
+                    let kx = if on { sw_r.right - sr } else { sw_r.left + sr };
+                    if on {
+                        set_rgba(brush, 29, 22, 46, 255);
+                    } else {
+                        set_rgba(brush, 230, 236, 246, 255);
+                    }
+                    unsafe {
+                        ctx.FillEllipse(
+                            &D2D1_ELLIPSE {
+                                point: Vector2 { x: kx, y: cy },
+                                radiusX: (sr - 2.5 * dpi).max(2.0),
+                                radiusY: (sr - 2.5 * dpi).max(2.0),
+                            },
+                            brush,
+                        );
+                    }
+                } else {
+                    let mid = (inner.left + inner.right) * 0.5;
+                    let b_snz = D2D_RECT_F {
+                        left: inner.left + 8.0 * dpi,
+                        top: cy + 1.0,
+                        right: mid - 3.0 * dpi,
+                        bottom: ry2 - 4.0 * dpi,
+                    };
+                    let b_dis = D2D_RECT_F {
+                        left: mid + 3.0 * dpi,
+                        top: cy + 1.0,
+                        right: inner.right - 8.0 * dpi,
+                        bottom: ry2 - 4.0 * dpi,
+                    };
+                    draw_sw_btn(b_snz, &format!("Aplazar {} min", item.snooze), true, false);
+                    draw_sw_btn(b_dis, "Descartar", false, false);
+                }
+            }
+        }
+        StopwatchView::Countdown => {
+            let top = (inner.bottom - 36.0 * dpi).max(inner.top + 76.0 * dpi);
+            let item = runtime.alerts.items.get("countdown");
+            let finished = item.is_some_and(|it| it.finished.is_some());
+            let active = item.is_some_and(|it| it.at.is_some() || it.remaining.is_some());
+            let paused = item.is_some_and(|it| it.remaining.is_some());
+            let display_val = if finished {
+                "00:00:00".to_string()
+            } else if active {
+                hms(runtime.alerts.remaining("countdown"))
+            } else {
+                hms(f64::from(item.map(|it| it.seconds).unwrap_or(300)))
+            };
+            let caption = if finished {
+                "Tiempo cumplido"
+            } else if paused {
+                "En pausa"
+            } else {
+                ""
+            };
+            draw_text_styled(
+                ctx,
+                gfx,
+                brush,
+                "Consolas",
+                &display_val,
+                (30.0 * dpi * font_scale.clamp(0.8, 1.25)).min(38.0 * dpi),
+                true,
+                false,
+                1,
+                false,
+                D2D_RECT_F {
+                    left: inner.left,
+                    top: bar_r.bottom + 8.0 * dpi,
+                    right: inner.right,
+                    bottom: top - (if caption.is_empty() { 14.0 } else { 24.0 }) * dpi,
+                },
+                (246, 249, 255, 255),
+            );
+            if !caption.is_empty() {
+                draw_text(
+                    ctx,
+                    gfx,
+                    brush,
+                    caption,
+                    10.0 * dpi,
+                    false,
+                    1,
+                    false,
+                    D2D_RECT_F {
+                        left: inner.left,
+                        top: top - 26.0 * dpi,
+                        right: inner.right,
+                        bottom: top - 10.0 * dpi,
+                    },
+                    (184, 198, 218, 240),
+                );
+            }
+            if active {
+                let total = f64::from(item.map(|it| it.seconds).unwrap_or(300).max(1));
+                let pct = (runtime.alerts.remaining("countdown") / total).clamp(0.0, 1.0) as f32;
+                let px1 = inner.left + (inner.right - inner.left) * 0.14;
+                let px2 = inner.right - (inner.right - inner.left) * 0.14;
+                let py = top - 9.0 * dpi;
+                let ph = (3.0 * dpi).max(2.0);
+                set_rgba(brush, 148, 163, 184, 58);
+                unsafe {
+                    ctx.FillRoundedRectangle(
+                        &D2D1_ROUNDED_RECT {
+                            rect: D2D_RECT_F {
+                                left: px1,
+                                top: py,
+                                right: px2,
+                                bottom: py + ph,
+                            },
+                            radiusX: ph * 0.5,
+                            radiusY: ph * 0.5,
+                        },
+                        brush,
+                    );
+                }
+                if pct > 0.0 {
+                    set_rgba(brush, accent.0, accent.1, accent.2, 245);
+                    unsafe {
+                        ctx.FillRoundedRectangle(
+                            &D2D1_ROUNDED_RECT {
+                                rect: D2D_RECT_F {
+                                    left: px1,
+                                    top: py,
+                                    right: px1 + (px2 - px1) * pct,
+                                    bottom: py + ph,
+                                },
+                                radiusX: ph * 0.5,
+                                radiusY: ph * 0.5,
+                            },
+                            brush,
+                        );
+                    }
+                }
+            }
+            if finished {
+                let btns = stopwatch_button_rects_n(inner, dpi, 2, top);
+                draw_sw_btn(btns[0], "Repetir", true, false);
+                draw_sw_btn(btns[1], "Descartar", false, false);
+            } else if active {
+                let btns = stopwatch_button_rects_n(inner, dpi, 3, top);
+                draw_sw_btn(
+                    btns[0],
+                    if paused { "Reanudar" } else { "Pausar" },
+                    true,
+                    false,
+                );
+                draw_sw_btn(btns[1], "Editar", false, false);
+                draw_sw_btn(btns[2], "Detener", false, false);
+            } else {
+                let btns = stopwatch_button_rects_n(inner, dpi, 2, top);
+                draw_sw_btn(btns[0], "Iniciar", true, false);
+                draw_sw_btn(btns[1], "Ajustar", false, false);
+            }
+        }
+    }
 }
 
 fn weather_locations(wobj: Option<&Value>) -> Vec<(String, Option<f64>, Option<f64>)> {
@@ -3849,42 +4866,66 @@ fn todo_notebook_rects(
     dpi: f32,
 ) -> (Vec<(TodoNotebookTab, D2D_RECT_F)>, Option<D2D_RECT_F>, f32) {
     let nbs = todo_notebooks_list(cfg);
-    let y1 = inner.top;
+    let mut y = inner.top;
     let h = 25.0 * dpi;
     if nbs.is_empty() {
-        return (Vec::new(), None, y1 + h + 6.0 * dpi);
+        return (Vec::new(), None, y + h + 6.0 * dpi);
     }
     let gap = 5.0 * dpi;
+    let row_gap = 4.0 * dpi;
     let plus_w = 24.0 * dpi;
     let gear_reserve = 26.0 * dpi;
-    let max_x = inner.right - gear_reserve - plus_w - gap;
+    let mut row = 0usize;
     let mut x = inner.left;
     let mut pills = Vec::new();
     for nb in nbs {
         let lbl = todo_notebook_label(&nb);
-        let w =
-            ((lbl.chars().count() as f32) * 6.5 * dpi + 22.0 * dpi).clamp(50.0 * dpi, 132.0 * dpi);
-        if x + w > max_x && !pills.is_empty() {
-            break;
+        let row_max = if row == 0 {
+            inner.right - gear_reserve
+        } else {
+            inner.right
+        };
+        let w = ((lbl.chars().count() as f32) * 6.5 * dpi + 22.0 * dpi).clamp(
+            50.0 * dpi,
+            (row_max - inner.left).max(50.0 * dpi).min(140.0 * dpi),
+        );
+        if x > inner.left && x + w > row_max {
+            row += 1;
+            y += h + row_gap;
+            x = inner.left;
         }
+        let cur_max = if row == 0 {
+            inner.right - gear_reserve
+        } else {
+            inner.right
+        };
         pills.push((
             nb,
             D2D_RECT_F {
                 left: x,
-                top: y1,
-                right: (x + w).min(max_x),
-                bottom: y1 + h,
+                top: y,
+                right: (x + w).min(cur_max),
+                bottom: y + h,
             },
         ));
         x += w + gap;
     }
-    let plus_rect = D2D_RECT_F {
-        left: x.min(inner.right - gear_reserve - plus_w),
-        top: y1,
-        right: (x.min(inner.right - gear_reserve - plus_w)) + plus_w,
-        bottom: y1 + h,
+    let cur_max = if row == 0 {
+        inner.right - gear_reserve
+    } else {
+        inner.right
     };
-    (pills, Some(plus_rect), y1 + h + 6.0 * dpi)
+    if x + plus_w > cur_max {
+        y += h + row_gap;
+        x = inner.left;
+    }
+    let plus_rect = D2D_RECT_F {
+        left: x,
+        top: y,
+        right: x + plus_w,
+        bottom: y + h,
+    };
+    (pills, Some(plus_rect), y + h + 6.0 * dpi)
 }
 
 fn todo_filtered_indices(cfg: &Config) -> Vec<usize> {
@@ -6580,12 +7621,19 @@ const MINIDOCK_ACTIONS: [(&str, &str); 5] = [
 fn minidock_button_rects(
     inner: D2D_RECT_F,
     dpi: f32,
+    item_spacing: f32,
 ) -> Vec<(usize, &'static str, &'static str, D2D_RECT_F)> {
     let n = MINIDOCK_ACTIONS.len();
+    let sp = item_spacing.clamp(0.55, 2.50);
     let avail_w = (inner.right - inner.left).max(120.0 * dpi);
-    let slot = ((avail_w - 8.0 * dpi) / (n as f32)).clamp(30.0 * dpi, 52.0 * dpi);
-    let btn_sz = (slot - 4.0 * dpi).clamp(28.0 * dpi, 46.0 * dpi);
-    let gap = ((avail_w - (n as f32) * btn_sz) / ((n + 1) as f32)).clamp(3.0 * dpi, 14.0 * dpi);
+    let desired_gap = 6.0 * dpi * sp;
+    let max_btn =
+        ((avail_w - desired_gap * ((n - 1) as f32)) / (n as f32)).clamp(24.0 * dpi, 46.0 * dpi);
+    let slot = ((avail_w - 8.0 * dpi) / (n as f32)).clamp(28.0 * dpi, 52.0 * dpi);
+    let btn_sz = max_btn.min((slot - 4.0 * dpi).clamp(24.0 * dpi, 46.0 * dpi));
+    let gap = desired_gap
+        .min((avail_w - (n as f32) * btn_sz) / ((n - 1).max(1) as f32))
+        .clamp(2.0 * dpi, 22.0 * dpi);
     let total = (n as f32) * btn_sz + ((n - 1) as f32) * gap;
     let ox = inner.left + (avail_w - total) * 0.5;
     let cy = (inner.top + inner.bottom) * 0.5;
@@ -6605,6 +7653,7 @@ fn minidock_button_rects(
         .collect()
 }
 
+#[allow(clippy::too_many_arguments)]
 fn draw_minidock_widget(
     ctx: &ID2D1DeviceContext,
     gfx: &GfxContext,
@@ -6613,8 +7662,9 @@ fn draw_minidock_widget(
     runtime: &SharedWidgetRuntime,
     inner: D2D_RECT_F,
     dpi: f32,
+    item_spacing: f32,
 ) {
-    for (i, act_id, lbl, r) in minidock_button_rects(inner, dpi) {
+    for (i, act_id, lbl, r) in minidock_button_rects(inner, dpi, item_spacing) {
         let hovered = runtime.minidock_hover_idx == Some(i);
         if hovered {
             set_rgba(brush, 59, 130, 246, 92);
@@ -6974,6 +8024,722 @@ fn todo_swap_active_notebook(config_path: &Path, dir: isize) -> bool {
     ok && changed
 }
 
+const WIDGET_STYLE_PRESETS: [(&str, &str); 9] = [
+    ("cristal", "Cristal Oscuro"),
+    ("neon", "Neón Ciberpunk"),
+    ("minimal", "Minimalista"),
+    ("oled", "Negro OLED"),
+    ("acrilico", "Acrílico Azul"),
+    ("editorial", "Editorial Dorado"),
+    ("grafito", "Grafito"),
+    ("aurora", "Aurora"),
+    ("liquid_glass", "Liquid Glass"),
+];
+
+const CMD_W_MINIMIZE: usize = 9001;
+const CMD_W_LOCK: usize = 9002;
+const CMD_W_PIN: usize = 9003;
+const CMD_W_LAYER_FRONT: usize = 9004;
+const CMD_W_LAYER_BACK: usize = 9005;
+const CMD_W_AUTO_COLLAPSE: usize = 9006;
+const CMD_W_ANCHOR_TL: usize = 9010;
+const CMD_W_ANCHOR_TC: usize = 9011;
+const CMD_W_ANCHOR_TR: usize = 9012;
+const CMD_W_ANCHOR_BL: usize = 9013;
+const CMD_W_ANCHOR_BR: usize = 9014;
+const CMD_W_RESET_POS: usize = 9015;
+const CMD_W_STYLE_BASE: usize = 9020; // 9020..9029
+const CMD_W_BG_COLOR: usize = 9030;
+const CMD_W_BG_CLEAR: usize = 9031;
+const CMD_W_SIZE_80: usize = 9040;
+const CMD_W_SIZE_100: usize = 9041;
+const CMD_W_SIZE_130: usize = 9042;
+const CMD_W_SIZE_160: usize = 9043;
+const CMD_W_OP_35: usize = 9050;
+const CMD_W_OP_65: usize = 9051;
+const CMD_W_OP_88: usize = 9052;
+const CMD_W_OP_100: usize = 9053;
+const CMD_W_INHERIT_PANEL: usize = 9060;
+const CMD_W_PANEL_APPEARANCE: usize = 9061;
+const CMD_W_REMOVE_FROM_PANEL: usize = 9062;
+const CMD_W_SETTINGS_WIDGET: usize = 9063;
+const CMD_W_SETTINGS_GENERAL: usize = 9064;
+const CMD_W_HIDE: usize = 9065;
+const CMD_W_SW_NEW_ALARM: usize = 9101;
+const CMD_W_SW_COUNTDOWN: usize = 9102;
+
+fn append_common_widget_menu_entries(
+    entries: &mut Vec<MenuEntry>,
+    cfg: &Config,
+    id: &str,
+    panel_side: Option<&str>,
+) {
+    let wobj = cfg.raw_data().get("widgets").and_then(|w| w.get(id));
+    let get_b = |k: &str, def: bool| -> bool {
+        wobj.and_then(|o| o.get(k))
+            .and_then(|v| v.as_bool())
+            .unwrap_or(def)
+    };
+    let get_s = |k: &str, def: &str| -> String {
+        wobj.and_then(|o| o.get(k))
+            .and_then(|v| v.as_str())
+            .unwrap_or(def)
+            .to_string()
+    };
+    let get_f = |k: &str, def: f64| -> f64 {
+        wobj.and_then(|o| o.get(k))
+            .and_then(|v| v.as_f64())
+            .unwrap_or(def)
+    };
+    let pa = if panel_side.is_some() {
+        wobj.and_then(|o| o.get("panel_appearance"))
+            .and_then(|v| v.as_object())
+    } else {
+        None
+    };
+
+    if panel_side.is_some() {
+        entries.push(MenuEntry::header("Solo este widget"));
+        entries.push(
+            MenuEntry::action(CMD_W_SETTINGS_WIDGET, "Configurar este widget...")
+                .with_icon("settings"),
+        );
+    } else {
+        let is_min = get_b("minimized", false);
+        entries.push(
+            MenuEntry::checked(
+                CMD_W_MINIMIZE,
+                if is_min {
+                    "Expandir widget"
+                } else {
+                    "Minimizar widget"
+                },
+                is_min,
+            )
+            .with_icon("minimize"),
+        );
+        let cur_anc = get_s("anchor_preset", "");
+        let pos_items = vec![
+            MenuEntry::checked(
+                CMD_W_LOCK,
+                "Bloquear posición fija",
+                get_b("lock_position", false),
+            ),
+            MenuEntry::checked(
+                CMD_W_PIN,
+                "Fijar al fondo del escritorio",
+                get_b("pinned_to_desktop", true),
+            ),
+            MenuEntry::action(CMD_W_LAYER_FRONT, "Traer al frente de los iconos"),
+            MenuEntry::action(CMD_W_LAYER_BACK, "Enviar detrás de los iconos"),
+            MenuEntry::checked(
+                CMD_W_AUTO_COLLAPSE,
+                "Auto-desplegar al pasar el mouse",
+                get_b("auto_collapse", false),
+            ),
+            MenuEntry::separator(),
+            MenuEntry::header("Posición Rápida"),
+            MenuEntry::checked(CMD_W_ANCHOR_TL, "Superior Izquierda", cur_anc == "top_left"),
+            MenuEntry::checked(CMD_W_ANCHOR_TC, "Superior Centro", cur_anc == "top_center"),
+            MenuEntry::checked(CMD_W_ANCHOR_TR, "Superior Derecha", cur_anc == "top_right"),
+            MenuEntry::checked(
+                CMD_W_ANCHOR_BL,
+                "Inferior Izquierda",
+                cur_anc == "bottom_left",
+            ),
+            MenuEntry::checked(
+                CMD_W_ANCHOR_BR,
+                "Inferior Derecha",
+                cur_anc == "bottom_right",
+            ),
+            MenuEntry::separator(),
+            MenuEntry::action(CMD_W_RESET_POS, "Restablecer posición inicial"),
+        ];
+        entries
+            .push(MenuEntry::submenu("Posición y Comportamiento", pos_items).with_icon("position"));
+    }
+
+    let cur_ws = if panel_side.is_some() {
+        pa.and_then(|m| m.get("widget_style"))
+            .and_then(|v| v.as_str())
+            .unwrap_or("cristal")
+            .to_string()
+    } else {
+        get_s("widget_style", "cristal")
+    };
+    let mut sty_items: Vec<MenuEntry> = WIDGET_STYLE_PRESETS
+        .iter()
+        .enumerate()
+        .map(|(i, (key, lbl))| MenuEntry::checked(CMD_W_STYLE_BASE + i, *lbl, cur_ws == *key))
+        .collect();
+    sty_items.push(MenuEntry::separator());
+    sty_items.push(MenuEntry::action(
+        CMD_W_BG_COLOR,
+        "Elegir color de fondo...",
+    ));
+    let has_custom_bg = if panel_side.is_some() {
+        pa.is_some_and(|m| m.contains_key("bg_color") || m.contains_key("bg_image"))
+    } else {
+        !get_s("bg_color", "").is_empty() || !get_s("bg_image", "").is_empty()
+    };
+    if has_custom_bg {
+        sty_items.push(MenuEntry::danger(
+            CMD_W_BG_CLEAR,
+            "Restaurar fondo original",
+        ));
+    }
+    entries.push(MenuEntry::submenu("Estilo y Fondo", sty_items).with_icon("style"));
+
+    let cur_op = if panel_side.is_some() {
+        pa.and_then(|m| m.get("opacity"))
+            .and_then(|v| v.as_f64())
+            .unwrap_or(0.88)
+    } else {
+        get_f("opacity", 0.88)
+    };
+    let mut sz_items = Vec::new();
+    if panel_side.is_none() {
+        let cur_scale = get_f("size_scale", 1.0);
+        sz_items.push(MenuEntry::checked(
+            CMD_W_SIZE_80,
+            "Pequeño (80%)",
+            (cur_scale - 0.8).abs() < 0.08,
+        ));
+        sz_items.push(MenuEntry::checked(
+            CMD_W_SIZE_100,
+            "Mediano (100%)",
+            (cur_scale - 1.0).abs() < 0.08,
+        ));
+        sz_items.push(MenuEntry::checked(
+            CMD_W_SIZE_130,
+            "Grande (130%)",
+            (cur_scale - 1.3).abs() < 0.08,
+        ));
+        sz_items.push(MenuEntry::checked(
+            CMD_W_SIZE_160,
+            "Extra Grande (160%)",
+            (cur_scale - 1.6).abs() < 0.08,
+        ));
+        sz_items.push(MenuEntry::separator());
+    }
+    sz_items.push(MenuEntry::checked(
+        CMD_W_OP_35,
+        "Muy Transparente (35%)",
+        (cur_op - 0.35).abs() < 0.12,
+    ));
+    sz_items.push(MenuEntry::checked(
+        CMD_W_OP_65,
+        "Cristal Suave (65%)",
+        (cur_op - 0.65).abs() < 0.12,
+    ));
+    sz_items.push(MenuEntry::checked(
+        CMD_W_OP_88,
+        "Estándar (88%)",
+        (cur_op - 0.88).abs() < 0.08,
+    ));
+    sz_items.push(MenuEntry::checked(
+        CMD_W_OP_100,
+        "Sólido (100%)",
+        cur_op >= 0.96,
+    ));
+    entries.push(
+        MenuEntry::submenu(
+            if panel_side.is_some() {
+                "Opacidad de la tarjeta"
+            } else {
+                "Tamaño y Transparencia"
+            },
+            sz_items,
+        )
+        .with_icon("size"),
+    );
+
+    if panel_side.is_some() {
+        let inheriting = pa.is_none_or(|m| m.is_empty());
+        entries.push(
+            MenuEntry::checked(CMD_W_INHERIT_PANEL, "Usar apariencia global", inheriting)
+                .with_icon("refresh"),
+        );
+        entries.push(MenuEntry::separator());
+        entries.push(
+            MenuEntry::action(CMD_W_PANEL_APPEARANCE, "Apariencia del panel...").with_icon("panel"),
+        );
+        entries.push(
+            MenuEntry::action(CMD_W_REMOVE_FROM_PANEL, "Sacar del Panel Lateral")
+                .with_icon("unpin"),
+        );
+        entries.push(MenuEntry::danger(CMD_W_HIDE, "Ocultar este widget").with_icon("close"));
+    } else {
+        entries.push(MenuEntry::separator());
+        entries.push(
+            MenuEntry::action(CMD_W_SETTINGS_GENERAL, "Configuración General...")
+                .with_icon("settings"),
+        );
+        entries.push(MenuEntry::danger(CMD_W_HIDE, "Ocultar este widget").with_icon("close"));
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn handle_common_widget_menu_action(
+    picked: usize,
+    gfx: &GfxContext,
+    owner_hwnd: HWND,
+    cfg: &Config,
+    config_path: &Path,
+    id: &str,
+    panel_side: Option<&str>,
+    screen_pt: POINT,
+    dock_hwnd: HWND,
+) -> Option<WidgetClickOutcome> {
+    let wobj = cfg.raw_data().get("widgets").and_then(|w| w.get(id));
+    let get_b = |k: &str, def: bool| -> bool {
+        wobj.and_then(|o| o.get(k))
+            .and_then(|v| v.as_bool())
+            .unwrap_or(def)
+    };
+    let set_appearance = |field: &str, val: Value| -> bool {
+        Config::mutate_file(config_path, |root| {
+            if panel_side.is_some() {
+                if !root["widgets"][id]["panel_appearance"].is_object() {
+                    root["widgets"][id]["panel_appearance"] = json!({});
+                }
+                root["widgets"][id]["panel_appearance"][field] = val;
+            } else {
+                root["widgets"][id][field] = val;
+            }
+            Ok(())
+        })
+        .is_ok()
+    };
+
+    match picked {
+        CMD_W_MINIMIZE => {
+            let next = !get_b("minimized", false);
+            if Config::mutate_file(config_path, |root| {
+                root["widgets"][id]["minimized"] = json!(next);
+                Ok(())
+            })
+            .is_ok()
+            {
+                post_reload(dock_hwnd);
+                return Some(WidgetClickOutcome::ReloadConfig);
+            }
+        }
+        CMD_W_LOCK => {
+            let next = !get_b("lock_position", false);
+            if Config::mutate_file(config_path, |root| {
+                root["widgets"][id]["lock_position"] = json!(next);
+                Ok(())
+            })
+            .is_ok()
+            {
+                post_reload(dock_hwnd);
+                return Some(WidgetClickOutcome::ReloadConfig);
+            }
+        }
+        CMD_W_PIN => {
+            let next = !get_b("pinned_to_desktop", true);
+            if Config::mutate_file(config_path, |root| {
+                root["widgets"][id]["pinned_to_desktop"] = json!(next);
+                Ok(())
+            })
+            .is_ok()
+            {
+                post_reload(dock_hwnd);
+                return Some(WidgetClickOutcome::ReloadConfig);
+            }
+        }
+        CMD_W_LAYER_FRONT | CMD_W_LAYER_BACK => {
+            let layer = if picked == CMD_W_LAYER_FRONT {
+                "front"
+            } else {
+                "back"
+            };
+            if Config::mutate_file(config_path, |root| {
+                root["widgets"][id]["desktop_icon_layer"] = json!(layer);
+                root["widgets"][id]["pinned_to_desktop"] = json!(true);
+                Ok(())
+            })
+            .is_ok()
+            {
+                post_reload(dock_hwnd);
+                return Some(WidgetClickOutcome::ReloadConfig);
+            }
+        }
+        CMD_W_AUTO_COLLAPSE => {
+            let next = !get_b("auto_collapse", false);
+            if Config::mutate_file(config_path, |root| {
+                root["widgets"][id]["auto_collapse"] = json!(next);
+                Ok(())
+            })
+            .is_ok()
+            {
+                post_reload(dock_hwnd);
+                return Some(WidgetClickOutcome::ReloadConfig);
+            }
+        }
+        CMD_W_ANCHOR_TL | CMD_W_ANCHOR_TC | CMD_W_ANCHOR_TR | CMD_W_ANCHOR_BL | CMD_W_ANCHOR_BR => {
+            let (nat_w, nat_h) = widget_natural_size(cfg, id, None);
+            let hmon = unsafe { MonitorFromPoint(screen_pt, MONITOR_DEFAULTTONEAREST) };
+            let mut mi = MONITORINFO {
+                cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+                ..Default::default()
+            };
+            let _ = unsafe { GetMonitorInfoW(hmon, &mut mi) };
+            let work = mi.rcWork;
+            let m = (20.0 * system_dpi_scale()).round() as i32;
+            let ww = nat_w.round() as i32;
+            let wh = nat_h.round() as i32;
+            let (anc, nx, ny) = match picked {
+                CMD_W_ANCHOR_TL => ("top_left", work.left + m, work.top + m),
+                CMD_W_ANCHOR_TC => (
+                    "top_center",
+                    work.left + ((work.right - work.left - ww) / 2).max(0),
+                    work.top + m,
+                ),
+                CMD_W_ANCHOR_TR => (
+                    "top_right",
+                    (work.right - ww - m).max(work.left),
+                    work.top + m,
+                ),
+                CMD_W_ANCHOR_BL => (
+                    "bottom_left",
+                    work.left + m,
+                    (work.bottom - wh - m).max(work.top),
+                ),
+                _ => (
+                    "bottom_right",
+                    (work.right - ww - m).max(work.left),
+                    (work.bottom - wh - m).max(work.top),
+                ),
+            };
+            if Config::mutate_file(config_path, |root| {
+                root["widgets"][id]["x"] = json!(nx);
+                root["widgets"][id]["y"] = json!(ny);
+                root["widgets"][id]["anchor_preset"] = json!(anc);
+                Ok(())
+            })
+            .is_ok()
+            {
+                post_reload(dock_hwnd);
+                return Some(WidgetClickOutcome::ReloadConfig);
+            }
+        }
+        CMD_W_RESET_POS => {
+            if Config::mutate_file(config_path, |root| {
+                root["widgets"][id]["x"] = json!(80);
+                root["widgets"][id]["y"] = json!(80);
+                if let Some(obj) = root
+                    .pointer_mut(&format!("/widgets/{id}"))
+                    .and_then(|v| v.as_object_mut())
+                {
+                    obj.remove("custom_w");
+                    obj.remove("custom_h");
+                    obj.remove("anchor_preset");
+                    obj.insert("minimized".to_string(), json!(false));
+                }
+                Ok(())
+            })
+            .is_ok()
+            {
+                post_reload(dock_hwnd);
+                return Some(WidgetClickOutcome::ReloadConfig);
+            }
+        }
+        c if (CMD_W_STYLE_BASE..CMD_W_STYLE_BASE + WIDGET_STYLE_PRESETS.len()).contains(&c) => {
+            let (style_key, _) = WIDGET_STYLE_PRESETS[c - CMD_W_STYLE_BASE];
+            if set_appearance("widget_style", json!(style_key)) {
+                post_reload(dock_hwnd);
+                return Some(WidgetClickOutcome::ReloadConfig);
+            }
+        }
+        CMD_W_BG_COLOR => {
+            let cur_hex = wobj
+                .and_then(|o| o.get("bg_color"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("#111827");
+            let theme = MenuTheme::from_config(cfg);
+            if let Some(entered) = prompt_text_modal(
+                gfx,
+                owner_hwnd,
+                "Color de fondo",
+                "Escribe un color hexadecimal (#RRGGBB):",
+                cur_hex,
+                theme,
+            ) {
+                let hex = entered.trim().to_string();
+                if hex.starts_with('#') && hex.len() == 7 && set_appearance("bg_color", json!(hex))
+                {
+                    post_reload(dock_hwnd);
+                    return Some(WidgetClickOutcome::ReloadConfig);
+                }
+            }
+        }
+        CMD_W_BG_CLEAR => {
+            if Config::mutate_file(config_path, |root| {
+                let ptr = if panel_side.is_some() {
+                    format!("/widgets/{id}/panel_appearance")
+                } else {
+                    format!("/widgets/{id}")
+                };
+                if let Some(obj) = root.pointer_mut(&ptr).and_then(|v| v.as_object_mut()) {
+                    obj.remove("bg_color");
+                    obj.remove("bg_image");
+                }
+                Ok(())
+            })
+            .is_ok()
+            {
+                post_reload(dock_hwnd);
+                return Some(WidgetClickOutcome::ReloadConfig);
+            }
+        }
+        CMD_W_SIZE_80 | CMD_W_SIZE_100 | CMD_W_SIZE_130 | CMD_W_SIZE_160 => {
+            let s = match picked {
+                CMD_W_SIZE_80 => 0.8,
+                CMD_W_SIZE_100 => 1.0,
+                CMD_W_SIZE_130 => 1.3,
+                _ => 1.6,
+            };
+            if Config::mutate_file(config_path, |root| {
+                root["widgets"][id]["size_scale"] = json!(s);
+                if let Some(obj) = root
+                    .pointer_mut(&format!("/widgets/{id}"))
+                    .and_then(|v| v.as_object_mut())
+                {
+                    obj.remove("custom_w");
+                    obj.remove("custom_h");
+                }
+                Ok(())
+            })
+            .is_ok()
+            {
+                post_reload(dock_hwnd);
+                return Some(WidgetClickOutcome::ReloadConfig);
+            }
+        }
+        CMD_W_OP_35 | CMD_W_OP_65 | CMD_W_OP_88 | CMD_W_OP_100 => {
+            let op = match picked {
+                CMD_W_OP_35 => 0.35,
+                CMD_W_OP_65 => 0.65,
+                CMD_W_OP_88 => 0.88,
+                _ => 1.0,
+            };
+            if set_appearance("opacity", json!(op)) {
+                post_reload(dock_hwnd);
+                return Some(WidgetClickOutcome::ReloadConfig);
+            }
+        }
+        CMD_W_INHERIT_PANEL => {
+            if Config::mutate_file(config_path, |root| {
+                root["widgets"][id]["panel_appearance"] = json!({});
+                Ok(())
+            })
+            .is_ok()
+            {
+                post_reload(dock_hwnd);
+                return Some(WidgetClickOutcome::ReloadConfig);
+            }
+        }
+        CMD_W_PANEL_APPEARANCE => {
+            if let Some(side) = panel_side {
+                let sec = format!("side-panel-{side}");
+                let _ = settings_server::open_settings_ui(
+                    config_path,
+                    dock_hwnd.0 as usize,
+                    None,
+                    None,
+                    Some(&sec),
+                );
+            }
+        }
+        CMD_W_REMOVE_FROM_PANEL => {
+            if let Some(side) = panel_side {
+                if Config::mutate_file(config_path, |root| {
+                    if let Some(sp) = root
+                        .pointer_mut(&format!("/side_panels/{side}"))
+                        .and_then(|v| v.as_object_mut())
+                    {
+                        if let Some(arr) = sp.get_mut("widgets").and_then(|v| v.as_array_mut()) {
+                            arr.retain(|x| x.as_str() != Some(id));
+                        }
+                        if let Some(tabs) = sp.get_mut("tabs").and_then(|v| v.as_array_mut()) {
+                            for t in tabs {
+                                if let Some(arr) =
+                                    t.get_mut("widgets").and_then(|v| v.as_array_mut())
+                                {
+                                    arr.retain(|x| x.as_str() != Some(id));
+                                }
+                            }
+                        }
+                    }
+                    Ok(())
+                })
+                .is_ok()
+                {
+                    post_reload(dock_hwnd);
+                    return Some(WidgetClickOutcome::ReloadConfig);
+                }
+            }
+        }
+        CMD_W_SETTINGS_WIDGET => {
+            let _ = settings_server::open_settings_ui(
+                config_path,
+                dock_hwnd.0 as usize,
+                None,
+                None,
+                Some(id),
+            );
+        }
+        CMD_W_SETTINGS_GENERAL => {
+            let _ = settings_server::open_settings_ui(
+                config_path,
+                dock_hwnd.0 as usize,
+                None,
+                None,
+                None,
+            );
+        }
+        CMD_W_HIDE => {
+            if Config::mutate_file(config_path, |root| {
+                root["widgets"][id]["enabled"] = json!(false);
+                Ok(())
+            })
+            .is_ok()
+            {
+                post_reload(dock_hwnd);
+                return Some(WidgetClickOutcome::ReloadConfig);
+            }
+        }
+        _ => return None,
+    }
+    Some(WidgetClickOutcome::None)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn open_widget_common_menu(
+    gfx: &GfxContext,
+    owner_hwnd: HWND,
+    cfg: &Config,
+    config_path: &Path,
+    id: &str,
+    panel_side: Option<&str>,
+    screen_pt: POINT,
+    runtime: &mut SharedWidgetRuntime,
+    dock_hwnd: HWND,
+) -> WidgetClickOutcome {
+    let mut entries = Vec::new();
+    if id == "stopwatch" {
+        entries.push(MenuEntry::action(CMD_W_SW_NEW_ALARM, "Nueva alarma...").with_icon("alarm"));
+        entries.push(MenuEntry::action(CMD_W_SW_COUNTDOWN, "Temporizador...").with_icon("timer"));
+        entries.push(MenuEntry::separator());
+    }
+    append_common_widget_menu_entries(&mut entries, cfg, id, panel_side);
+    let theme = MenuTheme::from_config(cfg);
+    if let Some(picked) = show_dock_menu(gfx, owner_hwnd, screen_pt, &entries, theme) {
+        if picked == CMD_W_SW_NEW_ALARM {
+            let key = runtime.alerts.new_alarm_key();
+            let defaults = runtime.alerts.options(&key);
+            return apply_alert_editor_result(
+                time_alerts::open_time_alert_editor(
+                    gfx, owner_hwnd, cfg, &key, None, &defaults, None,
+                ),
+                &key,
+                runtime,
+                config_path,
+                dock_hwnd,
+            );
+        }
+        if picked == CMD_W_SW_COUNTDOWN {
+            let existing = runtime.alerts.items.get("countdown").cloned();
+            let defaults = runtime.alerts.options("countdown");
+            let dl = runtime.alerts.deadline;
+            return apply_alert_editor_result(
+                time_alerts::open_time_alert_editor(
+                    gfx,
+                    owner_hwnd,
+                    cfg,
+                    "countdown",
+                    existing.as_ref(),
+                    &defaults,
+                    dl,
+                ),
+                "countdown",
+                runtime,
+                config_path,
+                dock_hwnd,
+            );
+        }
+        if let Some(out) = handle_common_widget_menu_action(
+            picked,
+            gfx,
+            owner_hwnd,
+            cfg,
+            config_path,
+            id,
+            panel_side,
+            screen_pt,
+            dock_hwnd,
+        ) {
+            return out;
+        }
+    }
+    WidgetClickOutcome::None
+}
+
+fn apply_alert_editor_result(
+    act: AlertEditorAction,
+    kind: &str,
+    runtime: &mut SharedWidgetRuntime,
+    config_path: &Path,
+    dock_hwnd: HWND,
+) -> WidgetClickOutcome {
+    match act {
+        AlertEditorAction::None => WidgetClickOutcome::None,
+        AlertEditorAction::Save {
+            seconds,
+            options,
+            enabled,
+        } => {
+            if is_alarm_key(kind) {
+                runtime
+                    .alerts
+                    .save_alarm(kind, seconds, options, enabled, config_path, dock_hwnd);
+                runtime.sw_view = StopwatchView::Alarm;
+            } else {
+                let active_same = runtime.alerts.items.get("countdown").is_some_and(|it| {
+                    (it.at.is_some() || it.remaining.is_some()) && it.seconds == seconds
+                });
+                if active_same {
+                    runtime
+                        .alerts
+                        .update_countdown_options(options, config_path, dock_hwnd);
+                } else {
+                    runtime
+                        .alerts
+                        .start("countdown", seconds, options, config_path, dock_hwnd);
+                }
+                runtime.sw_view = StopwatchView::Countdown;
+            }
+            WidgetClickOutcome::ReloadConfig
+        }
+        AlertEditorAction::Delete => {
+            if is_alarm_key(kind) {
+                runtime.alerts.remove_alarm(kind, config_path, dock_hwnd);
+            }
+            WidgetClickOutcome::ReloadConfig
+        }
+        AlertEditorAction::Dismiss(min) => {
+            runtime.alerts.dismiss(kind, min, config_path, dock_hwnd);
+            WidgetClickOutcome::ReloadConfig
+        }
+        AlertEditorAction::PauseResume => {
+            runtime.alerts.pause_resume(config_path, dock_hwnd);
+            WidgetClickOutcome::ReloadConfig
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn notes_open_card_menu(
     gfx: &GfxContext,
@@ -7031,7 +8797,13 @@ fn notes_open_card_menu(
     entries.push(MenuEntry::separator());
     entries.push(MenuEntry::danger(99, "Eliminar nota"));
 
-    let picked = show_context_menu(gfx, owner_hwnd, screen_pt, &entries, 0.90);
+    let picked = show_dock_menu(
+        gfx,
+        owner_hwnd,
+        screen_pt,
+        &entries,
+        MenuTheme::from_config(cfg),
+    );
     match picked {
         Some(1) if !nid.is_empty() => {
             runtime.note_search_active = false;
@@ -7178,7 +8950,13 @@ fn notes_open_organizer_menu(
         }
     }
 
-    let picked = show_context_menu(gfx, owner_hwnd, screen_pt, &entries, 0.90);
+    let picked = show_dock_menu(
+        gfx,
+        owner_hwnd,
+        screen_pt,
+        &entries,
+        MenuTheme::from_config(cfg),
+    );
     match picked {
         Some(1) => {
             let ts = std::time::SystemTime::now()
@@ -7458,7 +9236,13 @@ fn todo_open_task_menu(
         entries.push(MenuEntry::danger(20, "Eliminar tarea"));
     }
 
-    let picked = show_context_menu(gfx, owner_hwnd, screen_pt, &entries, 0.90);
+    let picked = show_dock_menu(
+        gfx,
+        owner_hwnd,
+        screen_pt,
+        &entries,
+        MenuTheme::from_config(cfg),
+    );
     match picked {
         Some(1) if include_row_actions => {
             runtime.todo_input_active = false;
@@ -7579,6 +9363,7 @@ fn todo_open_notebooks_menu(
     screen_pt: POINT,
     runtime: &mut SharedWidgetRuntime,
     dock_hwnd: HWND,
+    panel_side: Option<&str>,
 ) -> WidgetClickOutcome {
     let nbs = todo_notebooks_list(cfg);
     let active_id = cfg
@@ -7651,8 +9436,33 @@ fn todo_open_notebooks_menu(
         "Auto-expandir lista verticalmente",
         auto_grow,
     ));
+    if panel_side.is_some() {
+        entries.push(MenuEntry::separator());
+        append_common_widget_menu_entries(&mut entries, cfg, "todo_list", panel_side);
+    }
 
-    let picked = show_context_menu(gfx, owner_hwnd, screen_pt, &entries, 0.90);
+    let picked = show_dock_menu(
+        gfx,
+        owner_hwnd,
+        screen_pt,
+        &entries,
+        MenuTheme::from_config(cfg),
+    );
+    if let Some(code) = picked {
+        if let Some(out) = handle_common_widget_menu_action(
+            code,
+            gfx,
+            owner_hwnd,
+            cfg,
+            config_path,
+            "todo_list",
+            panel_side,
+            screen_pt,
+            dock_hwnd,
+        ) {
+            return out;
+        }
+    }
     match picked {
         Some(8) => {
             runtime.todo_input_active = false;
@@ -7905,9 +9715,26 @@ pub fn handle_widget_click(
     screen_pt: POINT,
     runtime: &mut SharedWidgetRuntime,
     dock_hwnd: HWND,
+    panel_side: Option<&str>,
     log: &mut dyn FnMut(&str),
 ) -> WidgetClickOutcome {
     let dpi = system_dpi_scale();
+    if panel_side.is_some()
+        && PANEL_GEAR_WIDGETS.contains(&id)
+        && pt_in(px, py, panel_gear_rect(rect, dpi))
+    {
+        return open_widget_common_menu(
+            gfx,
+            owner_hwnd,
+            cfg,
+            config_path,
+            id,
+            panel_side,
+            screen_pt,
+            runtime,
+            dock_hwnd,
+        );
+    }
     let pad = 12.0 * dpi;
     let inner = D2D_RECT_F {
         left: rect.left + pad,
@@ -7928,29 +9755,201 @@ pub fn handle_widget_click(
             return WidgetClickOutcome::None;
         }
         "stopwatch" => {
-            let (b1, b2, b3) = stopwatch_button_rects(inner, dpi);
-            if pt_in(px, py, b1) {
-                if runtime.sw_running {
-                    runtime.sw_acc_ms = runtime.current_stopwatch_ms();
-                    runtime.sw_running = false;
-                    runtime.sw_started_at = None;
-                } else {
-                    runtime.sw_started_at = Some(Instant::now());
-                    runtime.sw_running = true;
+            let hit = stopwatch_hit_zones(runtime, inner, dpi)
+                .into_iter()
+                .rev()
+                .find(|(r, _)| pt_in(px, py, *r))
+                .map(|(_, z)| z);
+            if let Some(zone) = hit {
+                match zone {
+                    StopwatchZone::Tab(v) => {
+                        runtime.sw_view = v;
+                        return WidgetClickOutcome::Repaint;
+                    }
+                    StopwatchZone::Gear => {
+                        return open_widget_common_menu(
+                            gfx,
+                            owner_hwnd,
+                            cfg,
+                            config_path,
+                            "stopwatch",
+                            panel_side,
+                            screen_pt,
+                            runtime,
+                            dock_hwnd,
+                        );
+                    }
+                    StopwatchZone::Toggle => {
+                        if runtime.sw_running {
+                            runtime.sw_acc_ms = runtime.current_stopwatch_ms();
+                            runtime.sw_running = false;
+                            runtime.sw_started_at = None;
+                        } else {
+                            runtime.sw_started_at = Some(Instant::now());
+                            runtime.sw_running = true;
+                        }
+                        return WidgetClickOutcome::Repaint;
+                    }
+                    StopwatchZone::Lap => {
+                        if runtime.sw_running && runtime.sw_laps.len() < 100 {
+                            let cur = runtime.current_stopwatch_ms();
+                            runtime.sw_laps.push(cur);
+                            runtime.sw_lap_scroll = 0;
+                        }
+                        return WidgetClickOutcome::Repaint;
+                    }
+                    StopwatchZone::Reset => {
+                        runtime.sw_running = false;
+                        runtime.sw_acc_ms = 0;
+                        runtime.sw_started_at = None;
+                        runtime.sw_laps.clear();
+                        runtime.sw_lap_scroll = 0;
+                        return WidgetClickOutcome::Repaint;
+                    }
+                    StopwatchZone::AddAlarm => {
+                        let key = runtime.alerts.new_alarm_key();
+                        let defaults = runtime.alerts.options(&key);
+                        return apply_alert_editor_result(
+                            time_alerts::open_time_alert_editor(
+                                gfx, owner_hwnd, cfg, &key, None, &defaults, None,
+                            ),
+                            &key,
+                            runtime,
+                            config_path,
+                            dock_hwnd,
+                        );
+                    }
+                    StopwatchZone::PrevPage => {
+                        runtime.sw_alarm_page = runtime.sw_alarm_page.saturating_sub(1);
+                        return WidgetClickOutcome::Repaint;
+                    }
+                    StopwatchZone::NextPage => {
+                        let pages = runtime
+                            .alerts
+                            .alarm_keys()
+                            .len()
+                            .div_ceil(SW_ALARMS_PER_PAGE)
+                            .max(1);
+                        runtime.sw_alarm_page = (runtime.sw_alarm_page + 1).min(pages - 1);
+                        return WidgetClickOutcome::Repaint;
+                    }
+                    StopwatchZone::Edit(key) => {
+                        let existing = runtime.alerts.items.get(&key).cloned();
+                        let defaults = runtime.alerts.options(&key);
+                        return apply_alert_editor_result(
+                            time_alerts::open_time_alert_editor(
+                                gfx,
+                                owner_hwnd,
+                                cfg,
+                                &key,
+                                existing.as_ref(),
+                                &defaults,
+                                None,
+                            ),
+                            &key,
+                            runtime,
+                            config_path,
+                            dock_hwnd,
+                        );
+                    }
+                    StopwatchZone::Switch(key) => {
+                        runtime.alerts.toggle_alarm(&key, config_path, dock_hwnd);
+                        return WidgetClickOutcome::ReloadConfig;
+                    }
+                    StopwatchZone::Delete(key) => {
+                        if let Some(item) = runtime.alerts.items.get(&key).cloned() {
+                            let label = format!(
+                                "{} · {}",
+                                if item.name.trim().is_empty() {
+                                    "Alarma"
+                                } else {
+                                    item.name.trim()
+                                },
+                                hms(f64::from(item.seconds))
+                            );
+                            let msg_w: Vec<u16> = format!("¿Eliminar «{label}»?")
+                                .encode_utf16()
+                                .chain(std::iter::once(0))
+                                .collect();
+                            let title_w: Vec<u16> = "Eliminar alarma"
+                                .encode_utf16()
+                                .chain(std::iter::once(0))
+                                .collect();
+                            runtime.sw_confirming_alarm = true;
+                            let res = unsafe {
+                                windows::Win32::UI::WindowsAndMessaging::MessageBoxW(
+                                    Some(owner_hwnd),
+                                    PCWSTR(msg_w.as_ptr()),
+                                    PCWSTR(title_w.as_ptr()),
+                                    windows::Win32::UI::WindowsAndMessaging::MB_YESNO
+                                        | windows::Win32::UI::WindowsAndMessaging::MB_ICONQUESTION
+                                        | windows::Win32::UI::WindowsAndMessaging::MB_DEFBUTTON2,
+                                )
+                            };
+                            runtime.sw_confirming_alarm = false;
+                            if res == windows::Win32::UI::WindowsAndMessaging::IDYES {
+                                runtime.alerts.remove_alarm(&key, config_path, dock_hwnd);
+                                return WidgetClickOutcome::ReloadConfig;
+                            }
+                        }
+                        return WidgetClickOutcome::Repaint;
+                    }
+                    StopwatchZone::Snooze(key) => {
+                        if let Some(snz) = runtime.alerts.items.get(&key).map(|it| it.snooze) {
+                            runtime
+                                .alerts
+                                .dismiss(&key, Some(snz), config_path, dock_hwnd);
+                            return WidgetClickOutcome::ReloadConfig;
+                        }
+                    }
+                    StopwatchZone::Dismiss(key) => {
+                        runtime.alerts.dismiss(&key, None, config_path, dock_hwnd);
+                        return WidgetClickOutcome::ReloadConfig;
+                    }
+                    StopwatchZone::StartCountdown => {
+                        let secs = runtime
+                            .alerts
+                            .items
+                            .get("countdown")
+                            .map(|it| it.seconds)
+                            .unwrap_or(300);
+                        let opts = runtime.alerts.options("countdown");
+                        runtime
+                            .alerts
+                            .start("countdown", secs, opts, config_path, dock_hwnd);
+                        return WidgetClickOutcome::ReloadConfig;
+                    }
+                    StopwatchZone::PauseCountdown => {
+                        runtime.alerts.pause_resume(config_path, dock_hwnd);
+                        return WidgetClickOutcome::ReloadConfig;
+                    }
+                    StopwatchZone::DismissCountdown => {
+                        runtime
+                            .alerts
+                            .dismiss("countdown", None, config_path, dock_hwnd);
+                        return WidgetClickOutcome::ReloadConfig;
+                    }
+                    StopwatchZone::EditCountdown => {
+                        let existing = runtime.alerts.items.get("countdown").cloned();
+                        let defaults = runtime.alerts.options("countdown");
+                        let dl = runtime.alerts.deadline;
+                        return apply_alert_editor_result(
+                            time_alerts::open_time_alert_editor(
+                                gfx,
+                                owner_hwnd,
+                                cfg,
+                                "countdown",
+                                existing.as_ref(),
+                                &defaults,
+                                dl,
+                            ),
+                            "countdown",
+                            runtime,
+                            config_path,
+                            dock_hwnd,
+                        );
+                    }
                 }
-                return WidgetClickOutcome::Repaint;
-            } else if pt_in(px, py, b2) {
-                let cur = runtime.current_stopwatch_ms();
-                if cur > 0 {
-                    runtime.sw_laps.push(cur);
-                }
-                return WidgetClickOutcome::Repaint;
-            } else if pt_in(px, py, b3) {
-                runtime.sw_running = false;
-                runtime.sw_acc_ms = 0;
-                runtime.sw_started_at = None;
-                runtime.sw_laps.clear();
-                return WidgetClickOutcome::Repaint;
             }
         }
         "todo_list" => {
@@ -7968,6 +9967,7 @@ pub fn handle_widget_click(
                     screen_pt,
                     runtime,
                     dock_hwnd,
+                    panel_side,
                 );
             }
 
@@ -8508,7 +10508,13 @@ pub fn handle_widget_click(
             }
         }
         "desktop_minidock" => {
-            for (_, act_id, lbl, r) in minidock_button_rects(inner, dpi) {
+            let item_sp = cfg
+                .raw_data()
+                .pointer("/widgets/desktop_minidock/item_spacing")
+                .and_then(|v| v.as_f64())
+                .unwrap_or(1.0)
+                .clamp(0.55, 2.50) as f32;
+            for (_, act_id, lbl, r) in minidock_button_rects(inner, dpi, item_sp) {
                 if pt_in(px, py, r) {
                     let _ = execute_item(
                         ItemKind::Action,
@@ -8604,6 +10610,7 @@ pub fn handle_widget_right_click(
     screen_pt: POINT,
     runtime: &mut SharedWidgetRuntime,
     dock_hwnd: HWND,
+    panel_side: Option<&str>,
     log: &mut dyn FnMut(&str),
 ) -> Option<WidgetClickOutcome> {
     let dpi = system_dpi_scale();
@@ -8616,6 +10623,19 @@ pub fn handle_widget_right_click(
     };
 
     match id {
+        "stopwatch" => {
+            return Some(open_widget_common_menu(
+                gfx,
+                owner_hwnd,
+                cfg,
+                config_path,
+                "stopwatch",
+                panel_side,
+                screen_pt,
+                runtime,
+                dock_hwnd,
+            ));
+        }
         "todo_list" => {
             runtime.hide_todo_tooltip();
             let (rows, _, _) = todo_rows_and_scroll(cfg, inner, dpi, runtime.todo_scroll);
@@ -8672,6 +10692,7 @@ pub fn handle_widget_right_click(
                     screen_pt,
                     runtime,
                     dock_hwnd,
+                    panel_side,
                 ));
             }
         }
@@ -8767,12 +10788,25 @@ pub fn handle_widget_right_click(
                     let name = it.get("name").and_then(|v| v.as_str()).unwrap_or("Acceso");
                     let target = it.get("target").and_then(|v| v.as_str()).unwrap_or("");
                     let args = it.get("args").and_then(|v| v.as_str()).unwrap_or("");
-                    let entries = vec![
+                    let mut entries = vec![
                         MenuEntry::header(name),
-                        MenuEntry::action(1, "Abrir"),
-                        MenuEntry::danger(2, "Quitar acceso rápido"),
+                        MenuEntry::action(1, "Abrir").with_icon("open"),
+                        MenuEntry::danger(2, "Quitar acceso rápido").with_icon("delete"),
                     ];
-                    match show_context_menu(gfx, owner_hwnd, screen_pt, &entries, 0.88) {
+                    entries.push(MenuEntry::separator());
+                    append_common_widget_menu_entries(
+                        &mut entries,
+                        cfg,
+                        "quick_access",
+                        panel_side,
+                    );
+                    match show_dock_menu(
+                        gfx,
+                        owner_hwnd,
+                        screen_pt,
+                        &entries,
+                        MenuTheme::from_config(cfg),
+                    ) {
                         Some(1) if !target.is_empty() => {
                             let _ = shell_exec("open", target, args, name, log);
                         }
@@ -8792,6 +10826,21 @@ pub fn handle_widget_right_click(
                         {
                             post_reload(dock_hwnd);
                             return Some(WidgetClickOutcome::ReloadConfig);
+                        }
+                        Some(code) => {
+                            if let Some(out) = handle_common_widget_menu_action(
+                                code,
+                                gfx,
+                                owner_hwnd,
+                                cfg,
+                                config_path,
+                                "quick_access",
+                                panel_side,
+                                screen_pt,
+                                dock_hwnd,
+                            ) {
+                                return Some(out);
+                            }
                         }
                         _ => {}
                     }
@@ -8820,12 +10869,20 @@ pub fn handle_widget_right_click(
                         .or_else(|| app.get("url"))
                         .and_then(|v| v.as_str())
                         .unwrap_or("");
-                    let entries = vec![
+                    let mut entries = vec![
                         MenuEntry::header(name),
-                        MenuEntry::action(1, "Abrir Web App"),
-                        MenuEntry::danger(2, "Quitar Web App"),
+                        MenuEntry::action(1, "Abrir Web App").with_icon("open"),
+                        MenuEntry::danger(2, "Quitar Web App").with_icon("delete"),
                     ];
-                    match show_context_menu(gfx, owner_hwnd, screen_pt, &entries, 0.88) {
+                    entries.push(MenuEntry::separator());
+                    append_common_widget_menu_entries(&mut entries, cfg, "pwa_apps", panel_side);
+                    match show_dock_menu(
+                        gfx,
+                        owner_hwnd,
+                        screen_pt,
+                        &entries,
+                        MenuTheme::from_config(cfg),
+                    ) {
                         Some(1) if !url.is_empty() => {
                             let _ = shell_exec("open", url, "", name, log);
                         }
@@ -8845,6 +10902,21 @@ pub fn handle_widget_right_click(
                         {
                             post_reload(dock_hwnd);
                             return Some(WidgetClickOutcome::ReloadConfig);
+                        }
+                        Some(code) => {
+                            if let Some(out) = handle_common_widget_menu_action(
+                                code,
+                                gfx,
+                                owner_hwnd,
+                                cfg,
+                                config_path,
+                                "pwa_apps",
+                                panel_side,
+                                screen_pt,
+                                dock_hwnd,
+                            ) {
+                                return Some(out);
+                            }
                         }
                         _ => {}
                     }
@@ -8903,9 +10975,17 @@ pub fn handle_widget_right_click(
             }
             entries.push(MenuEntry::separator());
             entries.push(MenuEntry::checked(5, "Usar Fahrenheit (°F)", use_f));
-            entries.push(MenuEntry::action(6, "Actualizar ahora"));
+            entries.push(MenuEntry::action(6, "Actualizar ahora").with_icon("refresh"));
+            entries.push(MenuEntry::separator());
+            append_common_widget_menu_entries(&mut entries, cfg, "weather", panel_side);
 
-            match show_context_menu(gfx, owner_hwnd, screen_pt, &entries, 0.90) {
+            match show_dock_menu(
+                gfx,
+                owner_hwnd,
+                screen_pt,
+                &entries,
+                MenuTheme::from_config(cfg),
+            ) {
                 Some(1) => {
                     if Config::mutate_file(config_path, |root| {
                         root["widgets"]["weather"]["compact_forecast"] = json!("hours");
@@ -8985,13 +11065,88 @@ pub fn handle_widget_right_click(
                         }
                     }
                 }
+                Some(code) => {
+                    if let Some(out) = handle_common_widget_menu_action(
+                        code,
+                        gfx,
+                        owner_hwnd,
+                        cfg,
+                        config_path,
+                        "weather",
+                        panel_side,
+                        screen_pt,
+                        dock_hwnd,
+                    ) {
+                        return Some(out);
+                    }
+                }
                 _ => {}
             }
             return Some(WidgetClickOutcome::None);
         }
         _ => {}
     }
-    None
+    Some(open_widget_common_menu(
+        gfx,
+        owner_hwnd,
+        cfg,
+        config_path,
+        id,
+        panel_side,
+        screen_pt,
+        runtime,
+        dock_hwnd,
+    ))
+}
+
+pub fn handle_widget_wheel(
+    cfg: &Config,
+    id: &str,
+    delta_lines: i32,
+    runtime: &mut SharedWidgetRuntime,
+) -> bool {
+    if id == "stopwatch" {
+        return match runtime.sw_view {
+            StopwatchView::Alarm => {
+                let pages = runtime
+                    .alerts
+                    .alarm_keys()
+                    .len()
+                    .div_ceil(SW_ALARMS_PER_PAGE)
+                    .max(1);
+                let next = if delta_lines > 0 {
+                    runtime.sw_alarm_page.saturating_sub(1)
+                } else {
+                    (runtime.sw_alarm_page + 1).min(pages - 1)
+                };
+                if next != runtime.sw_alarm_page {
+                    runtime.sw_alarm_page = next;
+                    true
+                } else {
+                    false
+                }
+            }
+            StopwatchView::Stopwatch if !runtime.sw_laps.is_empty() => {
+                let max_s = runtime.sw_laps.len().saturating_sub(1);
+                let next = if delta_lines > 0 {
+                    runtime.sw_lap_scroll.saturating_sub(1)
+                } else {
+                    (runtime.sw_lap_scroll + 1).min(max_s)
+                };
+                if next != runtime.sw_lap_scroll {
+                    runtime.sw_lap_scroll = next;
+                    true
+                } else {
+                    false
+                }
+            }
+            _ => false,
+        };
+    }
+    if id == "todo_list" {
+        return handle_todo_wheel(cfg, delta_lines, runtime);
+    }
+    false
 }
 
 pub fn handle_todo_wheel(
@@ -9034,7 +11189,13 @@ pub fn handle_widget_mousemove(
             right: rect.right - pad,
             bottom: rect.bottom - pad,
         };
-        let next = minidock_button_rects(inner, dpi)
+        let item_sp = cfg
+            .raw_data()
+            .pointer("/widgets/desktop_minidock/item_spacing")
+            .and_then(|v| v.as_f64())
+            .unwrap_or(1.0)
+            .clamp(0.55, 2.50) as f32;
+        let next = minidock_button_rects(inner, dpi, item_sp)
             .into_iter()
             .find(|(_, _, _, r)| pt_in(px, py, *r))
             .map(|(i, _, _, _)| i);
@@ -9893,6 +12054,9 @@ impl DesktopWidgetsController {
         log: &mut dyn FnMut(&str),
     ) {
         runtime.dock_hwnd = dock_hwnd;
+        if !runtime.alerts.is_loaded() {
+            runtime.alerts.load_from_config(cfg);
+        }
         let root = cfg.raw_data();
         for id in WIDGET_IDS {
             let wobj = root.get("widgets").and_then(|w| w.get(id));
@@ -10313,6 +12477,8 @@ impl StandaloneWidgetWindow {
                 let rt = unsafe { &*self.runtime };
                 if rt.sw_running {
                     100
+                } else if rt.alerts.has_active_schedules() {
+                    500
                 } else {
                     0
                 }
@@ -10372,125 +12538,18 @@ impl StandaloneWidgetWindow {
     }
 
     fn open_context_menu(&mut self, pt: POINT) {
-        let auto_col = self.auto_collapse();
-        let entries = vec![
-            MenuEntry::header(widget_display_title(&self.id)),
-            MenuEntry::checked(1, "Bloquear posición", self.locked),
-            MenuEntry::checked(2, "Fijar al fondo del escritorio", self.pinned_to_desktop),
-            MenuEntry::checked(5, "Auto-desplegar al pasar el mouse", auto_col),
-            MenuEntry::separator(),
-            MenuEntry::action(10, "Posición rápida: Arriba-Izquierda"),
-            MenuEntry::action(11, "Posición rápida: Arriba-Derecha"),
-            MenuEntry::action(12, "Posición rápida: Abajo-Izquierda"),
-            MenuEntry::action(13, "Posición rápida: Abajo-Derecha"),
-            MenuEntry::action(14, "Restablecer posición y tamaño"),
-            MenuEntry::separator(),
-            MenuEntry::accent(3, "Configurar widget..."),
-            MenuEntry::danger(4, "Ocultar widget"),
-        ];
-        let picked = unsafe { show_context_menu(&*self.gfx, self.hwnd, pt, &entries, 0.86) };
-        let id = self.id.clone();
-        match picked {
-            Some(1) => {
-                let next = !self.locked;
-                if Config::mutate_file(&self.config_path, |root| {
-                    root["widgets"][&id]["lock_position"] = json!(next);
-                    Ok(())
-                })
-                .is_ok()
-                {
-                    post_reload(self.dock_hwnd);
-                }
-            }
-            Some(2) => {
-                let next = !self.pinned_to_desktop;
-                if Config::mutate_file(&self.config_path, |root| {
-                    root["widgets"][&id]["pinned_to_desktop"] = json!(next);
-                    Ok(())
-                })
-                .is_ok()
-                {
-                    post_reload(self.dock_hwnd);
-                }
-            }
-            Some(5) => {
-                let next = !auto_col;
-                if Config::mutate_file(&self.config_path, |root| {
-                    root["widgets"][&id]["auto_collapse"] = json!(next);
-                    Ok(())
-                })
-                .is_ok()
-                {
-                    post_reload(self.dock_hwnd);
-                }
-            }
-            Some(code @ 10..=13) => {
-                let hmon = unsafe { MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST) };
-                let mut mi = MONITORINFO {
-                    cbSize: std::mem::size_of::<MONITORINFO>() as u32,
-                    ..Default::default()
-                };
-                let _ = unsafe { GetMonitorInfoW(hmon, &mut mi) };
-                let work = mi.rcWork;
-                let m = (20.0 * system_dpi_scale()).round() as i32;
-                let (nx, ny) = match code {
-                    10 => (work.left + m, work.top + m),
-                    11 => ((work.right - self.w - m).max(work.left), work.top + m),
-                    12 => (work.left + m, (work.bottom - self.h - m).max(work.top)),
-                    _ => (
-                        (work.right - self.w - m).max(work.left),
-                        (work.bottom - self.h - m).max(work.top),
-                    ),
-                };
-                if Config::mutate_file(&self.config_path, |root| {
-                    root["widgets"][&id]["x"] = json!(nx);
-                    root["widgets"][&id]["y"] = json!(ny);
-                    Ok(())
-                })
-                .is_ok()
-                {
-                    post_reload(self.dock_hwnd);
-                }
-            }
-            Some(14) => {
-                if Config::mutate_file(&self.config_path, |root| {
-                    root["widgets"][&id]["x"] = json!(80);
-                    root["widgets"][&id]["y"] = json!(80);
-                    if let Some(obj) = root
-                        .pointer_mut(&format!("/widgets/{id}"))
-                        .and_then(|v| v.as_object_mut())
-                    {
-                        obj.remove("custom_w");
-                        obj.remove("custom_h");
-                        obj.insert("minimized".to_string(), json!(false));
-                    }
-                    Ok(())
-                })
-                .is_ok()
-                {
-                    post_reload(self.dock_hwnd);
-                }
-            }
-            Some(3) => {
-                let _ = settings_server::open_settings_ui(
-                    &self.config_path,
-                    self.dock_hwnd.0 as usize,
-                    Some("widgets"),
-                    None,
-                    None,
-                );
-            }
-            Some(4)
-                if Config::mutate_file(&self.config_path, |root| {
-                    root["widgets"][&id]["enabled"] = json!(false);
-                    Ok(())
-                })
-                .is_ok() =>
-            {
-                post_reload(self.dock_hwnd);
-            }
-            _ => {}
-        }
+        let rt = unsafe { &mut *self.runtime };
+        let _ = open_widget_common_menu(
+            unsafe { &*self.gfx },
+            self.hwnd,
+            &self.cfg,
+            &self.config_path,
+            &self.id,
+            None,
+            pt,
+            rt,
+            self.dock_hwnd,
+        );
     }
 }
 
@@ -10605,12 +12664,12 @@ unsafe extern "system" fn widget_wndproc(
             unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
         }
         WM_MOUSEWHEEL => {
-            if st.id == "todo_list" {
-                let delta = ((wparam.0 >> 16) as u16) as i16;
-                let lines = i32::from(delta) / 120;
-                if lines != 0 && unsafe { handle_todo_wheel(&st.cfg, lines, &mut *st.runtime) } {
-                    st.render(&mut noop);
-                }
+            let delta = ((wparam.0 >> 16) as u16) as i16;
+            let lines = i32::from(delta) / 120;
+            if lines != 0
+                && unsafe { handle_widget_wheel(&st.cfg, &st.id, lines, &mut *st.runtime) }
+            {
+                st.render(&mut noop);
             }
             windows::Win32::Foundation::LRESULT(0)
         }
@@ -10668,6 +12727,7 @@ unsafe extern "system" fn widget_wndproc(
                         cur_pt,
                         &mut *st.runtime,
                         st.dock_hwnd,
+                        None,
                         &mut noop,
                     )
                 };
@@ -10961,6 +13021,7 @@ unsafe extern "system" fn widget_wndproc(
                         pt,
                         &mut *st.runtime,
                         st.dock_hwnd,
+                        None,
                         &mut noop,
                     )
                 } {

@@ -1,9 +1,9 @@
 use crate::effects::set_rgba;
 use crate::gfx::{parse_hex_rgb, GfxContext, WindowSurface};
 use crate::icons::{draw_action_vector_icon, GroupChildEntry};
-use crate::launch::open_file_location;
+use crate::launch::{open_file_location, shell_exec};
 use crate::layout::ItemKind;
-use crate::menu::{show_context_menu, MenuEntry};
+use crate::menu::{prompt_text_modal, show_dock_menu, MenuEntry, MenuTheme};
 use crate::settings_server;
 use alioth_core::config::Config;
 use serde_json::Value;
@@ -73,6 +73,91 @@ const CMD_FLY_PICK_CHILD_FILE: usize = 2020;
 const CMD_FLY_RESTORE_CHILD: usize = 2021;
 const CMD_FLY_PICK_GROUP_FILE: usize = 2022;
 const CMD_FLY_RESTORE_GROUP: usize = 2023;
+const CMD_FLY_RENAME_CHILD: usize = 2024;
+const CMD_FLY_RENAME_GROUP: usize = 2025;
+const CMD_FLY_ADD_FILE: usize = 2026;
+const CMD_FLY_SHARE_COPY: usize = 2027;
+const CMD_FLY_SHARE_MAIL: usize = 2028;
+const CMD_FLY_SHARE_PROPS: usize = 2029;
+const CMD_FLY_OP_BASE: usize = 2100;
+const CMD_FLY_ANIM_BASE: usize = 2120;
+const CMD_FLY_SPD_BASE: usize = 2140;
+const CMD_FLY_WINACT_BASE: usize = 2200;
+
+const FLY_OPACITIES: &[(&str, f64)] = &[
+    ("Muy Transparente (20%)", 0.20),
+    ("Cristal Suave (50%)", 0.50),
+    ("Equilibrado (75%)", 0.75),
+    ("Estándar (92%)", 0.92),
+    ("Sólido (100%)", 1.00),
+];
+const FLY_ANIMS: &[(&str, &str)] = &[
+    ("elevacion", "Elevación Seda (Ultra Fluida)"),
+    ("despliegue", "Despliegue Elástico"),
+    ("rebote_suave", "Rebote Elástico"),
+    ("zoom_suave", "Zoom Pop"),
+    ("cascada", "Cascada de Iconos"),
+    ("cortina", "Cortina Desplegable"),
+    ("energia", "Destello Cristal"),
+    ("pulso_borde", "Pulso Luminoso"),
+    ("ninguno", "Sin Animación"),
+];
+const FLY_SPEEDS: &[(f64, &str)] = &[
+    (0.5, "Lenta (0.5x)"),
+    (0.8, "Suave (0.8x)"),
+    (1.0, "Normal (1.0x)"),
+    (1.5, "Rápida (1.5x)"),
+    (2.2, "Muy Rápida (2.2x)"),
+];
+type FlyWinAction = Option<(&'static str, &'static str, &'static str, bool)>;
+const FLY_WIN_ACTIONS: &[FlyWinAction] = &[
+    Some((
+        "show_desktop",
+        "Mostrar Escritorio",
+        "Mostrar Escritorio",
+        false,
+    )),
+    Some((
+        "display_settings",
+        "Configuración de Pantalla",
+        "Pantalla",
+        false,
+    )),
+    Some((
+        "control_panel",
+        "Panel de Control",
+        "Panel de Control",
+        false,
+    )),
+    Some((
+        "settings",
+        "Configuración de Windows",
+        "Configuración",
+        false,
+    )),
+    Some((
+        "apps_features",
+        "Desinstalar Aplicaciones",
+        "Desinstalar Apps",
+        false,
+    )),
+    Some(("sound_settings", "Sonido y Volumen", "Sonido", false)),
+    Some(("network_settings", "Red e Internet", "Red", false)),
+    Some((
+        "bluetooth_settings",
+        "Bluetooth y Dispositivos",
+        "Bluetooth",
+        false,
+    )),
+    Some(("taskmgr", "Administrador de Tareas", "Admin. Tareas", false)),
+    Some(("recycle_bin", "Papelera de Reciclaje", "Papelera", false)),
+    Some(("snipping_tool", "Recortes", "Recortes", false)),
+    None,
+    Some(("lock_pc", "Bloquear Equipo", "Bloquear Equipo", false)),
+    Some(("logoff_pc", "Cerrar Sesión", "Cerrar Sesión", false)),
+    Some(("restart_pc", "Reiniciar Equipo", "Reiniciar", false)),
+    Some(("shutdown_pc", "Apagar Equipo", "Apagar", true)),
+];
 
 pub enum FlyoutEvent {
     None,
@@ -758,6 +843,9 @@ impl GroupFlyout {
         log: &mut dyn FnMut(&str),
     ) -> FlyoutEvent {
         let hit_idx = self.hit_test_child(cx, cy);
+        let menu_theme = Config::load(config_path)
+            .map(|c| MenuTheme::from_config(&c))
+            .unwrap_or(MenuTheme::Black);
         let mut entries: Vec<MenuEntry> = Vec::new();
 
         if let Some(ch) = hit_idx.and_then(|i| self.children.get(i)) {
@@ -766,68 +854,181 @@ impl GroupFlyout {
             } else {
                 ch.name.as_str()
             };
-            let open_lbl = if ch.kind == ItemKind::Action {
-                format!("Ejecutar \"{lbl_name}\"")
+            let is_action = ch.kind == ItemKind::Action;
+            let open_lbl = if is_action {
+                format!("Ejecutar {lbl_name}")
             } else {
-                format!("Abrir \"{lbl_name}\"")
+                format!("Abrir {lbl_name}")
             };
-            entries.push(MenuEntry::accent(CMD_FLY_OPEN_CHILD, open_lbl));
-            if ch.kind == ItemKind::App && !ch.target.trim().is_empty() {
-                entries.push(MenuEntry::action(
+            entries.push(MenuEntry::action_icon(
+                CMD_FLY_OPEN_CHILD,
+                open_lbl,
+                if is_action { "run" } else { "open" },
+            ));
+            if !is_action {
+                let clean_t = ch.target.trim().trim_matches('"');
+                let exists = !clean_t.is_empty() && Path::new(clean_t).exists();
+                let is_url = clean_t.to_ascii_lowercase().starts_with("http://")
+                    || clean_t.to_ascii_lowercase().starts_with("https://");
+                if exists {
+                    entries.push(MenuEntry::action_icon(
+                        CMD_FLY_OPEN_LOC,
+                        "Abrir ubicación del archivo",
+                        "folder",
+                    ));
+                }
+                if exists || is_url {
+                    let mut sh = vec![
+                        MenuEntry::action_icon(
+                            CMD_FLY_SHARE_COPY,
+                            if is_url {
+                                "Copiar enlace"
+                            } else {
+                                "Copiar ruta del archivo"
+                            },
+                            "copy",
+                        ),
+                        MenuEntry::action_icon(
+                            CMD_FLY_SHARE_MAIL,
+                            if is_url {
+                                "Enviar enlace por correo..."
+                            } else {
+                                "Enviar por correo electrónico..."
+                            },
+                            "share",
+                        ),
+                    ];
+                    if exists {
+                        sh.push(MenuEntry::separator());
+                        sh.push(MenuEntry::action_icon(
+                            CMD_FLY_SHARE_PROPS,
+                            "Propiedades de Windows...",
+                            "info",
+                        ));
+                    }
+                    entries.push(MenuEntry::submenu_icon("Compartir", "share", sh));
+                }
+            }
+            let mut edit_sub = vec![
+                MenuEntry::yellow(CMD_FLY_PICK_CHILD_ICON, "Cambiar icono...").with_icon("picture"),
+                MenuEntry::action(CMD_FLY_PICK_CHILD_FILE, "Elegir imagen desde archivo..."),
+            ];
+            if !is_action || !ch.icon_path.is_empty() {
+                edit_sub.push(
+                    MenuEntry::red(CMD_FLY_RESTORE_CHILD, "Restaurar icono original")
+                        .with_icon("undo"),
+                );
+            }
+            edit_sub.push(MenuEntry::action_icon(
+                CMD_FLY_RENAME_CHILD,
+                "Cambiar nombre...",
+                "rename",
+            ));
+            if !is_action {
+                edit_sub.push(MenuEntry::separator());
+                edit_sub.push(MenuEntry::action(
                     CMD_FLY_ADMIN_CHILD,
                     "Ejecutar como administrador",
                 ));
-                let clean_t = ch.target.trim().trim_matches('"');
-                if Path::new(clean_t).exists() {
-                    entries.push(MenuEntry::action(
-                        CMD_FLY_OPEN_LOC,
-                        "Abrir ubicación del archivo",
-                    ));
-                }
             }
-            entries.push(MenuEntry::separator());
-            entries.push(MenuEntry::yellow(
-                CMD_FLY_PICK_CHILD_ICON,
-                "Cambiar icono...",
-            ));
-            entries.push(MenuEntry::action(
-                CMD_FLY_PICK_CHILD_FILE,
-                "Elegir imagen desde archivo...",
-            ));
-            entries.push(MenuEntry::red(
-                CMD_FLY_RESTORE_CHILD,
-                "Restaurar icono original",
-            ));
-            entries.push(MenuEntry::action(
+            edit_sub.push(MenuEntry::separator());
+            edit_sub.push(MenuEntry::action_icon(
                 CMD_FLY_EXTRACT_CHILD,
                 "Sacar a la Dockbar",
+                "unpin",
             ));
-            entries.push(MenuEntry::red(
+            edit_sub.push(MenuEntry::danger_icon(
                 CMD_FLY_REMOVE_CHILD,
                 "Quitar de esta carpeta",
+                "delete",
             ));
+            entries.push(MenuEntry::submenu_icon("Editar elemento", "more", edit_sub));
             entries.push(MenuEntry::separator());
         }
 
-        entries.push(MenuEntry::header("Opciones de carpeta"));
-        entries.push(MenuEntry::yellow(
-            CMD_FLY_PICK_GROUP_ICON,
-            "Cambiar icono de la carpeta...",
+        let folder_sub = vec![
+            MenuEntry::action_icon(CMD_FLY_ADD_FILE, "Añadir archivo a esta carpeta...", "add"),
+            MenuEntry::yellow(CMD_FLY_PICK_GROUP_ICON, "Cambiar icono de la carpeta...")
+                .with_icon("picture"),
+            MenuEntry::action(CMD_FLY_PICK_GROUP_FILE, "Elegir imagen desde archivo..."),
+            MenuEntry::red(
+                CMD_FLY_RESTORE_GROUP,
+                "Restaurar icono original de la carpeta",
+            )
+            .with_icon("undo"),
+            MenuEntry::action_icon(
+                CMD_FLY_RENAME_GROUP,
+                "Cambiar nombre de la carpeta...",
+                "rename",
+            ),
+            MenuEntry::action(CMD_FLY_UNGROUP, "Desagrupar todos los elementos"),
+        ];
+        entries.push(MenuEntry::submenu_icon(
+            "Opciones de carpeta",
+            "folder",
+            folder_sub,
         ));
-        entries.push(MenuEntry::action(
-            CMD_FLY_PICK_GROUP_FILE,
-            "Elegir imagen desde archivo...",
+        entries.push(MenuEntry::submenu_icon(
+            "Transparencia de carpeta",
+            "style",
+            FLY_OPACITIES
+                .iter()
+                .enumerate()
+                .map(|(k, (lbl, val))| {
+                    MenuEntry::checked(
+                        CMD_FLY_OP_BASE + k,
+                        *lbl,
+                        (f64::from(self.style.bg_opacity) - *val).abs() < 0.08,
+                    )
+                })
+                .collect(),
         ));
-        entries.push(MenuEntry::red(
-            CMD_FLY_RESTORE_GROUP,
-            "Restaurar icono original de la carpeta",
+        entries.push(MenuEntry::submenu_icon(
+            "Animación al desplegar",
+            "style",
+            FLY_ANIMS
+                .iter()
+                .enumerate()
+                .map(|(k, (key, lbl))| {
+                    MenuEntry::checked(CMD_FLY_ANIM_BASE + k, *lbl, self.style.anim_style == *key)
+                })
+                .collect(),
         ));
-        entries.push(MenuEntry::action(
-            CMD_FLY_UNGROUP,
-            "Desagrupar todos los elementos",
+        entries.push(MenuEntry::submenu_icon(
+            "Rapidez de animación",
+            "size",
+            FLY_SPEEDS
+                .iter()
+                .enumerate()
+                .map(|(k, (val, lbl))| {
+                    MenuEntry::checked(
+                        CMD_FLY_SPD_BASE + k,
+                        *lbl,
+                        (self.style.anim_speed - *val).abs() < 0.15,
+                    )
+                })
+                .collect(),
+        ));
+        entries.push(MenuEntry::submenu_icon(
+            "Añadir acción de Windows",
+            "windows",
+            FLY_WIN_ACTIONS
+                .iter()
+                .enumerate()
+                .map(|(k, entry)| match entry {
+                    Some((_, lbl, _, danger)) => {
+                        if *danger {
+                            MenuEntry::danger(CMD_FLY_WINACT_BASE + k, *lbl)
+                        } else {
+                            MenuEntry::action(CMD_FLY_WINACT_BASE + k, *lbl)
+                        }
+                    }
+                    None => MenuEntry::separator(),
+                })
+                .collect(),
         ));
         entries.push(MenuEntry::separator());
-        entries.push(MenuEntry::action(CMD_FLY_CLOSE, "Cerrar carpeta"));
+        entries.push(MenuEntry::action_icon(CMD_FLY_CLOSE, "Cerrar", "close"));
 
         let mut pt = POINT {
             x: cx.round() as i32,
@@ -837,8 +1038,7 @@ impl GroupFlyout {
         unsafe {
             let _ = ClientToScreen(self.hwnd, &mut pt);
         }
-        let cmd =
-            show_context_menu(gfx, self.hwnd, pt, &entries, self.style.bg_opacity).unwrap_or(0);
+        let cmd = show_dock_menu(gfx, self.hwnd, pt, &entries, menu_theme).unwrap_or(0);
         self.menu_open = false;
         self.mouse_was_released = false;
         self.esc_was_released = false;
@@ -866,6 +1066,130 @@ impl GroupFlyout {
             CMD_FLY_OPEN_LOC => {
                 if let Some(ch) = hit_idx.and_then(|i| self.children.get(i)) {
                     open_file_location(&ch.target, log);
+                }
+            }
+            CMD_FLY_SHARE_COPY => {
+                if let Some(ch) = hit_idx.and_then(|i| self.children.get(i)) {
+                    crate::app_catalog::copy_text_to_clipboard(ch.target.trim().trim_matches('"'));
+                }
+            }
+            CMD_FLY_SHARE_MAIL => {
+                if let Some(ch) = hit_idx.and_then(|i| self.children.get(i)) {
+                    let uri = format!(
+                        "mailto:?subject={}&body={}",
+                        ch.name.replace(' ', "%20"),
+                        ch.target.trim().trim_matches('"').replace(' ', "%20")
+                    );
+                    let _ = shell_exec("open", &uri, "", "Correo", log);
+                }
+            }
+            CMD_FLY_SHARE_PROPS => {
+                if let Some(ch) = hit_idx.and_then(|i| self.children.get(i)) {
+                    let _ = shell_exec(
+                        "properties",
+                        ch.target.trim().trim_matches('"'),
+                        "",
+                        "Propiedades",
+                        log,
+                    );
+                }
+            }
+            CMD_FLY_RENAME_CHILD => {
+                if let Some(ch) = hit_idx.and_then(|i| self.children.get(i)).cloned() {
+                    if let Some(new_name) = prompt_text_modal(
+                        gfx,
+                        self.hwnd,
+                        "Cambiar Nombre",
+                        "Nuevo nombre del elemento:",
+                        &ch.name,
+                        menu_theme,
+                    ) {
+                        if rename_in_config(config_path, &self.group_id, Some(&ch.id), &new_name)
+                            .is_ok()
+                        {
+                            return FlyoutEvent::ReloadConfig;
+                        }
+                    }
+                }
+            }
+            CMD_FLY_RENAME_GROUP => {
+                if let Some(new_name) = prompt_text_modal(
+                    gfx,
+                    self.hwnd,
+                    "Renombrar Carpeta",
+                    "Nuevo nombre de la carpeta:",
+                    "",
+                    menu_theme,
+                ) {
+                    if rename_in_config(config_path, &self.group_id, None, &new_name).is_ok() {
+                        return FlyoutEvent::ReloadConfig;
+                    }
+                }
+            }
+            CMD_FLY_ADD_FILE => {
+                if let Some(path) = settings_server::open_file_dialog(
+                    "Añadir archivo a la carpeta",
+                    "Programas y archivos (*.exe;*.lnk;*.bat;*.cmd)\0*.exe;*.lnk;*.bat;*.cmd\0Todos los archivos (*.*)\0*.*\0\0",
+                ) {
+                    let name = Path::new(&path)
+                        .file_stem()
+                        .and_then(|s| s.to_str())
+                        .unwrap_or("Aplicación")
+                        .to_string();
+                    let cache_dir = alioth_core::paths::app_dir().join("cache").join("icons");
+                    let icon =
+                        crate::icon_extract::extract_icon_to_png(&path, "", &cache_dir, 128)
+                            .map(|p| p.to_string_lossy().into_owned())
+                            .unwrap_or_default();
+                    let new_child = serde_json::json!({
+                        "id": format!("ch_{:x}", std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0) & 0xFFFF_FFFF_FFFF),
+                        "type": "app",
+                        "name": name,
+                        "target": path,
+                        "args": "",
+                        "icon_path": icon,
+                        "run_as_admin": false
+                    });
+                    if add_child_in_config(config_path, &self.group_id, new_child).is_ok() {
+                        return FlyoutEvent::ReloadConfig;
+                    }
+                }
+            }
+            c if (CMD_FLY_OP_BASE..CMD_FLY_OP_BASE + FLY_OPACITIES.len()).contains(&c) => {
+                let v = FLY_OPACITIES[c - CMD_FLY_OP_BASE].1;
+                if set_appearance_opt(config_path, "folder_bg_opacity", serde_json::json!(v))
+                    .is_ok()
+                {
+                    return FlyoutEvent::ReloadConfig;
+                }
+            }
+            c if (CMD_FLY_ANIM_BASE..CMD_FLY_ANIM_BASE + FLY_ANIMS.len()).contains(&c) => {
+                let k = FLY_ANIMS[c - CMD_FLY_ANIM_BASE].0;
+                if set_appearance_opt(config_path, "folder_open_animation", serde_json::json!(k))
+                    .is_ok()
+                {
+                    return FlyoutEvent::ReloadConfig;
+                }
+            }
+            c if (CMD_FLY_SPD_BASE..CMD_FLY_SPD_BASE + FLY_SPEEDS.len()).contains(&c) => {
+                let v = FLY_SPEEDS[c - CMD_FLY_SPD_BASE].0;
+                if set_appearance_opt(config_path, "folder_open_anim_speed", serde_json::json!(v))
+                    .is_ok()
+                {
+                    return FlyoutEvent::ReloadConfig;
+                }
+            }
+            c if (CMD_FLY_WINACT_BASE..CMD_FLY_WINACT_BASE + FLY_WIN_ACTIONS.len()).contains(&c) => {
+                if let Some((t, _, n, _)) = FLY_WIN_ACTIONS[c - CMD_FLY_WINACT_BASE] {
+                    let act = serde_json::json!({
+                        "id": format!("act_{:x}", std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0) & 0xFFFF_FFFF_FFFF),
+                        "type": "action",
+                        "name": n,
+                        "action_type": t
+                    });
+                    if add_child_in_config(config_path, &self.group_id, act).is_ok() {
+                        return FlyoutEvent::ReloadConfig;
+                    }
                 }
             }
             CMD_FLY_PICK_CHILD_ICON => {
@@ -1986,6 +2310,89 @@ fn build_caret_geometry(
             .map_err(|e| format!("GeometrySink::Close: {e}"))?;
     }
     Ok(geom)
+}
+
+fn rename_in_config(
+    config_path: &Path,
+    group_id: &str,
+    child_id: Option<&str>,
+    name: &str,
+) -> Result<(), String> {
+    Config::mutate_file(config_path, |root| {
+        let items = root
+            .get_mut("items")
+            .and_then(|v| v.as_array_mut())
+            .ok_or_else(|| "items inválido".to_string())?;
+        let grp = items
+            .iter_mut()
+            .find(|it| it.get("id").and_then(|v| v.as_str()) == Some(group_id))
+            .and_then(|v| v.as_object_mut())
+            .ok_or_else(|| "carpeta no encontrada".to_string())?;
+        let Some(cid) = child_id else {
+            grp.insert("name".to_string(), serde_json::json!(name));
+            return Ok(());
+        };
+        let key = if grp.contains_key("items") {
+            "items"
+        } else {
+            "children"
+        };
+        let child = grp
+            .get_mut(key)
+            .and_then(|v| v.as_array_mut())
+            .and_then(|a| {
+                a.iter_mut()
+                    .find(|c| c.get("id").and_then(|v| v.as_str()) == Some(cid))
+            })
+            .and_then(|v| v.as_object_mut())
+            .ok_or_else(|| "hijo no encontrado".to_string())?;
+        child.insert("name".to_string(), serde_json::json!(name));
+        Ok(())
+    })
+    .map(|_| ())
+}
+
+fn add_child_in_config(config_path: &Path, group_id: &str, child: Value) -> Result<(), String> {
+    Config::mutate_file(config_path, |root| {
+        let items = root
+            .get_mut("items")
+            .and_then(|v| v.as_array_mut())
+            .ok_or_else(|| "items inválido".to_string())?;
+        let grp = items
+            .iter_mut()
+            .find(|it| it.get("id").and_then(|v| v.as_str()) == Some(group_id))
+            .and_then(|v| v.as_object_mut())
+            .ok_or_else(|| "carpeta no encontrada".to_string())?;
+        let key = if grp.contains_key("children") && !grp.contains_key("items") {
+            "children"
+        } else {
+            "items"
+        };
+        let arr = grp
+            .entry(key.to_string())
+            .or_insert_with(|| Value::Array(Vec::new()));
+        if let Some(a) = arr.as_array_mut() {
+            a.push(child);
+        }
+        Ok(())
+    })
+    .map(|_| ())
+}
+
+fn set_appearance_opt(config_path: &Path, key: &str, val: Value) -> Result<(), String> {
+    Config::mutate_file(config_path, |root| {
+        let obj = root
+            .as_object_mut()
+            .ok_or_else(|| "Config inválida".to_string())?;
+        let app = obj
+            .entry("appearance".to_string())
+            .or_insert_with(|| Value::Object(serde_json::Map::new()));
+        if let Some(m) = app.as_object_mut() {
+            m.insert(key.to_string(), val);
+        }
+        Ok(())
+    })
+    .map(|_| ())
 }
 
 /// Fija `icon_path` de la carpeta (o de uno de sus hijos si se indica `child_id`).

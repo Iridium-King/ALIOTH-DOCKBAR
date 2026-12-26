@@ -1,8 +1,9 @@
 use crate::desktop_widgets::{
     commit_all_inline_edits, draw_widget_card, handle_notes_typing, handle_todo_typing,
     handle_todo_wheel, handle_widget_click, handle_widget_lbuttonup, handle_widget_mousemove,
-    handle_widget_right_click, sync_todo_tooltip, widget_natural_size, SharedWidgetRuntime,
-    WidgetClickOutcome, WidgetMoveOutcome,
+    handle_widget_right_click, handle_widget_wheel, sync_todo_tooltip,
+    widget_natural_size_with_runtime, PanelWidgetContext, SharedWidgetRuntime, WidgetClickOutcome,
+    WidgetMoveOutcome,
 };
 use crate::effects::set_rgba;
 use crate::gfx::{parse_hex_rgb, GfxContext, WindowSurface};
@@ -112,6 +113,8 @@ pub struct SidePanelConfig {
     pub widget_opacity: f32,
     pub panel_style: String,
     pub panel_color: String,
+    pub widget_style: String,
+    pub widget_color: String,
     pub panel_bg_image: String,
     pub panel_bg_image_dim: f32,
     pub pinned_open: bool,
@@ -245,6 +248,8 @@ impl SidePanelConfig {
             widget_opacity: get_f("widget_opacity", 0.78).clamp(0.15, 1.0),
             panel_style: get_s("panel_style", "cristal").to_ascii_lowercase(),
             panel_color: get_s("panel_color", ""),
+            widget_style: get_s("widget_style", "").to_ascii_lowercase(),
+            widget_color: get_s("widget_color", ""),
             panel_bg_image: get_s("panel_bg_image", ""),
             panel_bg_image_dim: get_f("panel_bg_image_dim", 0.42).clamp(0.0, 0.9),
             pinned_open: get_b("pinned_open", false),
@@ -299,6 +304,8 @@ impl SidePanelsController {
             widget_opacity: 0.78,
             panel_style: "cristal".into(),
             panel_color: String::new(),
+            widget_style: String::new(),
+            widget_color: String::new(),
             panel_bg_image: String::new(),
             panel_bg_image_dim: 0.42,
             pinned_open: false,
@@ -392,6 +399,9 @@ impl SidePanelsController {
         log: &mut dyn FnMut(&str),
     ) {
         runtime.dock_hwnd = dock_hwnd;
+        if !runtime.alerts.is_loaded() {
+            runtime.alerts.load_from_config(cfg);
+        }
         self.left_cfg = SidePanelConfig::from_config(cfg, PanelSide::Left);
         self.right_cfg = SidePanelConfig::from_config(cfg, PanelSide::Right);
 
@@ -1280,8 +1290,9 @@ impl SidePanelDrawer {
         let mut cur_y = content_top - self.scroll_y;
         let mut out = Vec::new();
         let mut total_h = 0.0f32;
+        let rt_ref = unsafe { self.runtime.as_ref() };
         for wid in self.sp_cfg.active_widgets(&self.active_tab_id) {
-            let (_, wh) = widget_natural_size(&self.cfg, wid, Some(inner_w));
+            let (_, wh) = widget_natural_size_with_runtime(&self.cfg, wid, Some(inner_w), rt_ref);
             out.push((
                 wid.clone(),
                 D2D_RECT_F {
@@ -1480,6 +1491,13 @@ impl SidePanelDrawer {
                 if wrect.bottom < clip_r.top || wrect.top > clip_r.bottom {
                     continue;
                 }
+                let pctx = PanelWidgetContext {
+                    widget_style: self.sp_cfg.widget_style.clone(),
+                    widget_color: self.sp_cfg.widget_color.clone(),
+                    panel_style: self.sp_cfg.panel_style.clone(),
+                    panel_color: self.sp_cfg.panel_color.clone(),
+                    widget_opacity: self.sp_cfg.widget_opacity,
+                };
                 draw_widget_card(
                     ctx,
                     gfx,
@@ -1489,7 +1507,7 @@ impl SidePanelDrawer {
                     wid,
                     *wrect,
                     rt,
-                    Some(self.sp_cfg.widget_opacity),
+                    Some(&pctx),
                     log,
                 );
             }
@@ -2056,7 +2074,9 @@ unsafe extern "system" fn panel_wndproc(
                     unsafe { sync_todo_tooltip(&*st.gfx, &st.cfg, rt) };
                 }
 
-                if active_widgets.iter().any(|w| w == "stopwatch") && rt.sw_running {
+                if active_widgets.iter().any(|w| w == "stopwatch")
+                    && (rt.sw_running || rt.alerts.has_active_schedules())
+                {
                     need_repaint = true;
                 } else if st.last_refresh_at.elapsed() >= Duration::from_secs(2) {
                     if active_widgets.iter().any(|w| {
@@ -2076,6 +2096,7 @@ unsafe extern "system" fn panel_wndproc(
                 let is_busy = st.is_resizing
                     || st.is_scrolling
                     || menu_open
+                    || rt.sw_confirming_alarm
                     || rt.has_active_inline_edit()
                     || rt.todo_drag_active;
                 if !st.sp_cfg.pinned_open {
@@ -2374,12 +2395,24 @@ unsafe extern "system" fn panel_wndproc(
             let over_todo = stacked
                 .iter()
                 .any(|(wid, r)| wid == "todo_list" && pt_in_f(lx, ly, *r));
-            if over_todo && max_scroll < 2.0 {
-                let lines = i32::from(delta) / 120;
-                if lines != 0 && unsafe { handle_todo_wheel(&st.cfg, lines, &mut *st.runtime) } {
-                    st.render(&mut noop);
-                    return windows::Win32::Foundation::LRESULT(0);
-                }
+            let over_sw = stacked
+                .iter()
+                .any(|(wid, r)| wid == "stopwatch" && pt_in_f(lx, ly, *r));
+            let lines = i32::from(delta) / 120;
+            if over_sw
+                && lines != 0
+                && unsafe { handle_widget_wheel(&st.cfg, "stopwatch", lines, &mut *st.runtime) }
+            {
+                st.render(&mut noop);
+                return windows::Win32::Foundation::LRESULT(0);
+            }
+            if over_todo
+                && max_scroll < 2.0
+                && lines != 0
+                && unsafe { handle_todo_wheel(&st.cfg, lines, &mut *st.runtime) }
+            {
+                st.render(&mut noop);
+                return windows::Win32::Foundation::LRESULT(0);
             }
             let next =
                 (st.scroll_y - (f32::from(delta) / 120.0) * (60.0 * st.dpi)).clamp(0.0, max_scroll);
@@ -2543,6 +2576,7 @@ unsafe extern "system" fn panel_wndproc(
                         cur_pt,
                         rt,
                         st.dock_hwnd,
+                        Some(st.side.key()),
                         &mut noop,
                     );
                     if wid == "todo_list" && rt.todo_drag_task_id.is_some() {
@@ -2595,6 +2629,7 @@ unsafe extern "system" fn panel_wndproc(
                             pt,
                             &mut *st.runtime,
                             st.dock_hwnd,
+                            Some(st.side.key()),
                             &mut noop,
                         )
                     } {

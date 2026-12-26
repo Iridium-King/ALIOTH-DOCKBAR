@@ -4,7 +4,7 @@ use crate::gfx::{parse_hex_rgb, GfxContext, WindowSurface};
 use crate::icon_extract;
 use crate::icons::load_png_bitmap;
 use crate::launch::shell_exec;
-use crate::menu::{show_context_menu, MenuEntry};
+use crate::menu::{prompt_text_modal, show_dock_menu, MenuEntry, MenuTheme, MenuTile};
 use crate::settings_server::{self, WM_APP_RELOAD_CONFIG};
 use crate::surface::{paint_surface_d2d, set_native_blur, surface_style_spec, system_dpi_scale};
 use alioth_core::config::Config;
@@ -29,7 +29,11 @@ use windows::Win32::Graphics::Gdi::{
 };
 use windows::Win32::Graphics::Imaging::{CLSID_WICImagingFactory, IWICImagingFactory};
 use windows::Win32::System::Com::{CoCreateInstance, CLSCTX_INPROC_SERVER};
+use windows::Win32::System::DataExchange::{
+    CloseClipboard, EmptyClipboard, OpenClipboard, RegisterClipboardFormatW, SetClipboardData,
+};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalUnlock, GMEM_MOVEABLE};
 use windows::Win32::UI::Input::KeyboardAndMouse::{TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT};
 use windows::Win32::UI::Shell::{
     SHEmptyRecycleBinW, ShellExecuteExW, SEE_MASK_INVOKEIDLIST, SHELLEXECUTEINFOW,
@@ -170,6 +174,8 @@ pub struct DesktopGroupSpec {
     pub tooltip_bg_opacity: f32,
     pub tooltip_border: (u8, u8, u8),
     pub tooltip_radius: f32,
+    pub menu_theme: MenuTheme,
+    pub config_path: PathBuf,
 }
 
 pub struct DesktopGroupsController {
@@ -566,6 +572,8 @@ impl DesktopGroupsController {
                 tooltip_bg_opacity,
                 tooltip_border,
                 tooltip_radius,
+                menu_theme: MenuTheme::from_config(cfg),
+                config_path: config_path.to_path_buf(),
             });
         }
 
@@ -637,6 +645,8 @@ impl DesktopGroupsController {
                     tooltip_bg_opacity,
                     tooltip_border,
                     tooltip_radius,
+                    menu_theme: MenuTheme::from_config(cfg),
+                    config_path: config_path.to_path_buf(),
                 });
             }
         }
@@ -1568,6 +1578,392 @@ fn show_item_properties(owner: HWND, target: &str) {
     }
 }
 
+const CMD_DG_OPEN: usize = 1;
+const CMD_DG_CONFIG: usize = 2;
+const CMD_DG_EMPTY_BIN: usize = 3;
+const CMD_DG_SHOW_EXPLORER: usize = 4;
+const CMD_DG_PROPERTIES: usize = 5;
+const CMD_DG_ALIGN_GRID: usize = 6;
+const CMD_DG_REFRESH: usize = 7;
+const CMD_DG_LAYER_FRONT: usize = 8;
+const CMD_DG_LAYER_BACK: usize = 9;
+const CMD_DG_WALLPAPER: usize = 10;
+const CMD_DG_CUT: usize = 11;
+const CMD_DG_COPY: usize = 12;
+const CMD_DG_RENAME: usize = 13;
+const CMD_DG_CHANGE_ICON: usize = 14;
+const CMD_DG_RESET_ICON: usize = 15;
+const CMD_DG_REMOVE_FROM_GROUP: usize = 16;
+const CMD_DG_DELETE_GROUP: usize = 17;
+const CMD_DG_MOVE_DESKTOP: usize = 18;
+const CMD_DG_MOVE_NEW_GROUP: usize = 19;
+const CMD_DG_MOVE_GROUP_BASE: usize = 100;
+
+#[repr(C)]
+struct DropFilesHeader {
+    p_files: u32,
+    pt_x: i32,
+    pt_y: i32,
+    f_nc: i32,
+    f_wide: i32,
+}
+
+fn set_clipboard_files(owner_hwnd: HWND, paths: &[String], cut: bool) -> bool {
+    let valid: Vec<&str> = paths
+        .iter()
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty() && !s.starts_with("shell:") && !s.starts_with("http"))
+        .collect();
+    if valid.is_empty() {
+        return false;
+    }
+    let mut wide: Vec<u16> = Vec::new();
+    for p in &valid {
+        wide.extend(p.encode_utf16());
+        wide.push(0);
+    }
+    wide.push(0);
+    let hdr_bytes = std::mem::size_of::<DropFilesHeader>();
+    let total_bytes = hdr_bytes + wide.len() * 2;
+    let Ok(hmem) = (unsafe { GlobalAlloc(GMEM_MOVEABLE, total_bytes) }) else {
+        return false;
+    };
+    let ptr = unsafe { GlobalLock(hmem) } as *mut u8;
+    if ptr.is_null() {
+        return false;
+    }
+    unsafe {
+        let hdr = DropFilesHeader {
+            p_files: hdr_bytes as u32,
+            pt_x: 0,
+            pt_y: 0,
+            f_nc: 0,
+            f_wide: 1,
+        };
+        std::ptr::copy_nonoverlapping(&hdr as *const DropFilesHeader as *const u8, ptr, hdr_bytes);
+        std::ptr::copy_nonoverlapping(
+            wide.as_ptr() as *const u8,
+            ptr.add(hdr_bytes),
+            wide.len() * 2,
+        );
+        let _ = GlobalUnlock(hmem);
+    }
+    let opened = unsafe { OpenClipboard(Some(owner_hwnd)) }.is_ok();
+    if !opened {
+        return false;
+    }
+    unsafe {
+        let _ = EmptyClipboard();
+        // CF_HDROP = 15
+        let _ = SetClipboardData(15, Some(windows::Win32::Foundation::HANDLE(hmem.0)));
+        let fmt = RegisterClipboardFormatW(w!("Preferred DropEffect"));
+        if fmt != 0 {
+            if let Ok(heff) = GlobalAlloc(GMEM_MOVEABLE, 4) {
+                let eptr = GlobalLock(heff) as *mut u32;
+                if !eptr.is_null() {
+                    // DROPEFFECT_MOVE = 2, DROPEFFECT_COPY = 1
+                    *eptr = if cut { 2 } else { 1 };
+                    let _ = GlobalUnlock(heff);
+                    let _ = SetClipboardData(fmt, Some(windows::Win32::Foundation::HANDLE(heff.0)));
+                }
+            }
+        }
+        let _ = CloseClipboard();
+    }
+    true
+}
+
+fn load_groups_list(config_path: &Path) -> Vec<(String, String)> {
+    let Ok(cfg) = Config::load(config_path) else {
+        return Vec::new();
+    };
+    cfg.raw_data()
+        .pointer("/widgets/desktop_groups/groups")
+        .and_then(|v| v.as_array())
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|g| {
+                    let id = g.get("id").and_then(|v| v.as_str())?.to_string();
+                    let name = g
+                        .get("name")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("Grupo")
+                        .to_string();
+                    Some((id, name))
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+fn build_move_submenu(
+    config_path: &Path,
+    exclude_group_id: Option<&str>,
+    include_desktop: bool,
+) -> Vec<MenuEntry> {
+    let mut sub = Vec::new();
+    if include_desktop {
+        sub.push(MenuEntry::action(CMD_DG_MOVE_DESKTOP, "Escritorio").with_icon("desktop"));
+        sub.push(MenuEntry::separator());
+    }
+    let groups = load_groups_list(config_path);
+    for (gi, (gid, gname)) in groups.iter().enumerate() {
+        if exclude_group_id.is_some_and(|ex| ex == gid) {
+            continue;
+        }
+        sub.push(MenuEntry::action(CMD_DG_MOVE_GROUP_BASE + gi, gname).with_icon("folder"));
+    }
+    if !groups.is_empty() {
+        sub.push(MenuEntry::separator());
+    }
+    sub.push(MenuEntry::action(CMD_DG_MOVE_NEW_GROUP, "Nuevo grupo…").with_icon("add"));
+    sub
+}
+
+fn append_desktop_options(entries: &mut Vec<MenuEntry>, align_to_grid: bool) {
+    if !entries.is_empty() {
+        entries.push(MenuEntry::separator());
+    }
+    entries
+        .push(MenuEntry::action(CMD_DG_REFRESH, "Actualizar escritorio\tF5").with_icon("refresh"));
+    entries.push(
+        MenuEntry::checked(
+            CMD_DG_ALIGN_GRID,
+            "Alinear iconos a la cuadrícula",
+            align_to_grid,
+        )
+        .with_icon("icons"),
+    );
+    entries.push(
+        MenuEntry::action(CMD_DG_LAYER_FRONT, "Traer iconos al frente de los widgets")
+            .with_icon("up"),
+    );
+    entries.push(
+        MenuEntry::action(CMD_DG_LAYER_BACK, "Enviar iconos detrás de los widgets")
+            .with_icon("down"),
+    );
+    entries.push(MenuEntry::separator());
+    entries.push(
+        MenuEntry::action(CMD_DG_WALLPAPER, "Cambiar fondo de escritorio…").with_icon("picture"),
+    );
+    entries
+        .push(MenuEntry::action(CMD_DG_CONFIG, "Configurar Escritorio +…").with_icon("settings"));
+}
+
+fn post_dg_reload(dock_hwnd: HWND) {
+    if !dock_hwnd.0.is_null() {
+        unsafe {
+            let _ = PostMessageW(Some(dock_hwnd), WM_APP_RELOAD_CONFIG, WPARAM(0), LPARAM(0));
+        }
+    }
+}
+
+fn rename_file_or_folder_path(path_str: &str, new_name: &str) -> bool {
+    let p = Path::new(path_str);
+    let clean = new_name.trim();
+    if clean.is_empty() || clean.contains(['\\', '/', ':', '*', '?', '"', '<', '>', '|']) {
+        return false;
+    }
+    let Some(parent) = p.parent() else {
+        return false;
+    };
+    let dest = parent.join(clean);
+    if dest.exists() {
+        return false;
+    }
+    std::fs::rename(p, dest).is_ok()
+}
+
+fn move_target_into_group(
+    config_path: &Path,
+    source_group_id: Option<&str>,
+    target_paths: &[String],
+    dest_group_id: &str,
+) -> bool {
+    Config::mutate_file(config_path, |root| {
+        let mut extracted: Vec<serde_json::Value> = Vec::new();
+        if let Some(src_gid) = source_group_id {
+            if let Some(groups) = root
+                .pointer_mut("/widgets/desktop_groups/groups")
+                .and_then(|v| v.as_array_mut())
+            {
+                if let Some(src_g) = groups
+                    .iter_mut()
+                    .find(|g| g.get("id").and_then(|v| v.as_str()) == Some(src_gid))
+                {
+                    if let Some(items) = src_g.get_mut("items").and_then(|v| v.as_array_mut()) {
+                        let mut kept = Vec::new();
+                        for it in items.drain(..) {
+                            let t = it
+                                .get("target")
+                                .or_else(|| it.get("path"))
+                                .and_then(|v| v.as_str())
+                                .unwrap_or("");
+                            if target_paths.iter().any(|tp| tp.eq_ignore_ascii_case(t)) {
+                                extracted.push(it);
+                            } else {
+                                kept.push(it);
+                            }
+                        }
+                        *items = kept;
+                    }
+                }
+            }
+        } else {
+            for tp in target_paths {
+                let name = Path::new(tp)
+                    .file_stem()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("Elemento")
+                    .to_string();
+                extracted.push(json!({ "name": name, "target": tp, "args": "", "icon_path": "" }));
+            }
+        }
+        if let Some(groups) = root
+            .pointer_mut("/widgets/desktop_groups/groups")
+            .and_then(|v| v.as_array_mut())
+        {
+            if let Some(dst_g) = groups
+                .iter_mut()
+                .find(|g| g.get("id").and_then(|v| v.as_str()) == Some(dest_group_id))
+            {
+                if !dst_g.get("items").is_some_and(|v| v.is_array()) {
+                    dst_g["items"] = json!([]);
+                }
+                if let Some(items) = dst_g.get_mut("items").and_then(|v| v.as_array_mut()) {
+                    items.extend(extracted);
+                }
+            }
+        }
+        Ok(())
+    })
+    .is_ok()
+}
+
+fn remove_paths_from_group(config_path: &Path, group_id: &str, target_paths: &[String]) -> bool {
+    Config::mutate_file(config_path, |root| {
+        if let Some(groups) = root
+            .pointer_mut("/widgets/desktop_groups/groups")
+            .and_then(|v| v.as_array_mut())
+        {
+            if let Some(g) = groups
+                .iter_mut()
+                .find(|g| g.get("id").and_then(|v| v.as_str()) == Some(group_id))
+            {
+                if let Some(items) = g.get_mut("items").and_then(|v| v.as_array_mut()) {
+                    items.retain(|it| {
+                        let t = it
+                            .get("target")
+                            .or_else(|| it.get("path"))
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("");
+                        !target_paths.iter().any(|tp| tp.eq_ignore_ascii_case(t))
+                    });
+                }
+            }
+        }
+        Ok(())
+    })
+    .is_ok()
+}
+
+fn create_new_group_with_paths(
+    config_path: &Path,
+    name: &str,
+    source_group_id: Option<&str>,
+    target_paths: &[String],
+) -> bool {
+    let ts = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis())
+        .unwrap_or(1);
+    let new_gid = format!("grp_{ts}");
+    if Config::mutate_file(config_path, |root| {
+        if !root
+            .pointer("/widgets/desktop_groups/groups")
+            .is_some_and(|v| v.is_array())
+        {
+            root["widgets"]["desktop_groups"]["groups"] = json!([]);
+        }
+        if let Some(groups) = root
+            .pointer_mut("/widgets/desktop_groups/groups")
+            .and_then(|v| v.as_array_mut())
+        {
+            groups.push(json!({ "id": new_gid, "name": name.trim(), "items": [] }));
+        }
+        Ok(())
+    })
+    .is_ok()
+    {
+        return move_target_into_group(config_path, source_group_id, target_paths, &new_gid);
+    }
+    false
+}
+
+fn handle_desktop_option_cmd(
+    picked: usize,
+    config_path: &Path,
+    align_to_grid: bool,
+    dock_hwnd: HWND,
+) -> bool {
+    match picked {
+        CMD_DG_REFRESH => {
+            restore_explorer_desktop_icons();
+            post_dg_reload(dock_hwnd);
+            true
+        }
+        CMD_DG_ALIGN_GRID => {
+            let next_grid = !align_to_grid;
+            if Config::mutate_file(config_path, |root| {
+                root["widgets"]["desktop_groups"]["align_to_grid"] = json!(next_grid);
+                Ok(())
+            })
+            .is_ok()
+            {
+                post_dg_reload(dock_hwnd);
+            }
+            true
+        }
+        CMD_DG_LAYER_FRONT | CMD_DG_LAYER_BACK => {
+            let layer = if picked == CMD_DG_LAYER_FRONT {
+                "front"
+            } else {
+                "back"
+            };
+            if Config::mutate_file(config_path, |root| {
+                root["widgets"]["desktop_groups"]["icon_layer"] = json!(layer);
+                Ok(())
+            })
+            .is_ok()
+            {
+                post_dg_reload(dock_hwnd);
+            }
+            true
+        }
+        CMD_DG_WALLPAPER => {
+            let _ = settings_server::open_settings_ui(
+                config_path,
+                dock_hwnd.0 as usize,
+                None,
+                None,
+                Some("desktop_wallpaper"),
+            );
+            true
+        }
+        CMD_DG_CONFIG => {
+            let _ = settings_server::open_settings_ui(
+                config_path,
+                dock_hwnd.0 as usize,
+                None,
+                None,
+                Some("desktop_groups"),
+            );
+            true
+        }
+        _ => false,
+    }
+}
+
 unsafe extern "system" fn group_card_wndproc(
     hwnd: HWND,
     msg: u32,
@@ -1712,37 +2108,82 @@ unsafe extern "system" fn group_card_wndproc(
                 && !primary_target.is_empty()
                 && !primary_target.starts_with("shell:")
                 && !primary_target.starts_with("http");
+            let all_paths: Vec<String> = st
+                .spec
+                .items
+                .iter()
+                .map(|it| it.target.clone())
+                .filter(|t| !t.is_empty() && !t.starts_with("shell:") && !t.starts_with("http"))
+                .collect();
 
-            let mut entries = vec![
-                MenuEntry::header(&st.spec.name),
-                MenuEntry::action(
-                    1,
-                    if st.spec.is_group {
-                        "Abrir grupo"
-                    } else {
-                        "Abrir"
-                    },
-                ),
-            ];
+            let mut entries = Vec::new();
             if is_recycle {
-                entries.push(MenuEntry::danger(3, "Vaciar Papelera de reciclaje"));
-            } else if is_local_item {
-                entries.push(MenuEntry::action(4, "Abrir ubicación del archivo"));
-                entries.push(MenuEntry::action(5, "Propiedades"));
+                // Papelera: exclusivamente 3 opciones como Python v2.9.0
+                entries.push(MenuEntry::action(CMD_DG_OPEN, "Abrir").with_icon("open"));
+                entries.push(
+                    MenuEntry::danger(CMD_DG_EMPTY_BIN, "Vaciar Papelera…").with_icon("delete"),
+                );
+                entries.push(MenuEntry::action(CMD_DG_PROPERTIES, "Propiedades").with_icon("info"));
+            } else if st.spec.is_group {
+                entries.push(MenuEntry::action(CMD_DG_OPEN, "Abrir grupo").with_icon("folder"));
+                if !all_paths.is_empty() {
+                    let move_sub = build_move_submenu(&st.config_path, Some(&st.spec.id), true);
+                    entries.push(MenuEntry::tiles(vec![
+                        MenuTile::command(CMD_DG_CUT, "cut", "Cortar"),
+                        MenuTile::command(CMD_DG_COPY, "copy", "Copiar"),
+                        MenuTile::submenu("move", "Mover a", move_sub),
+                    ]));
+                }
+                entries.push(MenuEntry::separator());
+                entries.push(MenuEntry::action(CMD_DG_RENAME, "Renombrar\tF2").with_icon("rename"));
+                entries.push(
+                    MenuEntry::yellow(CMD_DG_CHANGE_ICON, "Cambiar icono…").with_icon("picture"),
+                );
+                entries.push(
+                    MenuEntry::red(CMD_DG_RESET_ICON, "Restaurar icono del grupo")
+                        .with_icon("undo"),
+                );
+                entries.push(
+                    MenuEntry::danger(CMD_DG_DELETE_GROUP, "Eliminar grupo").with_icon("delete"),
+                );
+                append_desktop_options(&mut entries, st.spec.align_to_grid);
+            } else {
+                entries.push(MenuEntry::action(CMD_DG_OPEN, "Abrir").with_icon("open"));
+                if is_local_item {
+                    entries.push(MenuEntry::separator());
+                    let move_sub = build_move_submenu(&st.config_path, None, false);
+                    entries.push(MenuEntry::tiles(vec![
+                        MenuTile::command(CMD_DG_CUT, "cut", "Cortar"),
+                        MenuTile::command(CMD_DG_COPY, "copy", "Copiar"),
+                        MenuTile::submenu("move", "Mover a", move_sub),
+                    ]));
+                    entries.push(MenuEntry::separator());
+                    entries.push(
+                        MenuEntry::action(CMD_DG_RENAME, "Renombrar\tF2").with_icon("rename"),
+                    );
+                    entries.push(
+                        MenuEntry::yellow(CMD_DG_CHANGE_ICON, "Cambiar icono…")
+                            .with_icon("picture"),
+                    );
+                    entries.push(
+                        MenuEntry::red(CMD_DG_RESET_ICON, "Restaurar icono o miniatura")
+                            .with_icon("undo"),
+                    );
+                    entries.push(
+                        MenuEntry::action(CMD_DG_SHOW_EXPLORER, "Mostrar en el Explorador")
+                            .with_icon("folder"),
+                    );
+                    entries.push(
+                        MenuEntry::action(CMD_DG_PROPERTIES, "Propiedades").with_icon("info"),
+                    );
+                }
+                append_desktop_options(&mut entries, st.spec.align_to_grid);
             }
-            entries.push(MenuEntry::separator());
-            entries.push(MenuEntry::checked(
-                6,
-                "Alinear iconos a cuadrícula",
-                st.spec.align_to_grid,
-            ));
-            entries.push(MenuEntry::action(7, "Restaurar iconos de Windows"));
-            entries.push(MenuEntry::separator());
-            entries.push(MenuEntry::accent(2, "Configurar grupos de escritorio..."));
 
-            let picked = unsafe { show_context_menu(&*st.gfx, hwnd, pt, &entries, 0.88) };
+            let picked =
+                unsafe { show_dock_menu(&*st.gfx, hwnd, pt, &entries, st.spec.menu_theme) };
             match picked {
-                Some(1) => {
+                Some(CMD_DG_OPEN) => {
                     if st.spec.is_group && !st.dock_hwnd.0.is_null() {
                         unsafe {
                             let _ = PostMessageW(
@@ -1758,47 +2199,175 @@ unsafe extern "system" fn group_card_wndproc(
                         }
                     }
                 }
-                Some(3) if is_recycle => unsafe {
+                Some(CMD_DG_EMPTY_BIN) if is_recycle => unsafe {
                     let _ = SHEmptyRecycleBinW(Some(hwnd), PCWSTR::null(), 0);
                 },
-                Some(4) if is_local_item => {
-                    open_item_location(primary_target, &mut noop);
-                }
-                Some(5) if is_local_item => {
+                Some(CMD_DG_PROPERTIES) if is_recycle => {
                     show_item_properties(hwnd, primary_target);
                 }
-                Some(6) => {
-                    let next_grid = !st.spec.align_to_grid;
-                    if Config::mutate_file(&st.config_path, |root| {
-                        root["widgets"]["desktop_groups"]["align_to_grid"] = json!(next_grid);
-                        Ok(())
-                    })
-                    .is_ok()
-                        && !st.dock_hwnd.0.is_null()
-                    {
-                        unsafe {
-                            let _ = PostMessageW(
-                                Some(st.dock_hwnd),
-                                WM_APP_RELOAD_CONFIG,
-                                WPARAM(0),
-                                LPARAM(0),
-                            );
+                Some(CMD_DG_CUT) if !all_paths.is_empty() => {
+                    let _ = set_clipboard_files(hwnd, &all_paths, true);
+                }
+                Some(CMD_DG_COPY) if !all_paths.is_empty() => {
+                    let _ = set_clipboard_files(hwnd, &all_paths, false);
+                }
+                Some(CMD_DG_MOVE_DESKTOP) if st.spec.is_group => {
+                    if remove_paths_from_group(&st.config_path, &st.spec.id, &all_paths) {
+                        post_dg_reload(st.dock_hwnd);
+                    }
+                }
+                Some(CMD_DG_MOVE_NEW_GROUP) if !all_paths.is_empty() => {
+                    if let Some(new_name) = unsafe {
+                        prompt_text_modal(
+                            &*st.gfx,
+                            hwnd,
+                            "Nuevo grupo",
+                            "Nombre del nuevo grupo:",
+                            "Nuevo grupo",
+                            st.spec.menu_theme,
+                        )
+                    } {
+                        if !new_name.trim().is_empty()
+                            && create_new_group_with_paths(
+                                &st.config_path,
+                                &new_name,
+                                if st.spec.is_group {
+                                    Some(&st.spec.id)
+                                } else {
+                                    None
+                                },
+                                &all_paths,
+                            )
+                        {
+                            post_dg_reload(st.dock_hwnd);
                         }
                     }
                 }
-                Some(7) => {
-                    restore_explorer_desktop_icons();
+                Some(code) if code >= CMD_DG_MOVE_GROUP_BASE => {
+                    let groups = load_groups_list(&st.config_path);
+                    if let Some((dst_gid, _)) = groups.get(code - CMD_DG_MOVE_GROUP_BASE) {
+                        if move_target_into_group(
+                            &st.config_path,
+                            if st.spec.is_group {
+                                Some(&st.spec.id)
+                            } else {
+                                None
+                            },
+                            &all_paths,
+                            dst_gid,
+                        ) {
+                            post_dg_reload(st.dock_hwnd);
+                        }
+                    }
                 }
-                Some(2) => {
+                Some(CMD_DG_RENAME) => {
+                    if let Some(new_name) = unsafe {
+                        prompt_text_modal(
+                            &*st.gfx,
+                            hwnd,
+                            "Renombrar",
+                            "Nuevo nombre:",
+                            &st.spec.name,
+                            st.spec.menu_theme,
+                        )
+                    } {
+                        if st.spec.is_group {
+                            let gid = st.spec.id.clone();
+                            if !new_name.trim().is_empty()
+                                && Config::mutate_file(&st.config_path, |root| {
+                                    if let Some(groups) = root
+                                        .pointer_mut("/widgets/desktop_groups/groups")
+                                        .and_then(|v| v.as_array_mut())
+                                    {
+                                        if let Some(g) = groups.iter_mut().find(|g| {
+                                            g.get("id").and_then(|v| v.as_str()) == Some(&gid)
+                                        }) {
+                                            g["name"] = json!(new_name.trim());
+                                        }
+                                    }
+                                    Ok(())
+                                })
+                                .is_ok()
+                            {
+                                post_dg_reload(st.dock_hwnd);
+                            }
+                        } else if is_local_item
+                            && rename_file_or_folder_path(primary_target, &new_name)
+                        {
+                            post_dg_reload(st.dock_hwnd);
+                        }
+                    }
+                }
+                Some(CMD_DG_CHANGE_ICON) => {
                     let _ = settings_server::open_settings_ui(
                         &st.config_path,
                         st.dock_hwnd.0 as usize,
+                        None,
+                        None,
                         Some("desktop_groups"),
-                        None,
-                        None,
                     );
                 }
-                _ => {}
+                Some(CMD_DG_RESET_ICON) => {
+                    let gid = st.spec.id.clone();
+                    if Config::mutate_file(&st.config_path, |root| {
+                        if st.spec.is_group {
+                            if let Some(groups) = root
+                                .pointer_mut("/widgets/desktop_groups/groups")
+                                .and_then(|v| v.as_array_mut())
+                            {
+                                if let Some(g) = groups
+                                    .iter_mut()
+                                    .find(|g| g.get("id").and_then(|v| v.as_str()) == Some(&gid))
+                                {
+                                    if let Some(obj) = g.as_object_mut() {
+                                        obj.remove("icon_path");
+                                    }
+                                }
+                            }
+                        } else if let Some(map) = root
+                            .pointer_mut("/widgets/desktop_groups/custom_icons")
+                            .and_then(|v| v.as_object_mut())
+                        {
+                            map.remove(primary_target);
+                        }
+                        Ok(())
+                    })
+                    .is_ok()
+                    {
+                        post_dg_reload(st.dock_hwnd);
+                    }
+                }
+                Some(CMD_DG_DELETE_GROUP) if st.spec.is_group => {
+                    let gid = st.spec.id.clone();
+                    if Config::mutate_file(&st.config_path, |root| {
+                        if let Some(groups) = root
+                            .pointer_mut("/widgets/desktop_groups/groups")
+                            .and_then(|v| v.as_array_mut())
+                        {
+                            groups.retain(|g| g.get("id").and_then(|v| v.as_str()) != Some(&gid));
+                        }
+                        Ok(())
+                    })
+                    .is_ok()
+                    {
+                        post_dg_reload(st.dock_hwnd);
+                    }
+                }
+                Some(CMD_DG_SHOW_EXPLORER) if is_local_item => {
+                    open_item_location(primary_target, &mut noop);
+                }
+                Some(CMD_DG_PROPERTIES) if is_local_item => {
+                    show_item_properties(hwnd, primary_target);
+                }
+                Some(code) => {
+                    let _ = handle_desktop_option_cmd(
+                        code,
+                        &st.config_path,
+                        st.spec.align_to_grid,
+                        st.dock_hwnd,
+                    );
+                }
+                None => {}
             }
             windows::Win32::Foundation::LRESULT(0)
         }
@@ -1915,23 +2484,159 @@ unsafe extern "system" fn group_popup_wndproc(
                         let is_local = !it.target.is_empty()
                             && !it.target.starts_with("shell:")
                             && !it.target.starts_with("http");
+                        let paths = vec![it.target.clone()];
                         let mut entries =
-                            vec![MenuEntry::header(&it.name), MenuEntry::action(1, "Abrir")];
+                            vec![MenuEntry::action(CMD_DG_OPEN, "Abrir").with_icon("open")];
                         if is_local {
-                            entries.push(MenuEntry::action(2, "Abrir ubicación del archivo"));
-                            entries.push(MenuEntry::action(3, "Propiedades"));
+                            entries.push(MenuEntry::separator());
+                            let move_sub =
+                                build_move_submenu(&st.spec.config_path, Some(&st.spec.id), true);
+                            entries.push(MenuEntry::tiles(vec![
+                                MenuTile::command(CMD_DG_CUT, "cut", "Cortar"),
+                                MenuTile::command(CMD_DG_COPY, "copy", "Copiar"),
+                                MenuTile::submenu("move", "Mover a", move_sub),
+                            ]));
+                            entries.push(MenuEntry::separator());
+                            entries.push(
+                                MenuEntry::action(CMD_DG_RENAME, "Renombrar\tF2")
+                                    .with_icon("rename"),
+                            );
+                            entries.push(
+                                MenuEntry::yellow(CMD_DG_CHANGE_ICON, "Cambiar icono…")
+                                    .with_icon("picture"),
+                            );
+                            entries.push(
+                                MenuEntry::red(CMD_DG_RESET_ICON, "Restaurar icono o miniatura")
+                                    .with_icon("undo"),
+                            );
+                            entries.push(
+                                MenuEntry::action(CMD_DG_SHOW_EXPLORER, "Mostrar en el Explorador")
+                                    .with_icon("folder"),
+                            );
+                            entries.push(
+                                MenuEntry::action(CMD_DG_PROPERTIES, "Propiedades")
+                                    .with_icon("info"),
+                            );
                         }
-                        let picked =
-                            unsafe { show_context_menu(&*st.gfx, hwnd, pt, &entries, 0.88) };
+                        entries.push(
+                            MenuEntry::danger(CMD_DG_REMOVE_FROM_GROUP, "Sacar del grupo")
+                                .with_icon("unpin"),
+                        );
+                        let picked = unsafe {
+                            show_dock_menu(&*st.gfx, hwnd, pt, &entries, st.spec.menu_theme)
+                        };
                         match picked {
-                            Some(1) if !it.target.is_empty() => {
+                            Some(CMD_DG_OPEN) if !it.target.is_empty() => {
                                 let _ =
                                     shell_exec("open", &it.target, &it.args, &it.name, &mut noop);
                             }
-                            Some(2) if is_local => {
+                            Some(CMD_DG_CUT) if is_local => {
+                                let _ = set_clipboard_files(hwnd, &paths, true);
+                            }
+                            Some(CMD_DG_COPY) if is_local => {
+                                let _ = set_clipboard_files(hwnd, &paths, false);
+                            }
+                            Some(CMD_DG_MOVE_DESKTOP) => {
+                                if remove_paths_from_group(
+                                    &st.spec.config_path,
+                                    &st.spec.id,
+                                    &paths,
+                                ) {
+                                    post_dg_reload(st.dock_hwnd);
+                                }
+                            }
+                            Some(CMD_DG_MOVE_NEW_GROUP) if is_local => {
+                                if let Some(new_name) = unsafe {
+                                    prompt_text_modal(
+                                        &*st.gfx,
+                                        hwnd,
+                                        "Nuevo grupo",
+                                        "Nombre del nuevo grupo:",
+                                        "Nuevo grupo",
+                                        st.spec.menu_theme,
+                                    )
+                                } {
+                                    if !new_name.trim().is_empty()
+                                        && create_new_group_with_paths(
+                                            &st.spec.config_path,
+                                            &new_name,
+                                            Some(&st.spec.id),
+                                            &paths,
+                                        )
+                                    {
+                                        post_dg_reload(st.dock_hwnd);
+                                    }
+                                }
+                            }
+                            Some(code) if code >= CMD_DG_MOVE_GROUP_BASE => {
+                                let groups = load_groups_list(&st.spec.config_path);
+                                if let Some((dst_gid, _)) =
+                                    groups.get(code - CMD_DG_MOVE_GROUP_BASE)
+                                {
+                                    if move_target_into_group(
+                                        &st.spec.config_path,
+                                        Some(&st.spec.id),
+                                        &paths,
+                                        dst_gid,
+                                    ) {
+                                        post_dg_reload(st.dock_hwnd);
+                                    }
+                                }
+                            }
+                            Some(CMD_DG_RENAME) if is_local => {
+                                if let Some(new_name) = unsafe {
+                                    prompt_text_modal(
+                                        &*st.gfx,
+                                        hwnd,
+                                        "Renombrar",
+                                        "Nuevo nombre:",
+                                        &it.name,
+                                        st.spec.menu_theme,
+                                    )
+                                } {
+                                    if rename_file_or_folder_path(&it.target, &new_name) {
+                                        post_dg_reload(st.dock_hwnd);
+                                    }
+                                }
+                            }
+                            Some(CMD_DG_CHANGE_ICON) => {
+                                let _ = settings_server::open_settings_ui(
+                                    &st.spec.config_path,
+                                    st.dock_hwnd.0 as usize,
+                                    None,
+                                    None,
+                                    Some("desktop_groups"),
+                                );
+                            }
+                            Some(CMD_DG_RESET_ICON) => {
+                                let target_key = it.target.clone();
+                                if Config::mutate_file(&st.spec.config_path, |root| {
+                                    if let Some(map) = root
+                                        .pointer_mut("/widgets/desktop_groups/custom_icons")
+                                        .and_then(|v| v.as_object_mut())
+                                    {
+                                        map.remove(&target_key);
+                                    }
+                                    Ok(())
+                                })
+                                .is_ok()
+                                {
+                                    post_dg_reload(st.dock_hwnd);
+                                }
+                            }
+                            Some(CMD_DG_REMOVE_FROM_GROUP) => {
+                                if remove_paths_from_group(
+                                    &st.spec.config_path,
+                                    &st.spec.id,
+                                    &paths,
+                                ) {
+                                    post_dg_reload(st.dock_hwnd);
+                                }
+                            }
+                            Some(CMD_DG_SHOW_EXPLORER) if is_local => {
                                 open_item_location(&it.target, &mut noop);
                             }
-                            Some(3) if is_local => {
+                            Some(CMD_DG_PROPERTIES) if is_local => {
                                 show_item_properties(hwnd, &it.target);
                             }
                             _ => {}

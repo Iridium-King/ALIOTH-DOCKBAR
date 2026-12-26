@@ -11,7 +11,7 @@ use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Sender};
 use std::sync::{Arc, Mutex, OnceLock};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use windows::core::{HSTRING, PCWSTR, PWSTR};
 use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
@@ -34,7 +34,7 @@ pub const WM_APP_RELOAD_CONFIG: u32 = WM_APP + 1;
 pub const WM_APP_PREVIEW_EFFECT: u32 = WM_APP + 2;
 pub const WM_APP_REVEAL_DOCK: u32 = WM_APP + 3;
 pub const WM_APP_OPEN_SETTINGS: u32 = WM_APP + 4;
-const APP_VERSION: &str = "2.8.0-rs";
+const APP_VERSION: &str = "2.9.0-rs";
 
 // PNG 1x1 transparente válido para fallback en /api/icon_preview cuando un ítem no tiene PNG propio.
 const FALLBACK_PNG_1X1: &[u8] = &[
@@ -66,6 +66,7 @@ pub struct SettingsServer {
 
 struct PanelState {
     active_token: Option<String>,
+    opened_at: Option<Instant>,
     sse_clients: Vec<(String, Sender<()>)>,
 }
 
@@ -116,7 +117,20 @@ pub fn close_settings_ui(config_path: &Path, force: bool) -> bool {
     let Ok(mut st) = srv.panel_lock.lock() else {
         return false;
     };
+    if !force {
+        let just_opened = st
+            .opened_at
+            .is_some_and(|t| t.elapsed() < Duration::from_millis(900));
+        let has_connected = st
+            .active_token
+            .as_ref()
+            .is_some_and(|tok| st.sse_clients.iter().any(|(ct, _)| ct == tok));
+        if just_opened && !has_connected {
+            return false;
+        }
+    }
     let had = st.active_token.take().is_some() || !st.sse_clients.is_empty();
+    st.opened_at = None;
     for (_, tx) in st.sse_clients.drain(..) {
         let _ = tx.send(());
     }
@@ -142,6 +156,7 @@ impl SettingsServer {
             mutation_lock: Mutex::new(()),
             panel_lock: Mutex::new(PanelState {
                 active_token: None,
+                opened_at: None,
                 sse_clients: Vec::new(),
             }),
             icon_packs_cache: Mutex::new(None),
@@ -181,6 +196,7 @@ impl SettingsServer {
                 .map_err(|_| "Mutex de panel envenenado")?;
             let had = st.active_token.is_some() || !st.sse_clients.is_empty();
             st.active_token = Some(panel_token.clone());
+            st.opened_at = Some(Instant::now());
             for (_, tx) in st.sse_clients.drain(..) {
                 let _ = tx.send(());
             }
@@ -436,11 +452,22 @@ fn handle_connection(srv: Arc<SettingsServer>, stream: TcpStream) -> std::io::Re
         if !ct_eq(tok, &srv.api_token) {
             return send_json(stream, 401, &json!({"error": "Sesión inválida"}));
         }
-        let cookie = format!(
+        let cookie_scoped = format!(
+            "alioth_session_{}={}; HttpOnly; SameSite=Strict; Path=/",
+            srv.port, srv.api_token
+        );
+        let cookie_legacy = format!(
             "alioth_session={}; HttpOnly; SameSite=Strict; Path=/",
             srv.api_token
         );
-        return send_empty(stream, 204, &[("Set-Cookie", &cookie)]);
+        return send_empty(
+            stream,
+            204,
+            &[
+                ("Set-Cookie", &cookie_scoped),
+                ("Set-Cookie", &cookie_legacy),
+            ],
+        );
     }
 
     let is_internal_get = method == "GET"
@@ -450,7 +477,9 @@ fn handle_connection(srv: Arc<SettingsServer>, stream: TcpStream) -> std::io::Re
         )
         && !headers.contains_key("origin");
 
-    if path.starts_with("/api/") && !is_internal_get && !is_authenticated(&headers, &srv.api_token)
+    if path.starts_with("/api/")
+        && !is_internal_get
+        && !is_authenticated(&headers, &srv.api_token, srv.port)
     {
         return send_json(stream, 401, &json!({"error": "Sesión requerida"}));
     }
@@ -485,19 +514,29 @@ fn handle_connection(srv: Arc<SettingsServer>, stream: TcpStream) -> std::io::Re
     send_empty(stream, 405, &[])
 }
 
-fn is_authenticated(headers: &HashMap<String, String>, api_token: &str) -> bool {
+fn is_authenticated(headers: &HashMap<String, String>, api_token: &str, port: u16) -> bool {
     if let Some(bearer) = headers.get("x-alioth-token") {
         if ct_eq(bearer, api_token) {
             return true;
         }
     }
     if let Some(cookie_hdr) = headers.get("cookie") {
+        let scoped_name = format!("alioth_session_{port}");
+        let mut legacy_match = false;
         for part in cookie_hdr.split(';') {
             if let Some((k, v)) = part.trim().split_once('=') {
-                if k.trim() == "alioth_session" && ct_eq(v.trim(), api_token) {
+                let name = k.trim();
+                let val = v.trim();
+                if name == scoped_name && ct_eq(val, api_token) {
                     return true;
                 }
+                if name == "alioth_session" && ct_eq(val, api_token) {
+                    legacy_match = true;
+                }
             }
+        }
+        if legacy_match {
+            return true;
         }
     }
     false
@@ -752,6 +791,18 @@ fn handle_post(
 ) -> std::io::Result<()> {
     match path {
         "/api/config" => {
+            if let Some(theme_val) = payload
+                .pointer("/appearance/dock_menu_theme")
+                .and_then(|v| v.as_str())
+            {
+                if theme_val != "black" && theme_val != "porcelain" {
+                    return send_json(
+                        stream,
+                        400,
+                        &json!({"error": "Tema del menú de la Dockbar inválido."}),
+                    );
+                }
+            }
             let start_win_toggle = payload
                 .get("general")
                 .and_then(|g| g.get("start_with_windows"))
@@ -763,11 +814,27 @@ fn handle_post(
                 if let Some(patch) = payload.as_object() {
                     for (sec, val) in patch {
                         if let Some(val_obj) = val.as_object() {
+                            let is_two_level = matches!(sec.as_str(), "widgets" | "side_panels");
                             let target = obj
                                 .entry(sec.clone())
                                 .or_insert_with(|| Value::Object(Map::new()));
                             if let Some(t_obj) = target.as_object_mut() {
                                 for (k, v) in val_obj {
+                                    if is_two_level {
+                                        if let Some(sub_src) = v.as_object() {
+                                            let sub_entry = t_obj
+                                                .entry(k.clone())
+                                                .or_insert_with(|| Value::Object(Map::new()));
+                                            if let Some(sub_dst) = sub_entry.as_object_mut() {
+                                                for (sk, sv) in sub_src {
+                                                    sub_dst.insert(sk.clone(), sv.clone());
+                                                }
+                                            } else {
+                                                *sub_entry = v.clone();
+                                            }
+                                            continue;
+                                        }
+                                    }
                                     t_obj.insert(k.clone(), v.clone());
                                 }
                             } else {
@@ -794,7 +861,14 @@ fn handle_post(
                 Ok(())
             });
             match res {
-                Ok(_) => send_json(stream, 200, &json!({"status": "ok"})),
+                Ok(cfg) => send_json(
+                    stream,
+                    200,
+                    &json!({
+                        "status": "ok",
+                        "side_panels": cfg.get("side_panels").cloned().unwrap_or(json!({}))
+                    }),
+                ),
                 Err(e) => send_json(stream, 500, &json!({"error": e})),
             }
         }
@@ -816,7 +890,14 @@ fn handle_post(
                 Ok(())
             });
             match res {
-                Ok(_) => send_json(stream, 200, &json!({"status": "ok"})),
+                Ok(cfg) => send_json(
+                    stream,
+                    200,
+                    &json!({
+                        "status": "ok",
+                        "side_panels": cfg.get("side_panels").cloned().unwrap_or(json!({}))
+                    }),
+                ),
                 Err(e) => send_json(stream, 500, &json!({"error": e})),
             }
         }
@@ -843,7 +924,14 @@ fn handle_post(
                 Ok(())
             });
             match res {
-                Ok(_) => send_json(stream, 200, &json!({"status": "ok"})),
+                Ok(cfg) => send_json(
+                    stream,
+                    200,
+                    &json!({
+                        "status": "ok",
+                        "side_panels": cfg.get("side_panels").cloned().unwrap_or(json!({}))
+                    }),
+                ),
                 Err(e) => send_json(stream, 500, &json!({"error": e})),
             }
         }
@@ -867,7 +955,14 @@ fn handle_post(
                 Ok(())
             });
             match res {
-                Ok(_) => send_json(stream, 200, &json!({"status": "ok"})),
+                Ok(cfg) => send_json(
+                    stream,
+                    200,
+                    &json!({
+                        "status": "ok",
+                        "side_panels": cfg.get("side_panels").cloned().unwrap_or(json!({}))
+                    }),
+                ),
                 Err(e) => send_json(stream, 500, &json!({"error": e})),
             }
         }
@@ -2880,7 +2975,7 @@ mod tests {
         let (st_html, _, body_html) =
             http_raw(port, &format!("GET / HTTP/1.1\r\nHost: {host}\r\n\r\n"));
         assert_eq!(st_html, 200);
-        assert!(body_html.contains("Settings 2.8.0-rs"));
+        assert!(body_html.contains("Settings 2.9.0-rs"));
 
         // 2. GET /api/config sin sesión devuelve 401
         let (st_unauth, _, _) = http_raw(
@@ -2889,7 +2984,7 @@ mod tests {
         );
         assert_eq!(st_unauth, 401);
 
-        // 3. POST /api/session emite cookie alioth_session
+        // 3. POST /api/session emite cookie aislada por puerto y legacy
         let (st_sess, head_sess, _) = http_raw(
             port,
             &format!(
@@ -2898,7 +2993,35 @@ mod tests {
             ),
         );
         assert_eq!(st_sess, 204);
+        assert!(head_sess.contains(&format!("alioth_session_{port}=")));
         assert!(head_sess.contains("alioth_session="));
+
+        // 3b. Cookie legacy de Python no bloquea cookie aislada de Rust
+        let mixed_cookie = format!(
+            "Cookie: alioth_session=token_python_viejo; alioth_session_{port}={}",
+            srv.api_token
+        );
+        let (st_iso, _, body_iso) = http_raw(
+            port,
+            &format!("GET /api/icon_packs HTTP/1.1\r\nHost: {host}\r\n{mixed_cookie}\r\n\r\n"),
+        );
+        assert_eq!(st_iso, 200);
+        assert!(body_iso.contains("\"packs\""));
+
+        // 3c. Asset con espacios y acentos se decodifica y sirve 200 OK con bytes exactos
+        let pack_dir = dir
+            .join("assets")
+            .join("icon_packs")
+            .join("Pack Con Espacios");
+        fs::create_dir_all(&pack_dir).unwrap();
+        fs::write(pack_dir.join("Icono Acción.png"), FALLBACK_PNG_1X1).unwrap();
+        let (st_asset, _, _) = http_raw(
+            port,
+            &format!(
+                "GET /assets/icon_packs/Pack%20Con%20Espacios/Icono%20Acci%C3%B3n.png HTTP/1.1\r\nHost: {host}\r\n\r\n"
+            ),
+        );
+        assert_eq!(st_asset, 200);
 
         // 4. GET /api/config, /api/themes, /api/icon_packs con token
         let auth_hdr = format!("X-Alioth-Token: {}", srv.api_token);
@@ -2939,6 +3062,66 @@ mod tests {
         assert_eq!(saved.get_str("appearance", "bg_color", ""), "#223344");
         assert_eq!(saved.get_bool("general", "autohide", false), true);
         assert_eq!(saved.items().len(), 1);
+
+        // 6. POST /api/config deep-merge de 2 niveles en widgets/side_panels y validación dock_menu_theme
+        let seed = r##"{"side_panels":{"left":{"enabled":true,"panel_style":"cristal"}},"widgets":{"battery":{"enabled":true,"panel_appearance":{"opacity":0.5}}}}"##;
+        let (st_seed, _, _) = http_raw(
+            port,
+            &format!(
+                "POST /api/config HTTP/1.1\r\nHost: {host}\r\n{auth_hdr}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{seed}",
+                seed.len()
+            ),
+        );
+        assert_eq!(st_seed, 200);
+        let deep_patch = r##"{"side_panels":{"left":{"widget_style":"oled"}},"widgets":{"battery":{"panel_appearance":{}}}}"##;
+        let (st_deep, _, _) = http_raw(
+            port,
+            &format!(
+                "POST /api/config HTTP/1.1\r\nHost: {host}\r\n{auth_hdr}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{deep_patch}",
+                deep_patch.len()
+            ),
+        );
+        assert_eq!(st_deep, 200);
+        let after = Config::load(&cfg_path).unwrap();
+        assert_eq!(
+            after
+                .raw_data()
+                .pointer("/side_panels/left/enabled")
+                .and_then(|v| v.as_bool()),
+            Some(true)
+        );
+        assert_eq!(
+            after
+                .raw_data()
+                .pointer("/side_panels/left/widget_style")
+                .and_then(|v| v.as_str()),
+            Some("oled")
+        );
+        assert_eq!(
+            after
+                .raw_data()
+                .pointer("/widgets/battery/enabled")
+                .and_then(|v| v.as_bool()),
+            Some(true)
+        );
+        assert_eq!(
+            after
+                .raw_data()
+                .pointer("/widgets/battery/panel_appearance")
+                .and_then(|v| v.as_object())
+                .map(|m| m.is_empty()),
+            Some(true)
+        );
+
+        let bad_theme = r##"{"appearance":{"dock_menu_theme":"neon_invalid"}}"##;
+        let (st_bad, _, _) = http_raw(
+            port,
+            &format!(
+                "POST /api/config HTTP/1.1\r\nHost: {host}\r\n{auth_hdr}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{bad_theme}",
+                bad_theme.len()
+            ),
+        );
+        assert_eq!(st_bad, 400);
 
         let _ = fs::remove_dir_all(&dir);
     }
