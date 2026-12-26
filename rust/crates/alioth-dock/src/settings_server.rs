@@ -34,7 +34,7 @@ pub const WM_APP_RELOAD_CONFIG: u32 = WM_APP + 1;
 pub const WM_APP_PREVIEW_EFFECT: u32 = WM_APP + 2;
 pub const WM_APP_REVEAL_DOCK: u32 = WM_APP + 3;
 pub const WM_APP_OPEN_SETTINGS: u32 = WM_APP + 4;
-const APP_VERSION: &str = "2.9.0-rs";
+const APP_VERSION: &str = "1.0.1-rs";
 
 // PNG 1x1 transparente válido para fallback en /api/icon_preview cuando un ítem no tiene PNG propio.
 const FALLBACK_PNG_1X1: &[u8] = &[
@@ -2984,7 +2984,7 @@ mod tests {
         let (st_html, _, body_html) =
             http_raw(port, &format!("GET / HTTP/1.1\r\nHost: {host}\r\n\r\n"));
         assert_eq!(st_html, 200);
-        assert!(body_html.contains("Settings 2.9.0-rs"));
+        assert!(body_html.contains("Settings 1.0.1-rs"));
 
         // 2. GET /api/config sin sesión devuelve 401
         let (st_unauth, _, _) = http_raw(

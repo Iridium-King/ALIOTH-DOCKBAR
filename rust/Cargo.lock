@@ -4,7 +4,7 @@ version = 4
 
 [[package]]
 name = "alioth-core"
-version = "0.1.0"
+version = "1.0.1"
 dependencies = [
  "serde_json",
  "windows",
@@ -12,7 +12,7 @@ dependencies = [
 
 [[package]]
 name = "alioth-dock"
-version = "0.1.0"
+version = "1.0.1"
 dependencies = [
  "alioth-core",
  "serde_json",
@@ -22,7 +22,7 @@ dependencies = [
 
 [[package]]
 name = "alioth-todo"
-version = "0.1.0"
+version = "1.0.1"
 dependencies = [
  "alioth-core",
  "serde_json",

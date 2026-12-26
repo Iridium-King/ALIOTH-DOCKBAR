@@ -1,5 +1,5 @@
 ﻿param(
-    [string]$Version = "2.9.0.0",
+    [string]$Version = "1.0.1.0",
     [string]$Publisher = "CN=AliothADHDLabs",
     [string]$IdentityName = "AliothADHDLabs.AliothDockbar",
     [switch]$SkipCargoBuild,
