@@ -4852,7 +4852,14 @@ fn todo_notebooks_list(cfg: &Config) -> Vec<TodoNotebookTab> {
 }
 
 fn todo_notebook_label(nb: &TodoNotebookTab) -> String {
-    let short: String = nb.name.chars().take(10).collect();
+    let count = nb.name.chars().count();
+    let short: String = if count > 22 {
+        let mut s: String = nb.name.chars().take(21).collect();
+        s.push('…');
+        s
+    } else {
+        nb.name.clone()
+    };
     if nb.pending_count > 0 {
         format!("{short} ({})", nb.pending_count)
     } else {
@@ -4885,9 +4892,9 @@ fn todo_notebook_rects(
         } else {
             inner.right
         };
-        let w = ((lbl.chars().count() as f32) * 6.5 * dpi + 22.0 * dpi).clamp(
-            50.0 * dpi,
-            (row_max - inner.left).max(50.0 * dpi).min(140.0 * dpi),
+        let w = ((lbl.chars().count() as f32) * 7.0 * dpi + 26.0 * dpi).clamp(
+            52.0 * dpi,
+            (row_max - inner.left).max(52.0 * dpi).min(176.0 * dpi),
         );
         if x > inner.left && x + w > row_max {
             row += 1;
@@ -7344,9 +7351,11 @@ fn draw_notes_widget(
         }
     }
 
-    // Pie sutil: "1 notas · Clic para escribir"
+    // Pie sutil: "1 nota · Clic para escribir" / "N notas · Clic para escribir"
     let footer_str = if runtime.note_edit_id.is_some() {
         "Editando · Pulsa Esc para guardar".to_string()
+    } else if filtered.len() == 1 {
+        "1 nota · Clic para escribir".to_string()
     } else {
         format!("{} notas · Clic para escribir", filtered.len())
     };
@@ -13179,6 +13188,25 @@ unsafe extern "system" fn widget_wndproc(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn todo_notebook_label_preserves_full_short_names_and_truncates_long_ones() {
+        let nb = TodoNotebookTab {
+            id: "nb_4".to_string(),
+            name: "Ideas Rápidas".to_string(),
+            color_rgb: (245, 158, 11),
+            pending_count: 0,
+        };
+        assert_eq!(todo_notebook_label(&nb), "Ideas Rápidas");
+        let nb_long = TodoNotebookTab {
+            id: "nb_x".to_string(),
+            name: "Pendientes Clínicos Urgentes Extra".to_string(),
+            color_rgb: (239, 68, 68),
+            pending_count: 3,
+        };
+        let lbl = todo_notebook_label(&nb_long);
+        assert!(lbl.ends_with("… (3)"));
+    }
 
     #[test]
     fn cpu_delta_computes_expected_percentage() {

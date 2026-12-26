@@ -468,7 +468,7 @@ impl SidePanelsController {
 
         let should_open = sp_cfg.pinned_open || drawer_slot.is_some();
         if should_open {
-            let p_bounds = compute_panel_bounds(sp_cfg, side, y_offset);
+            let p_bounds = compute_panel_bounds(sp_cfg, side, cfg, y_offset);
             if let Some(drw) = drawer_slot.as_mut() {
                 drw.sync_props(gfx, cfg, sp_cfg.clone(), p_bounds, log);
             } else {
@@ -532,7 +532,7 @@ impl SidePanelsController {
             }
             return;
         }
-        let p_bounds = compute_panel_bounds(sp_cfg, side, y_offset);
+        let p_bounds = compute_panel_bounds(sp_cfg, side, cfg, y_offset);
         let mut launch_cfg = sp_cfg.clone();
         if let Some(tid) = target_tab_id {
             launch_cfg.active_tab = tid;
@@ -650,13 +650,53 @@ fn panel_width_bounds(work: RECT, dpi: f32) -> (i32, i32) {
     (min_w, max_w)
 }
 
-fn compute_panel_bounds(sp: &SidePanelConfig, side: PanelSide, y_offset: i32) -> RECT {
+fn top_dock_reserve_px(cfg: &Config, dpi: f32) -> i32 {
+    let raw = cfg.raw_data();
+    let pos = raw
+        .pointer("/general/position")
+        .and_then(|v| v.as_str())
+        .unwrap_or("bottom");
+    if !pos.eq_ignore_ascii_case("top") {
+        return 0;
+    }
+    let autohide = raw
+        .pointer("/general/autohide")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    if autohide {
+        return 0;
+    }
+    let icon_sz = raw
+        .pointer("/appearance/icon_size")
+        .and_then(|v| v.as_f64())
+        .unwrap_or(56.0)
+        .clamp(32.0, 96.0) as f32;
+    let edge_off = raw
+        .pointer("/appearance/edge_offset")
+        .and_then(|v| v.as_f64())
+        .unwrap_or(6.0)
+        .clamp(0.0, 64.0) as f32;
+    // Margen para que la cabecera de los paneles laterales no quede bajo la Dockbar fija superior.
+    ((32.0 + edge_off + icon_sz + 24.0) * dpi).round() as i32
+}
+
+fn compute_panel_bounds(
+    sp: &SidePanelConfig,
+    side: PanelSide,
+    cfg: &Config,
+    y_offset: i32,
+) -> RECT {
     let work = primary_work_area();
     let dpi = system_dpi_scale();
     let (min_w, max_w) = panel_width_bounds(work, dpi);
     let w = ((sp.panel_width as f32) * dpi).round() as i32;
     let w = w.clamp(min_w, max_w);
-    let top = work.top + y_offset;
+    let top_reserve = if y_offset >= 1500 {
+        0
+    } else {
+        top_dock_reserve_px(cfg, dpi)
+    };
+    let top = work.top + y_offset + top_reserve;
     let bottom = (work.bottom + y_offset).max(top + 320);
     match side {
         PanelSide::Left => RECT {
