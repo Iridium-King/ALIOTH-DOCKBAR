@@ -3120,9 +3120,9 @@ fn draw_world_clock_widget(
             2,
             false,
             D2D_RECT_F {
-                left: inner.right - 116.0 * dpi,
+                left: inner.right - 122.0 * dpi,
                 top: y - 2.0 * dpi,
-                right: inner.right,
+                right: inner.right - 2.0 * dpi,
                 bottom: y + 30.0 * dpi,
             },
             (248, 250, 252, 252),
@@ -6796,6 +6796,30 @@ fn notes_filtered_indices(wobj: Option<&Value>, search_query: &str) -> Vec<usize
     out
 }
 
+fn notes_card_layout(
+    view: &str,
+    filtered_len: usize,
+    avail_w: f32,
+    avail_h: f32,
+    dpi: f32,
+) -> (bool, usize, f32, f32) {
+    let is_list = view.eq_ignore_ascii_case("list");
+    let is_grid = !is_list && filtered_len > 1 && avail_w >= 260.0 * dpi;
+    let cols = if is_grid { 2usize } else { 1usize };
+    let gap = 8.0 * dpi;
+    let card_w = (avail_w - gap * ((cols - 1) as f32)) / (cols as f32);
+    let card_h = if is_list {
+        68.0 * dpi
+    } else if filtered_len == 1 {
+        avail_h.min(240.0 * dpi)
+    } else if is_grid {
+        116.0 * dpi
+    } else {
+        110.0 * dpi
+    };
+    (is_grid, cols, card_w, card_h)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn draw_notes_widget(
     ctx: &ID2D1DeviceContext,
@@ -6858,10 +6882,11 @@ fn draw_notes_widget(
         },
         (248, 250, 252, 248),
     );
+    // Coincide con Python notes_widget.py: muestra la vista a la que se cambiará al hacer clic.
     let view_lbl = if view.eq_ignore_ascii_case("list") {
-        "Lista"
-    } else {
         "Cuad."
+    } else {
+        "Lista"
     };
     for (btn_r, lbl) in [(view_r, view_lbl), (menu_r, "⚙")] {
         set_rgba(brush, 255, 255, 255, 18);
@@ -7147,18 +7172,9 @@ fn draw_notes_widget(
     } else {
         let avail_w = (inner.right - inner.left).max(80.0);
         let avail_h = (body_bottom - list_top).max(80.0);
-        let is_grid =
-            view.eq_ignore_ascii_case("grid") && filtered.len() > 1 && avail_w >= 260.0 * dpi;
-        let cols = if is_grid { 2usize } else { 1usize };
+        let (is_grid, cols, card_w, card_h) =
+            notes_card_layout(view, filtered.len(), avail_w, avail_h, dpi);
         let gap = 8.0 * dpi;
-        let card_w = (avail_w - gap * ((cols - 1) as f32)) / (cols as f32);
-        let card_h = if filtered.len() == 1 {
-            avail_h.min(240.0 * dpi)
-        } else if is_grid {
-            116.0 * dpi
-        } else {
-            92.0 * dpi
-        };
 
         for (pos, &n_idx) in filtered
             .iter()
@@ -10379,18 +10395,9 @@ pub fn handle_widget_click(
                 .and_then(|o| o.get("view"))
                 .and_then(|v| v.as_str())
                 .unwrap_or("grid");
-            let is_grid =
-                view.eq_ignore_ascii_case("grid") && filtered.len() > 1 && avail_w >= 260.0 * dpi;
-            let cols = if is_grid { 2usize } else { 1usize };
+            let (is_grid, cols, card_w, card_h) =
+                notes_card_layout(view, filtered.len(), avail_w, avail_h, dpi);
             let gap = 8.0 * dpi;
-            let card_w = (avail_w - gap * ((cols - 1) as f32)) / (cols as f32);
-            let card_h = if filtered.len() == 1 {
-                avail_h.min(240.0 * dpi)
-            } else if is_grid {
-                116.0 * dpi
-            } else {
-                92.0 * dpi
-            };
             let btn_s = 20.0 * dpi;
 
             for (pos, &n_idx) in filtered
@@ -10722,18 +10729,9 @@ pub fn handle_widget_right_click(
                 .and_then(|o| o.get("view"))
                 .and_then(|v| v.as_str())
                 .unwrap_or("grid");
-            let is_grid =
-                view.eq_ignore_ascii_case("grid") && filtered.len() > 1 && avail_w >= 260.0 * dpi;
-            let cols = if is_grid { 2usize } else { 1usize };
+            let (is_grid, cols, card_w, card_h) =
+                notes_card_layout(view, filtered.len(), avail_w, avail_h, dpi);
             let gap = 8.0 * dpi;
-            let card_w = (avail_w - gap * ((cols - 1) as f32)) / (cols as f32);
-            let card_h = if filtered.len() == 1 {
-                avail_h.min(240.0 * dpi)
-            } else if is_grid {
-                116.0 * dpi
-            } else {
-                92.0 * dpi
-            };
 
             for (pos, &n_idx) in filtered
                 .iter()
@@ -13188,6 +13186,21 @@ unsafe extern "system" fn widget_wndproc(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn notes_card_layout_distinguishes_list_and_grid_even_for_one_note() {
+        let (_, cols_l, _, h_l) = notes_card_layout("list", 1, 320.0, 400.0, 1.0);
+        let (_, cols_g, _, h_g) = notes_card_layout("grid", 1, 320.0, 400.0, 1.0);
+        assert_eq!(cols_l, 1);
+        assert_eq!(cols_g, 1);
+        assert!(
+            h_l < h_g,
+            "list card ({h_l}) should be more compact than grid ({h_g})"
+        );
+        let (is_g2, cols_g2, _, _) = notes_card_layout("grid", 3, 320.0, 400.0, 1.0);
+        assert!(is_g2);
+        assert_eq!(cols_g2, 2);
+    }
 
     #[test]
     fn todo_notebook_label_preserves_full_short_names_and_truncates_long_ones() {

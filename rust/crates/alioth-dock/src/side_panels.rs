@@ -941,6 +941,8 @@ struct SidePanelDrawer {
     is_scrolling: bool,
     scroll_anchor_y: i32,
     scroll_anchor_offset: f32,
+    edge_hover_tab: Option<String>,
+    edge_hover_since: Option<Instant>,
 }
 
 impl Drop for SidePanelDrawer {
@@ -1076,6 +1078,8 @@ impl SidePanelDrawer {
             is_scrolling: false,
             scroll_anchor_y: 0,
             scroll_anchor_offset: 0.0,
+            edge_hover_tab: None,
+            edge_hover_since: None,
         });
         let ptr = (&mut *win as *mut Self) as isize;
         win.apply_blur();
@@ -1572,6 +1576,56 @@ impl SidePanelDrawer {
                     },
                     &self.brush,
                 );
+            }
+        }
+
+        // Guía cromática sutil en el borde exterior para cambiar de pestaña moviendo el mouse al borde.
+        if !self.sp_cfg.pinned_open && self.sp_cfg.tabs.len() > 1 && self.sp_cfg.guide_enabled {
+            let work = primary_work_area();
+            let work_h = (work.bottom - work.top).max(400) as f32;
+            let act_top = (work.top as f32 + (self.sp_cfg.act_start_pct / 100.0) * work_h)
+                - (self.bounds.top as f32);
+            let act_bot = (work.top as f32 + (self.sp_cfg.act_end_pct / 100.0) * work_h)
+                - (self.bounds.top as f32);
+            let act_h = (act_bot - act_top).max(40.0);
+            let n = self.sp_cfg.tabs.len();
+            let seg_h = act_h / (n as f32);
+            let gw = (self.sp_cfg.guide_width_px as f32).clamp(2.0, 6.0);
+            let gx = match self.side {
+                PanelSide::Left => 0.0,
+                PanelSide::Right => (w - gw).max(0.0),
+            };
+            for (i, tab) in self.sp_cfg.tabs.iter().enumerate() {
+                let (tr, tg, tb) = parse_hex_rgb(&tab.color);
+                let is_active = tab.id == self.active_tab_id;
+                let is_hov = self.edge_hover_tab.as_deref() == Some(tab.id.as_str());
+                let alpha = if is_hov {
+                    245
+                } else if is_active {
+                    185
+                } else {
+                    115
+                };
+                let y1 = (act_top + (i as f32) * seg_h + 3.0).max(4.0);
+                let y2 = (act_top + ((i + 1) as f32) * seg_h - 3.0)
+                    .min(h - 4.0)
+                    .max(y1 + 8.0);
+                set_rgba(&self.brush, tr, tg, tb, alpha);
+                unsafe {
+                    ctx.FillRoundedRectangle(
+                        &D2D1_ROUNDED_RECT {
+                            rect: D2D_RECT_F {
+                                left: gx,
+                                top: y1,
+                                right: gx + gw,
+                                bottom: y2,
+                            },
+                            radiusX: gw * 0.5,
+                            radiusY: gw * 0.5,
+                        },
+                        &self.brush,
+                    );
+                }
             }
         }
 
@@ -2143,7 +2197,60 @@ unsafe extern "system" fn panel_wndproc(
                     let mut pt = POINT::default();
                     let _ = unsafe { GetCursorPos(&mut pt) };
                     let in_drawer = pt_in_rect_margin(pt, st.bounds, 4);
-                    if in_drawer {
+
+                    // Cambio rápido de pestaña al pasar el mouse por la zona cromática del borde lateral
+                    // incluso cuando el panel está abierto/despegado (paridad con side_panels.py:579-591).
+                    let mut edge_cand: Option<String> = None;
+                    if st.sp_cfg.tabs.len() > 1 && !is_busy {
+                        let work = primary_work_area();
+                        let work_h = (work.bottom - work.top).max(400) as f32;
+                        let act_top =
+                            work.top + ((st.sp_cfg.act_start_pct / 100.0) * work_h).round() as i32;
+                        let act_bot =
+                            work.top + ((st.sp_cfg.act_end_pct / 100.0) * work_h).round() as i32;
+                        let strip =
+                            ((st.sp_cfg.act_thickness_px.max(10) as f32) * st.dpi).round() as i32;
+                        let on_x = match st.side {
+                            PanelSide::Left => pt.x >= work.left && pt.x <= work.left + strip,
+                            PanelSide::Right => pt.x >= work.right - strip && pt.x <= work.right,
+                        };
+                        if on_x && pt.y >= act_top && pt.y <= act_bot && !lmb_down {
+                            let n = st.sp_cfg.tabs.len();
+                            let rel = (pt.y - act_top) as f32 / ((act_bot - act_top).max(1) as f32);
+                            let idx =
+                                (rel * (n as f32)).floor().clamp(0.0, (n - 1) as f32) as usize;
+                            if let Some(tab) = st.sp_cfg.tabs.get(idx) {
+                                edge_cand = Some(tab.id.clone());
+                            }
+                        }
+                    }
+                    if edge_cand != st.edge_hover_tab {
+                        st.edge_hover_tab = edge_cand.clone();
+                        st.edge_hover_since = edge_cand.as_ref().map(|_| Instant::now());
+                        need_repaint = true;
+                    }
+                    let mut switched_tab = false;
+                    if let Some(ref target_id) = edge_cand {
+                        st.outside_since = None;
+                        if st.is_closing && !menu_open {
+                            st.cancel_closing();
+                        }
+                        if target_id != &st.active_tab_id {
+                            let delay =
+                                Duration::from_millis(u64::from(st.sp_cfg.open_delay_ms.min(600)));
+                            if st.edge_hover_since.is_some_and(|t| t.elapsed() >= delay) {
+                                let next_id = target_id.clone();
+                                st.edge_hover_since = None;
+                                st.switch_to_tab(&next_id, &mut noop);
+                                switched_tab = true;
+                            }
+                        }
+                    }
+                    if need_repaint && !switched_tab {
+                        st.render(&mut noop);
+                    }
+
+                    if in_drawer || edge_cand.is_some() {
                         st.outside_since = None;
                         if st.is_closing && !menu_open {
                             st.cancel_closing();
@@ -2162,6 +2269,8 @@ unsafe extern "system" fn panel_wndproc(
                     }
                 } else {
                     st.outside_since = None;
+                    st.edge_hover_tab = None;
+                    st.edge_hover_since = None;
                 }
             }
             windows::Win32::Foundation::LRESULT(0)

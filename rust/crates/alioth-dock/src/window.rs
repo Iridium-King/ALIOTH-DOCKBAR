@@ -788,6 +788,7 @@ pub fn run_dock(
     let (mut win_x, mut win_y, mut win_w, mut win_h) =
         compute_window_bounds(&style, policy.position, y_offset);
     let mut last_cfg_mtime = file_mtime(cfg.path());
+    let mut last_items_sig = compute_items_reload_sig(&cfg, &style, &policy);
 
     let mut input = Box::new(WindowInputState {
         shell_hook_msg: 0,
@@ -1265,6 +1266,19 @@ pub fn run_dock(
 
         if input.reload_config {
             input.reload_config = false;
+            // Coalesce ráfagas de recarga (p. ej. arrastrar sliders desde Configuración)
+            let mut drain_msg = Default::default();
+            while unsafe {
+                PeekMessageW(
+                    &mut drain_msg,
+                    Some(hwnd),
+                    WM_APP_RELOAD_CONFIG,
+                    WM_APP_RELOAD_CONFIG,
+                    PM_REMOVE,
+                )
+            }
+            .as_bool()
+            {}
             last_cfg_mtime = file_mtime(cfg.path());
             close_flyout(hwnd, &mut active_flyout, &mut flyout_watch_armed);
             close_preview(hwnd, &mut active_preview, &mut preview_watch_armed);
@@ -1290,6 +1304,7 @@ pub fn run_dock(
                 &mut rest_pill,
                 &mut last_region,
                 &mut autohide,
+                &mut last_items_sig,
                 log,
             ) {
                 log(&format!("[Config] Error en recarga en vivo: {e}"));
@@ -1486,6 +1501,7 @@ pub fn run_dock(
                     &mut rest_pill,
                     &mut last_region,
                     &mut autohide,
+                    &mut last_items_sig,
                     log,
                 );
             }
@@ -2471,6 +2487,26 @@ fn open_preview_at_index(
     }
 }
 
+fn compute_items_reload_sig(
+    cfg: &Config,
+    style: &AppearanceStyle,
+    policy: &GeneralPolicy,
+) -> String {
+    let items_json = cfg
+        .raw_data()
+        .get("items")
+        .map(|v| v.to_string())
+        .unwrap_or_default();
+    format!(
+        "{:.2}|{:.2}|{}|{}|{}",
+        style.layout_cfg.base_icon_size,
+        style.layout_cfg.max_zoom,
+        policy.show_open_windows,
+        policy.open_windows_position,
+        items_json
+    )
+}
+
 #[allow(clippy::too_many_arguments)]
 fn reload_config_in_place(
     hwnd: HWND,
@@ -2494,6 +2530,7 @@ fn reload_config_in_place(
     rest_pill: &mut RectF,
     last_region: &mut Option<RegionMode>,
     autohide: &mut AutohideController,
+    last_items_sig: &mut String,
     log: &mut dyn FnMut(&str),
 ) -> Result<(), String> {
     cfg.reload()?;
@@ -2514,45 +2551,55 @@ fn reload_config_in_place(
         }
     }
 
-    let prev_pinned: Vec<DockItemEntry> = std::mem::take(items)
-        .into_iter()
-        .filter(|it| !it.is_dynamic)
-        .collect();
-    if size_changed && gfx.resize(nw as u32, nh as u32).is_err() {
+    let resized_recreated = if size_changed && gfx.resize(nw as u32, nh as u32).is_err() {
         *gfx = GfxContext::new(hwnd, nw as u32, nh as u32)?;
-    }
-    let pinned_only = load_dock_items(
-        cfg,
-        &gfx.d2d_ctx,
-        style.layout_cfg.base_icon_size,
-        style.layout_cfg.max_zoom,
-        log,
-    );
-    drop(prev_pinned);
+        true
+    } else {
+        false
+    };
 
-    scanner.scan(own_pid);
-    let dyn_items = if policy.show_open_windows {
-        scanner.build_dynamic_items(
-            &pinned_only,
+    let new_items_sig = compute_items_reload_sig(cfg, style, policy);
+    let need_items_reload = resized_recreated || new_items_sig != *last_items_sig;
+    if need_items_reload {
+        let prev_pinned: Vec<DockItemEntry> = std::mem::take(items)
+            .into_iter()
+            .filter(|it| !it.is_dynamic)
+            .collect();
+        let pinned_only = load_dock_items(
+            cfg,
             &gfx.d2d_ctx,
             style.layout_cfg.base_icon_size,
             style.layout_cfg.max_zoom,
             log,
-        )
-    } else {
-        Vec::new()
-    };
-    let (combined, map) = combine_pinned_and_dynamic(
-        pinned_only,
-        dyn_items,
-        policy.show_open_windows,
-        &policy.open_windows_position,
-    );
-    *items = combined;
-    *disp_to_pinned = map;
+        );
+        drop(prev_pinned);
+
+        scanner.scan(own_pid);
+        let dyn_items = if policy.show_open_windows {
+            scanner.build_dynamic_items(
+                &pinned_only,
+                &gfx.d2d_ctx,
+                style.layout_cfg.base_icon_size,
+                style.layout_cfg.max_zoom,
+                log,
+            )
+        } else {
+            Vec::new()
+        };
+        let (combined, map) = combine_pinned_and_dynamic(
+            pinned_only,
+            dyn_items,
+            policy.show_open_windows,
+            &policy.open_windows_position,
+        );
+        *items = combined;
+        *disp_to_pinned = map;
+        *layout_items = items.iter().map(|it| it.layout.clone()).collect();
+        *animator = WaveAnimator::new(layout_items.len(), style.layout_cfg.base_icon_size);
+        *last_items_sig = new_items_sig;
+    }
 
     *res = RenderResources::new(gfx, style)?;
-    *layout_items = items.iter().map(|it| it.layout.clone()).collect();
     if animator.current_sizes.len() != layout_items.len() {
         *animator = WaveAnimator::new(layout_items.len(), style.layout_cfg.base_icon_size);
     }

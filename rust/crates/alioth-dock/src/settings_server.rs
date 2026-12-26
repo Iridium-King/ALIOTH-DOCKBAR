@@ -175,6 +175,14 @@ impl SettingsServer {
             })
             .map_err(|e| format!("No se pudo lanzar hilo HTTP: {e}"))?;
 
+        let srv_warm = Arc::clone(&srv);
+        std::thread::Builder::new()
+            .name("alioth-icon-packs-warm".to_string())
+            .spawn(move || {
+                let _ = get_icon_packs_cached(&srv_warm);
+            })
+            .ok();
+
         Ok(srv)
     }
 
@@ -2106,10 +2114,11 @@ fn get_icon_packs_cached(srv: &SettingsServer) -> Vec<Value> {
     let mut packs = Vec::new();
     for (pname, entries) in raw_tree {
         let mut icons = Vec::new();
-        for (fname, fp, _mtime, url) in entries {
-            let hash = fs::read(&fp)
-                .map(|b| fnv1a_hex12(&b))
-                .unwrap_or_else(|_| "000000000000".to_string());
+        for (fname, fp, mtime, url) in entries {
+            // Hash instantáneo por metadatos (evita leer ~2,500 PNG/ICO de disco: ~0.27 s vs ~36 s).
+            let sz = fs::metadata(&fp).map(|m| m.len()).unwrap_or(0);
+            let hash_key = format!("{fname}|{sz}|{mtime}");
+            let hash = fnv1a_hex12(hash_key.as_bytes());
             let stem = Path::new(&fname)
                 .file_stem()
                 .and_then(|s| s.to_str())
