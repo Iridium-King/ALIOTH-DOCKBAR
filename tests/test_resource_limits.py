@@ -9,7 +9,7 @@ import time
 import tkinter as tk
 import unittest
 import uuid
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 from types import SimpleNamespace
 
 from PIL import Image, ImageDraw
@@ -55,33 +55,140 @@ class ScanTests(unittest.TestCase):
             self.assertTrue(window_utils.is_hwnd_behind(7, 1, order))
             self.assertEqual(walk.call_count, 4)
 
-    def test_repeated_refresh_has_one_timer_and_no_closed_window_icons(self):
+    def make_dock(self):
         dock = DockWindow.__new__(DockWindow)
         dock.root = Scheduler()
-        dock.config_mgr = type('Config', (), {'get': lambda *_: True})()
+        dock.config_mgr = ConfigManager.__new__(ConfigManager)
+        dock.config_mgr.data = {'general': {'show_open_windows': True}}
         dock.items = []
+        dock.hovered_index = None
+        dock.current_sizes = []
+        dock.dynamic_open_items = []
+        dock.running_windows = []
         dock.pinned_items = [{'id': 'pinned'}]
         dock.icon_cache = {'pinned': Image.new('RGBA', (128, 128))}
         dock._scaled_icon_cache = OrderedDict()
         dock._dynamic_icon_cache = OrderedDict()
         dock._last_dynamic_sig = ()
         dock._last_running_sig = ()
-        dock._rebuild_display_items = lambda: None
-        dock.update_geometry = lambda: None
+        dock.update_geometry = Mock()
+        return dock
+
+    def test_repeated_refresh_has_one_timer_and_no_closed_window_icons(self):
+        dock = self.make_dock()
         with patch.object(icon_extractor, 'get_window_icon', side_effect=lambda *a, **k: Image.new('RGBA', (128, 128))):
             for index in range(50):
-                dock._collect_open_windows = lambda i=index: (set(), [], [(i + 1, 'app.exe', str(i), '', str(i), '')])
+                record = (index + 1, 'app.exe', str(index), '', str(index), '')
+                dock._collect_open_windows = lambda pinned_states, row=record: (set(), [], [row])
                 dock._scan_running_apps()
                 self.assertEqual(len(dock.root.jobs), 1)
                 self.assertEqual(len(dock.icon_cache), 2)
                 self.assertEqual(len(dock._dynamic_icon_cache), 1)
                 dyn_id = dock.dynamic_open_items[0]['id']
                 dock._scaled_icon_cache[(dyn_id, 60)] = Image.new('RGBA', (60, 60))
-            dock._collect_open_windows = lambda: (set(), [], [])
+            dock._collect_open_windows = lambda pinned_states: (set(), [], [])
             dock._scan_running_apps()
         self.assertEqual(set(dock.icon_cache), {'pinned'})
         self.assertFalse(dock._dynamic_icon_cache)
         self.assertFalse(dock._scaled_icon_cache)
+
+    def test_title_refresh_preserves_wave_and_retries_failed_icons(self):
+        dock = self.make_dock()
+        windows = [(1, 'app.exe', 'A', '', 'app', '')]
+        dock._collect_open_windows = lambda pinned_states: (set(), [], windows)
+        image = Image.new('RGBA', (64, 64))
+        with patch.object(icon_extractor, 'get_window_icon', side_effect=[OSError(), image, image]) as icon:
+            dock._scan_running_apps()
+            dock.update_geometry.assert_not_called()
+            dock._scan_running_apps()
+            item = dock.dynamic_open_items[0]
+            dock.target_sizes[-1] = 75
+            dock._dirty = False
+            windows[0] = (2, 'app.exe', 'B', 'store', 'app', '')
+            dock._scan_running_apps()
+            self.assertIs(dock.items[-1], item)
+            self.assertEqual((item['hwnd'], item['name'], item['aumid']), (2, 'B', 'store'))
+            self.assertFalse(dock._dirty)
+            dock.hovered_index = len(dock.items) - 1
+            windows[0] = (2, 'app.exe', 'C', 'store', 'app', '')
+            dock._scan_running_apps()
+            self.assertTrue(dock._dirty)
+            self.assertEqual(dock.target_sizes[-1], 75)
+            self.assertEqual(icon.call_count, 2)
+            dock.update_geometry.assert_called_once()
+            dock._scaled_icon_cache[(item['id'], 48)] = image
+            windows[0] = (2, 'app.exe', 'B', 'store', 'app', 'replacement.ico')
+            with patch('dock_window.os.path.exists', return_value=False):
+                dock._scan_running_apps()
+            self.assertFalse(dock._scaled_icon_cache)
+            self.assertEqual(icon.call_count, 3)
+            self.assertEqual(len(dock.root.jobs), 1)
+
+    def test_indicator_matches_are_reused_only_for_the_current_scan(self):
+        dock = self.make_dock()
+        app = dict(id='first', type='app', target='first.exe', args='--start')
+        child = dict(id='second', type='app', target='second.exe', args='--start')
+        dock.pinned_items = [app, dict(id='group', type='group', items=[child])]
+        dock._rebuild_display_items()
+        dock.hwnd = 9
+        dock._hwnd_meta_cache = {i: (88, 'App', it['target'], it['target'], 'app', '', '')
+                                 for i, it in enumerate((app, child), 1)}
+        with patch('dock_window.user32') as api, patch('dock_window.ctypes.windll.dwmapi'), \
+             patch.object(dock, 'get_matching_windows', wraps=dock.get_matching_windows) as match, \
+             patch.object(icon_extractor, 'get_window_icon', return_value=Image.new('RGBA', (64, 64))):
+            api.IsWindowVisible.return_value = True
+            api.GetWindowTextLengthW.return_value = 5
+            api.GetWindowLongW.return_value = api.GetWindow.return_value = 0
+            api.GetClassNameW.side_effect = lambda hwnd, buf, size: setattr(buf, 'value', 'App')
+            api.GetWindowThreadProcessId.side_effect = lambda hwnd, ptr: setattr(ptr._obj, 'value', 88)
+            api.EnumWindows.side_effect = lambda callback, _: [callback(i, 0) for i in (1, 2)]
+            dock._scan_running_apps()
+            self.assertEqual(dock._last_running_sig, (True, True, False, True))
+            self.assertEqual([c.args[0]['id'] for c in match.call_args_list if c.args[0] in (app, child)],
+                             ['first', 'second'])
+            api.EnumWindows.side_effect = lambda callback, _: callback(1, 0)
+            dock._scan_running_apps()
+            self.assertEqual(dock._last_running_sig, (True, False))
+
+    def test_edge_sensor_retries_once_and_stops_on_exit(self):
+        dock = self.make_dock()
+        dock._poll_edge_sensor = Mock(side_effect=[OSError(), OSError(), 25])
+        with patch('builtins.print') as log:
+            for _ in range(3):
+                dock._check_edge_sensor()
+                self.assertEqual(len(dock.root.jobs), 1)
+            log.assert_called_once()
+        dock.user_wants_exit = True
+        dock._check_edge_sensor()
+        self.assertFalse(dock.root.jobs)
+        self.assertEqual(dock._poll_edge_sensor.call_count, 3)
+
+    def test_idle_panels_skip_tabs_but_keep_exact_edge_boundaries(self):
+        from side_panels import SidePanelController
+
+        panels = SidePanelController.__new__(SidePanelController)
+        cfg = dict(tabs=[dict(id='one'), dict(id='two')], act_start_pct=10, act_end_pct=90)
+        panels.config_mgr = SimpleNamespace(data={'side_panels': {'left': cfg}})
+        metrics = dict(mon_left=-1200, mon_right=0, mon_top=-100, mon_bottom=900)
+        with patch.object(panels, '_tabs', wraps=panels._tabs) as tabs:
+            self.assertIsNone(panels._tab_at_edge('left', metrics, -500, 400))
+            self.assertIsNone(panels._tab_at_edge('left', metrics, -1200, 800))
+            tabs.assert_not_called()
+            self.assertEqual(panels._tab_at_edge('left', metrics, -1200, 399), 'one')
+            self.assertEqual(panels._tab_at_edge('left', metrics, -1200, 400), 'two')
+
+    def test_wave_cache_tracks_clock_position_scale_and_zoom(self):
+        dock = self.make_dock()
+        dock.items = [dict(type='app'), dict(type='clock')]
+        appearance = dict(dock_clock_aspect='2_1')
+        dock.config_mgr.data['appearance'] = appearance
+        first = dock._wave_layout(48, 10, 1.7, 140)
+        self.assertIs(first, dock._wave_layout(48, 10, 1.7, 140))
+        dock.items.reverse()
+        self.assertEqual(dock._wave_layout(48, 10, 1.7, 140)[0], (96, 48))
+        appearance['dock_clock_scale'] = 1.25
+        self.assertEqual(dock._wave_layout(48, 10, 1.7, 140)[0], (120, 48))
+        self.assertEqual(dock._wave_layout(48, 10, 2, 140)[3], (1.4, 2))
 
     def test_shell_com_initialization_is_balanced_on_failure(self):
         for initialized in (0, 1, -2147417850):
@@ -90,6 +197,49 @@ class ScanTests(unittest.TestCase):
                  patch.object(icon_extractor.shell32, 'SHCreateItemFromParsingName', return_value=-1):
                 self.assertIsNone(icon_extractor.extract_shell_image_factory('test'))
                 self.assertEqual(release.call_count, int(initialized in (0, 1)))
+
+
+class SurfaceTests(unittest.TestCase):
+    def test_pixel_stream_matches_pillow_and_stays_within_buffer(self):
+        for w, h in [(128, 256), (1, 32769), (530, 515), (1600, 176)]:
+            with self.subTest(size=(w, h)):
+                pixels = (bytes(range(251)) * (4*w*h//251 + 1))[:4*w*h]
+                img = Image.frombytes('RGBA', (w, h), pixels)
+                output = ctypes.create_string_buffer(4*w*h + 2)
+                window_utils._copy_layered_pixels(img, ctypes.addressof(output) + 1)
+                self.assertEqual(output.raw, b'\0' + img.convert('RGBa').tobytes('raw', 'BGRa') + b'\0')
+
+    def test_failed_encoder_replaces_partial_output(self):
+        image = Image.new('RGBA', (513, 100), (95, 120, 150, 200))
+        output = ctypes.create_string_buffer(513*100*4)
+        encoder = Mock()
+        encoder.encode.side_effect = [(0, 0, b'bad'), (0, -1, b'')]
+        original = Image._getencoder
+        def raw_encoder(*args):
+            return original(*args) if encoder.encode.called else encoder
+        with patch.object(Image, '_getencoder', side_effect=raw_encoder):
+            window_utils._copy_layered_pixels(image, ctypes.addressof(output))
+        self.assertEqual(output.raw, image.convert('RGBa').tobytes('raw', 'BGRa'))
+
+    def test_failed_gdi_allocation_releases_partial_resources(self):
+        for dc, bitmap, selected in [(0, 0, 0), (123, 0, 0), (123, 456, 0)]:
+            with self.subTest(dc=dc, bitmap=bitmap), patch('window_utils.user32') as api, \
+                 patch('window_utils.gdi32') as gdi, patch.dict(window_utils._surface_cache, clear=True):
+                api.GetDC.return_value = 42
+                api.GetWindowLongW.return_value = window_utils.WS_EX_LAYERED
+                gdi.CreateCompatibleDC.return_value = dc
+                buffer = ctypes.create_string_buffer(8*8*4)
+                def allocate(_dc, _info, _mode, bits, *_):
+                    bits._obj.value = ctypes.addressof(buffer)
+                    return bitmap
+                gdi.CreateDIBSection.side_effect = allocate
+                gdi.SelectObject.return_value = selected
+                self.assertFalse(window_utils.update_layered_pil(77, 0, 0, Image.new('RGBA', (8, 8))))
+                self.assertFalse(window_utils._surface_cache)
+                api.ReleaseDC.assert_called_once_with(0, 42)
+                api.UpdateLayeredWindow.assert_not_called()
+                self.assertEqual(gdi.DeleteDC.call_count, int(bool(dc)))
+                self.assertEqual(gdi.DeleteObject.call_count, int(bool(bitmap)))
 
 
 class ImageResourceTests(unittest.TestCase):

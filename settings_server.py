@@ -375,8 +375,9 @@ class SettingsApiHandler(BaseHTTPRequestHandler):
 
         elif path == "/api/open_settings":
             if _on_open_settings_ref:
+                from side_panels import PANEL_WIDGET_IDS
                 section = qs.get('section',[None])[0]
-                if section in ('side-panel-left','side-panel-right'):
+                if section in ('side-panel-left','side-panel-right') or section in PANEL_WIDGET_IDS:
                     _on_open_settings_ref(section=section)
                 else:
                     _on_open_settings_ref()

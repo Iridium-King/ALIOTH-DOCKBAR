@@ -7,7 +7,7 @@ const test = require('node:test');
 const html = fs.readFileSync(path.join(__dirname, '..', 'settings.html'), 'utf8');
 const source = html.slice(html.indexOf("    let _groupFolderStyle ="), html.indexOf('    function updateLabel('));
 
-test('widget transparency saves desktop and panel settings separately', async () => {
+test('desktop transparency does not modify the panel or another widget', async () => {
   const saved = [];
   const panels = [];
   const ctx = {currentConfig:{widgets:{notes:{opacity:.88, bg_image:'previous.png'}, clock:{opacity:.65}}},
@@ -24,10 +24,86 @@ test('widget transparency saves desktop and panel settings separately', async ()
   vm.runInContext("setTimeWidgetTransparency('weather',40)", ctx);
   assert.equal(saved[1].id,'weather');
   assert.equal(saved[1].settings.opacity,.6);
-  await vm.runInContext("setPanelWidgetTransparency('right',70)",ctx);
-  assert.equal(panels[0].side,'right');
-  assert.equal(panels[0].settings.widget_opacity,.3);
-  assert.equal(panels[0].settings.panel_opacity,undefined);
+  assert.equal(panels.length, 0);
+});
+
+test('dragging moves a card to the requested slot within its own tab only', async () => {
+  const saved = [];
+  const tabs = [{id:'a',widgets:['notes']}, {id:'b',widgets:['clock','weather','stopwatch','battery']}];
+  const ctx = vm.createContext({currentConfig:{side_panels:{left:{tabs},right:{widgets:['world_clock']}}},
+    document:{getElementById:()=>({})}, _syncSidePanelDiagram(){}, _syncSidePanelSummaryBadge(){},
+    syncWidgetSidePanelBadges(){}, renderSidePanelsUI(){},
+    fetch:async(_,req)=>{saved.push(JSON.parse(req.body));return {ok:true,json:async()=>({})};}});
+  vm.runInContext(html.slice(html.indexOf('    const _spEditingTab ='),html.indexOf('    function ensureSidePanelsScaffold(')),ctx);
+  vm.runInContext(html.slice(html.indexOf('    async function updateSidePanel('),html.indexOf('    function _syncSidePanelSummaryBadge(')),ctx);
+  vm.runInContext("_spEditingTab.left='b'",ctx);
+  async function drag(from,y) {
+    const rows = ctx._getSidePanelCfg('left').widgets.map((widget,i) => ({
+      dataset:{widget},classList:{add(){}, remove(){}},getBoundingClientRect:()=>({top:i*40,height:40})}));
+    const box = {querySelectorAll:()=>rows};
+    const event = {dataTransfer:{setData(){}}, clientY:y, preventDefault(){}};
+    ctx.bindPanelReorder(box,'left');
+    rows[from].ondragstart(event);
+    box.ondragover(event);
+    await box.ondrop(event);
+  }
+  await drag(0,180);
+  assert.deepEqual(saved[0].settings.tabs[1].widgets,['weather','stopwatch','battery','clock']);
+  await drag(3,0);
+  assert.deepEqual(saved[1].settings.tabs[1].widgets,tabs[1].widgets);
+  await drag(0,110);
+  assert.deepEqual(saved[2].settings.tabs[1].widgets,['weather','stopwatch','clock','battery']);
+  assert.deepEqual(saved[2].settings.tabs[0].widgets,['notes']);
+  await drag(2,100);
+  assert.equal(saved.length,3);
+  assert.doesNotMatch(html,/moveSidePanelWidget\(/);
+});
+
+test('global appearance asks only about differing cards and applies selected panels together', async () => {
+  const data = {side_panels:{left:{tabs:[{name:'A',widgets:['clock','notes']},{name:'B',widgets:['battery']}]},
+    right:{widgets:['weather','stopwatch']}}, widgets:{
+      clock:{panel_appearance:{opacity:.3}},notes:{panel_appearance:{widget_style:'neon'}},
+      battery:{panel_appearance:{bg_image:'custom.png'}}, weather:{panel_appearance:{bg_color:'#333333'}},
+      stopwatch:{opacity:.2}}};
+  const writes=[], boxes={}, prompts=[];
+  for(const side of ['left','right']){
+    const elements={};
+    boxes['sp_'+side+'_global']={dataset:{},querySelector:key=>elements[key]??={dataset:{}},querySelectorAll:()=>[]};
+  }
+  const ctx=vm.createContext({currentConfig:{},document:{getElementById:id=>boxes[id]||{}},
+    updateLabel(){},renderSidePanelsUI(){},syncWidgetSidePanelBadges(){},
+    fetch:async(_,req)=>{
+      if(!req?.body)return {ok:true,json:async()=>data};
+      writes.push(JSON.parse(req.body));
+      return {ok:true,json:async()=>({config:data})};
+    }});
+  vm.runInContext(html.slice(html.indexOf('    const _spEditingTab ='),html.indexOf('    function ensureSidePanelsScaffold(')),ctx);
+  vm.runInContext(html.slice(html.indexOf('    function widgetConflicts('),html.indexOf('    function panelCardAppearance(')),ctx);
+  ctx.chooseWidgetOverrides=async conflicts=>{prompts.push([...conflicts.keys()]);return null;};
+  ctx.syncGlobalAppearance('left',{widget_style:'oled',widget_opacity:.3});
+  const field = key=>boxes.sp_left_global.querySelector(key);
+  field('[data-scope]').value='left';
+  await field('[data-apply]').onclick();
+  assert.equal(writes.length,0);
+  assert.deepEqual(prompts[0],['notes','battery']);
+  ctx.chooseWidgetOverrides=async conflicts=>{prompts.push([...conflicts.keys()]);return ['battery'];};
+  field('[data-scope]').value='both';
+  await field('[data-apply]').onclick();
+  assert.deepEqual(prompts[1],['notes','battery','weather']);
+  assert.deepEqual(writes[0].widgets,{battery:{panel_appearance:{}}});
+  assert.deepEqual(writes[0].side_panels.left,{widget_style:'oled',widget_color:'',widget_opacity:.3});
+  assert.deepEqual(writes[0].side_panels.left,writes[0].side_panels.right);
+  ctx.syncGlobalAppearance('right',{widget_style:'oled',widget_opacity:.3});
+  const right = key=>boxes.sp_right_global.querySelector(key);
+  right('[data-scope]').value='right';
+  ctx.chooseWidgetOverrides=async conflicts=>[...conflicts.keys()];
+  await right('[data-apply]').onclick();
+  assert.deepEqual(Object.keys(writes[1].side_panels),['right']);
+  assert.deepEqual(writes[1].widgets,{weather:{panel_appearance:{}}});
+  delete data.widgets.weather.panel_appearance;
+  ctx.chooseWidgetOverrides=async()=>{throw new Error('No hay conflictos');};
+  await right('[data-apply]').onclick();
+  assert.deepEqual(writes[2].widgets,{});
 });
 
 test('renaming keeps the selected item id while the dialog is open', async () => {

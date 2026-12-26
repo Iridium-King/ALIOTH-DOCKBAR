@@ -544,9 +544,8 @@ class WeatherWidget(_TimeWidget):
         self._settings_menu(event)
 
     def _settings_menu(self, event=None):
-        from custom_menu import CustomMenu
-        menu = CustomMenu(self.window)
-        menu.add_command('Añadir ciudad...', self._edit_location)
+        menu = self._new_context_menu()
+        menu.add_command('Añadir ciudad...', self._edit_location, icon="add")
         menu.add_command('Vista compacta', lambda: self._set_view(compact=not self.get_cfg('compact', False)),
                          checked=self.get_cfg('compact', False))
         for mode, label in (('hours', 'Pronóstico compacto por horas'), ('days', 'Pronóstico compacto por días')):
@@ -557,10 +556,10 @@ class WeatherWidget(_TimeWidget):
                              checked=self.get_cfg('city_layout', 'list') == mode)
         for city in self._locations():
             key = location_key(city)
-            section = menu.add_section(city['name'])
+            section = menu.add_section(city['name'], icon="city")
             section.add_command('Ver pronóstico', lambda value=key: self._select_location(value, detail=True))
             section.add_command('Quitar ciudad', lambda value=key: self._remove_location(value), danger=True)
-        menu.add_command('Actualizar clima', lambda: self._act('refresh'))
+        menu.add_command('Actualizar clima', lambda: self._act('refresh'), icon="refresh")
         for unit, label in (('celsius', 'Grados Celsius (°C)'), ('fahrenheit', 'Grados Fahrenheit (°F)')):
             menu.add_command(label, lambda value=unit: self._set_units(value), checked=self.get_cfg('units', 'celsius') == unit)
         menu.add_separator()

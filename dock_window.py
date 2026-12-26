@@ -19,6 +19,7 @@ import icon_extractor
 import window_utils
 from config import ConfigManager
 from custom_menu import CustomMenu
+from dock_menu import DockMenu
 from window_utils import (
     launch_target,
     set_tool_window,
@@ -647,7 +648,7 @@ class DockWindow:
                 return True
         return False
 
-    def _collect_open_windows(self, include_dynamic=True):
+    def _collect_open_windows(self, include_dynamic=True, *, pinned_states=None):
         """Enumerates visible non-cloaked top-level app windows (including PWAs, UWP apps, and folder apps) via pure Win32."""
         running = set()
         win_records = []
@@ -787,13 +788,19 @@ class DockWindow:
                     ptype = pit.get("type")
                     if ptype == "app":
                         mw, _ = self.get_matching_windows(pit)
+                        if pinned_states is not None:
+                            pinned_states[id(pit)] = bool(mw)
                         for w in mw:
                             top_pinned_hwnds.add(w["hwnd"])
                     elif ptype == "group":
+                        group_running = False
                         for sub in pit.get("items", pit.get("children", [])):
                             mw, _ = self.get_matching_windows(sub)
+                            group_running |= bool(mw)
                             for w in mw:
                                 folder_child_by_hwnd.setdefault(w["hwnd"], sub)
+                        if pinned_states is not None:
+                            pinned_states[id(pit)] = group_running
             finally:
                 self.running_windows = prev_wins
 
@@ -866,6 +873,8 @@ class DockWindow:
         if getattr(self, "_scan_job", None):
             self.root.after_cancel(self._scan_job)
             self._scan_job = None
+        if getattr(self, "user_wants_exit", False):
+            return
         try:
             if hasattr(self.root, "winfo_exists") and self.root.winfo_exists():
                 m = get_screen_metrics(self.root)
@@ -876,17 +885,19 @@ class DockWindow:
                         self.active_flyout.refresh_style()
                 self._last_screen_sig = cur_sig
             show_open = bool(self.config_mgr.get("general", "show_open_windows", False))
-            running, win_records, open_windows = self._collect_open_windows()
+            pinned_states = {}
+            running, win_records, open_windows = self._collect_open_windows(pinned_states=pinned_states)
             self.running_exes = running
             self.running_windows = win_records
             self._indicator_states = None
             if not show_open:
                 open_windows = []
 
-            new_sig = tuple((dkey, name, pic) for _, _, name, _, dkey, pic in open_windows) if show_open else ()
+            new_sig = tuple((dkey, pic) for _, _, _, _, dkey, pic in open_windows)
             if new_sig != self._last_dynamic_sig:
-                self._last_dynamic_sig = new_sig
+                self._last_dynamic_sig = None  # Retry if icon loading or geometry fails.
                 dyn_list = []
+                changed_icons = set()
                 for hwnd, exe_path, name, aumid_raw, dyn_key, pref_icon in open_windows:
                     dyn_id = f"dyn_{abs(hash(dyn_key)) & 0xFFFFFF:x}"
                     it = {
@@ -903,6 +914,7 @@ class DockWindow:
                     cache_lookup = f"{dyn_key}|{pref_icon}"
                     cached_ic = self._dynamic_icon_cache.get(cache_lookup)
                     if cached_ic is None:
+                        changed_icons.add(dyn_id)
                         while len(self._dynamic_icon_cache) >= 32:
                             self._dynamic_icon_cache.popitem(last=False)
                         ic_sz = self._optimal_icon_cache_size()
@@ -922,7 +934,7 @@ class DockWindow:
                     if key not in active_ids:
                         del self.icon_cache[key]
                 for key in list(self._scaled_icon_cache):
-                    if key[0] not in active_ids:
+                    if key[0] not in active_ids or key[0] in changed_icons:
                         del self._scaled_icon_cache[key]
                 active_keys = {f"{key}|{icon}" for _, _, _, _, key, icon in open_windows}
                 for key in list(self._dynamic_icon_cache):
@@ -931,14 +943,14 @@ class DockWindow:
                 self.dynamic_open_items = dyn_list
                 self._rebuild_display_items()
                 self.update_geometry()
+                self._last_dynamic_sig = new_sig
             elif show_open:
-                # Refresh live HWND handles even when same open items remain active
-                hwnd_map = {dkey: hw for hw, _, _, _, dkey, _ in open_windows}
-                for d_it in self.dynamic_open_items:
-                    hw = hwnd_map.get(d_it.get("dyn_key", ""))
-                    if hw:
-                        d_it["hwnd"] = hw
-            dots = self._running_indicators() if self.config_mgr.get("appearance", "show_running_indicators", True) else ()
+                # A new title or HWND does not change the geometry or icon sizes.
+                for item, (hwnd, target, name, aumid, _, _) in zip(self.dynamic_open_items, open_windows):
+                    if item["name"] != name and self.hovered_index is not None:
+                        self._dirty = True
+                    item.update(hwnd=hwnd, target=target, name=name, aumid=aumid)
+            dots = self._running_indicators(pinned_states) if self.config_mgr.get("appearance", "show_running_indicators", True) else ()
             if dots != self._last_running_sig:
                 self._last_running_sig = dots
                 self._dirty = True
@@ -979,6 +991,8 @@ class DockWindow:
         isolates shared-process hosts (PWAs, Explorer, multi-workbook Office) so only that window ends.
         """
         wins = getattr(self, "running_windows", ())
+        if not wins:
+            return [], False
         it_type = it.get("type", "app")
 
         if it_type == "running_win":
@@ -1176,9 +1190,12 @@ class DockWindow:
         matches, _ = self.get_matching_windows(it)
         return bool(matches)
 
-    def _running_indicators(self):
+    def _running_indicators(self, pinned_states=None):
         if getattr(self, "_indicator_states", None) is None:
-            self._indicator_states = tuple(self._is_item_running(it) for it in self.items)
+            known = pinned_states or {}
+            self._indicator_states = tuple(
+                known[id(it)] if id(it) in known else self._is_item_running(it) for it in self.items
+            )
         return self._indicator_states
 
     def _display_idx_to_pinned_idx(self, disp_idx):
@@ -1764,6 +1781,7 @@ class DockWindow:
                     self.icon_cache[d_it["id"]] = self._apply_item_icon_sizing(self._dynamic_icon_cache[ek], d_it)
         else:
             self.dynamic_open_items = []
+            self._dynamic_icon_cache.clear()
             self._last_dynamic_sig = ()
 
         self._rebuild_display_items()
@@ -2325,13 +2343,16 @@ class DockWindow:
         return float(max_zoom)
 
     def _wave_layout(self, base_size, spacing, max_zoom, wave_radius):
-        widths = tuple(base_size * self._item_aspect(it) for it in self.items)
-        zooms = tuple(self._wave_item_max_zoom(it, max_zoom) for it in self.items)
-        key = (base_size, spacing, wave_radius, widths, zooms)
+        # Only clocks have a variable aspect ratio, shared by all clocks.
+        clocks = tuple(i for i, it in enumerate(self.items) if it.get("type") == "clock")
+        aspect = self._item_aspect(self.items[clocks[0]]) if clocks else 1.0
+        key = (base_size, spacing, wave_radius, max_zoom, len(self.items), clocks, aspect)
         cached = getattr(self, "_wave_layout_cache", None)
         if cached and cached[0] == key:
             return cached[1]
 
+        widths = tuple(base_size * self._item_aspect(it) for it in self.items)
+        zooms = tuple(self._wave_item_max_zoom(it, max_zoom) for it in self.items)
         pitch = max(24.0, base_size + spacing)
         radius = max(1, round(wave_radius / pitch)) * pitch
         total = sum(widths) + spacing * max(0, len(widths) - 1)
@@ -3029,8 +3050,8 @@ class DockWindow:
         return out
 
     def _render_composite_dock(self):
-        win_w = getattr(self, "dock_w", self.canvas.winfo_width())
-        win_h = getattr(self, "dock_h", self.canvas.winfo_height())
+        win_w = getattr(self, "dock_w", None) or self.canvas.winfo_width()
+        win_h = getattr(self, "dock_h", None) or self.canvas.winfo_height()
         if win_w <= 1 or win_h <= 1:
             return
 
@@ -3899,6 +3920,7 @@ class DockWindow:
         ]
         flyout_open = bool(self.active_flyout and self.active_flyout.window and self.active_flyout.window.winfo_exists())
         preview_open = bool(self.active_preview and self.active_preview.window and self.active_preview.window.winfo_exists())
+        private_mb, working_mb, peak_mb = _process_memory_mb()
         return {
             "hwnd": hex(self.hwnd) if self.hwnd else None,
             "is_revealed": bool(self.is_revealed),
@@ -3914,9 +3936,9 @@ class DockWindow:
             "flyout_open": flyout_open,
             "preview_open": preview_open,
             "is_dragging_item": bool(getattr(self, "is_dragging_item", False)),
-            "mem_private_mb": _process_memory_mb()[0],
-            "mem_working_set_mb": _process_memory_mb()[1],
-            "mem_peak_working_set_mb": _process_memory_mb()[2],
+            "mem_private_mb": private_mb,
+            "mem_working_set_mb": working_mb,
+            "mem_peak_working_set_mb": peak_mb,
             "scaled_icon_cache": len(self._scaled_icon_cache),
             "idle_trimmed": bool(getattr(self, "_idle_trimmed", False)),
             "last_hide_reason": getattr(self, "_last_hide_reason", ""),
@@ -4112,6 +4134,19 @@ class DockWindow:
             self.root.after_cancel(job)
         if getattr(self, "user_wants_exit", False):
             return
+        try:
+            poll_ms = self._poll_edge_sensor()
+        except Exception as exc:
+            if not getattr(self, "_edge_poll_failed", False):
+                print(f"[Dock] Error en el sensor de borde: {exc}")
+            self._edge_poll_failed = True
+            poll_ms = 80
+        else:
+            self._edge_poll_failed = False
+        if not getattr(self, "user_wants_exit", False) and self.edge_check_job is None:
+            self.edge_check_job = self.root.after(poll_ms, self._check_edge_sensor)
+
+    def _poll_edge_sensor(self):
         was_revealed = self.is_revealed
         autohide = self.config_mgr.get("general", "autohide", True)
         pos = self.config_mgr.get("general", "position", "bottom")
@@ -4221,8 +4256,7 @@ class DockWindow:
         spotlight_open = bool(getattr(self, "active_spotlight", None) and self.active_spotlight.window and self.active_spotlight.window.winfo_exists())
         if launchpad_open:
             # Pause dockbar Z-order/autohide interference while fullscreen Launchpad owns the screen
-            self.edge_check_job = self.root.after(90, self._check_edge_sensor)
-            return
+            return 90
 
         launcher_open = bool(self.active_launcher and self.active_launcher.window and self.active_launcher.window.winfo_exists()) or spotlight_open
         cursor_over_launcher = False
@@ -4514,8 +4548,7 @@ class DockWindow:
             self._idle_trimmed = True
             self._idle_memory_trim()
 
-        poll_ms = 25 if (self.is_revealed or at_edge or cursor_over_dock or cursor_over_flyout or cursor_over_preview or btn_down_now or is_ole_dragging) else 80
-        self.edge_check_job = self.root.after(poll_ms, self._check_edge_sensor)
+        return 25 if (self.is_revealed or at_edge or cursor_over_dock or cursor_over_flyout or cursor_over_preview or btn_down_now or is_ole_dragging) else 80
 
     # -------------------------------------------------------------
     # Actions: Drag & Drop (Reorder / Merge into Group), Launching, Context Menus
@@ -4971,7 +5004,7 @@ class DockWindow:
         is_web = raw.lower().startswith(("http://", "https://"))
         if not local_p and not is_web:
             return
-        sec_sh = menu.add_section("Compartir", expanded=False)
+        sec_sh = menu.add_section("Compartir", icon="share")
         if local_p:
             sec_sh.add_command(
                 "Copiar archivo (pegar para compartir)",
@@ -4997,145 +5030,120 @@ class DockWindow:
         self._close_active_preview()
         self._refresh_open_windows_now()
         idx = self._get_item_index_at(event.x, event.y)
-        menu = CustomMenu(self.root)
+        menu = DockMenu(self.root, theme=self.config_mgr.get("appearance", "dock_menu_theme", "black"))
 
         if idx is not None and 0 <= idx < len(self.items):
             item = self.items[idx]
-            if item.get("type") == "app":
-                menu.add_header(f"Elemento · {(item.get('name') or 'Aplicación')[:24]}")
-                menu.add_command("Cambiar icono...", lambda: self._pick_custom_icon(item), accent=CustomMenu.YELLOW)
+            kind = item.get("type")
+            icon = self.icon_cache.get(item.get("id"))
+            if kind == "clock" and self._clock_icon_cache:
+                icon = self._clock_icon_cache[1]
+            elif kind == "battery" and self._bat_icon_cache:
+                icon = self._bat_icon_cache[1]
+            if kind in ("app", "group", "action"):
                 wins, can_kill = self.get_matching_windows(item)
-                if wins:
+                subtitle = {"app": "En ejecución" if wins else "Aplicación anclada",
+                            "group": "Carpeta", "action": "Acción del sistema"}[kind]
+                menu.add_identity(item.get("name") or "Elemento del Dock", subtitle, icon, [
+                    ("picture", "Cambiar icono", lambda: self._pick_custom_icon(item)),
+                    ("rename", "Renombrar", lambda: self._rename_item(item)),
+                    ("unpin", "Quitar del Dock", lambda: self._remove_item(item)),
+                ])
+                self._add_icon_size_submenu(menu, item)
+                if kind != "group":
+                    sec_mv = menu.add_section("Mover a carpeta", icon="move")
+                    what = "este elemento" if kind == "app" else "esta acción"
+                    sec_mv.add_command(f"Crear nueva carpeta con {what}...", lambda: self._wrap_item_in_new_group(item))
+                    groups = [g for g in self.pinned_items if g.get("type") == "group"]
+                    if groups:
+                        sec_mv.add_separator()
+                        for grp in groups:
+                            sec_mv.add_command(f"Carpeta: {grp.get('name', 'Carpeta')}",
+                                               lambda gid=grp.get("id"): self._move_item_to_existing_group(item, gid))
+
+                options = menu.add_section("Opciones de carpeta" if kind == "group" else "Más opciones", icon="more")
+                if kind == "app" or item.get("icon_path"):
+                    options.add_command("Restaurar icono original", lambda: self._restore_original_icon(item))
+                if kind == "app":
+                    options.add_command("Ejecutar como administrador", lambda: self._launch_as_admin(item))
+                elif kind == "group":
+                    options.add_command("Desagrupar elementos", lambda: self._ungroup_item(item))
+                options.add_command("Insertar separador aquí", lambda: self._insert_separator(idx))
+
+                if kind == "group":
+                    actions = menu.add_section("Añadir acción a esta carpeta", icon="add")
+                    for entry in self._windows_action_menu_defs():
+                        if entry is None:
+                            actions.add_separator()
+                        else:
+                            action, label, name, danger = entry
+                            actions.add_command(label, lambda t=action, n=name: self._add_system_action_to_group(item.get("id"), t, n),
+                                                danger=danger)
+
+                menu.add_separator()
+                if kind == "app":
                     if len(wins) == 1:
-                        menu.add_command("Mostrar ventana abierta", lambda hw=wins[0]["hwnd"]: self._activate_window(hw, item_id=item.get("id")))
-                    else:
-                        menu.add_command(f"Elegir ventana abierta ({len(wins)})...", lambda it=item, r=self.item_rects[idx]: self._open_window_preview(it, r))
-                    menu.add_command(f"Abrir nueva ventana de {item.get('name')}", lambda: self._launch_item(item))
-                    close_lbl = "Cerrar ventana" if len(wins) == 1 else f"Cerrar todas las ventanas ({len(wins)})"
-                    menu.add_command(close_lbl, lambda it=item: self.close_item_windows(it), danger=not can_kill)
-                    if can_kill:
-                        menu.add_command("Finalizar tarea", lambda it=item: self.terminate_item_processes(it), danger=True)
+                        menu.add_command("Mostrar ventana", lambda: self._activate_window(wins[0]["hwnd"], item_id=item.get("id")), icon="show")
+                    elif wins:
+                        menu.add_command(f"Elegir ventana ({len(wins)})", lambda r=self.item_rects[idx]: self._open_window_preview(item, r), icon="show")
+                    menu.add_command("Abrir nueva ventana" if wins else "Abrir", lambda: self._launch_item(item),
+                                     icon="new" if wins else "open")
+                    target = (item.get("target") or "").strip()
+                    resolved = resolve_shortcut_target(target) if target else ""
+                    if (resolved and os.path.exists(resolved)) or (target and os.path.exists(target)):
+                        menu.add_command("Abrir ubicación", lambda: self._open_file_location(item), icon="folder")
+                    self._add_share_submenu(menu, target, item.get("name", ""))
+                elif kind == "group":
+                    menu.add_command("Abrir carpeta", lambda r=self.item_rects[idx]: self._open_group_flyout(item, r), icon="folder")
                 else:
-                    menu.add_command(f"Abrir {item.get('name')}", lambda: self._launch_item(item))
-
-                raw_tgt = (item.get("target") or "").strip()
-                res_tgt = resolve_shortcut_target(raw_tgt) if raw_tgt else ""
-                has_local = bool((res_tgt and os.path.exists(res_tgt)) or (raw_tgt and os.path.exists(raw_tgt)))
-                if has_local:
-                    menu.add_command("Abrir ubicación del archivo", lambda it=item: self._open_file_location(it))
-                self._add_share_submenu(menu, raw_tgt, item.get("name", ""))
-
-                self._add_icon_size_submenu(menu, item)
-
-                sec_item = menu.add_section("Editar y gestionar", expanded=False)
-                sec_item.add_command("Restaurar icono original", lambda it=item: self._restore_original_icon(it), accent=CustomMenu.RED)
-                sec_item.add_command("Cambiar nombre...", lambda: self._rename_item(item))
-                sec_item.add_separator()
-                sec_item.add_command("Ejecutar como administrador", lambda: self._launch_as_admin(item))
-                sec_item.add_command("Insertar separador aquí", lambda: self._insert_separator(idx))
-                sec_item.add_separator()
-                sec_item.add_command("Quitar del Dock", lambda: self._remove_item(item), danger=True, accent=CustomMenu.RED)
-
-                sec_mv = menu.add_section("Mover a carpeta", expanded=False)
-                sec_mv.add_command("Crear nueva carpeta con este elemento...", lambda it=item: self._wrap_item_in_new_group(it))
-                existing_groups = [g for g in self.pinned_items if g.get("type") == "group"]
-                if existing_groups:
-                    sec_mv.add_separator()
-                    for grp in existing_groups:
-                        gid = grp.get("id")
-                        gname = grp.get("name", "Carpeta")
-                        sec_mv.add_command(f"Carpeta: {gname}", lambda it=item, target_gid=gid: self._move_item_to_existing_group(it, target_gid))
-                menu.add_separator()
-            elif item.get("type") == "group":
-                menu.add_header(f"Carpeta · {(item.get('name') or 'Carpeta')[:24]}")
-                menu.add_command("Cambiar icono de carpeta...", lambda: self._pick_custom_icon(item), accent=CustomMenu.YELLOW)
-                wins, can_kill = self.get_matching_windows(item)
-                menu.add_command(f"Abrir carpeta {item.get('name')}", lambda: self._open_group_flyout(item, self.item_rects[idx]))
+                    menu.add_command("Ejecutar acción", lambda: self._execute_system_action(item.get("action_type"), owner_item=item), icon="run")
                 if wins:
-                    menu.add_command(f"Cerrar ventanas abiertas ({len(wins)})", lambda it=item: self.close_item_windows(it), danger=not can_kill)
+                    label = "Cerrar ventana" if len(wins) == 1 else f"Cerrar todas las ventanas ({len(wins)})"
+                    menu.add_command(label, lambda: self.close_item_windows(item), danger=not can_kill, icon="close")
                     if can_kill:
-                        menu.add_command("Finalizar tareas de la carpeta", lambda it=item: self.terminate_item_processes(it), danger=True)
-
-                self._add_icon_size_submenu(menu, item)
-
-                sec_grp = menu.add_section("Opciones de carpeta", expanded=False)
-                if item.get("icon_path"):
-                    sec_grp.add_command("Restaurar icono original de carpeta", lambda it=item: self._restore_original_icon(it), accent=CustomMenu.RED)
-                sec_grp.add_command("Renombrar carpeta...", lambda: self._rename_item(item))
-                sec_grp.add_command("Desagrupar elementos", lambda: self._ungroup_item(item))
-                sec_grp.add_command("Insertar separador aquí", lambda: self._insert_separator(idx))
-                sec_grp.add_separator()
-                sec_grp.add_command("Quitar carpeta del Dock", lambda: self._remove_item(item), danger=True, accent=CustomMenu.RED)
-
-                sec_grp_act = menu.add_section("Añadir acción a esta carpeta", expanded=False)
-                gid = item.get("id")
-                for act_entry in self._windows_action_menu_defs():
-                    if act_entry is None:
-                        sec_grp_act.add_separator()
-                    else:
-                        a_type, a_lbl, a_name, a_danger = act_entry
-                        sec_grp_act.add_command(a_lbl, lambda g=gid, t=a_type, n=a_name: self._add_system_action_to_group(g, t, n), danger=a_danger)
+                        label = "Finalizar tareas de la carpeta" if kind == "group" else "Finalizar tarea"
+                        menu.add_command(label, lambda: self.terminate_item_processes(item), danger=True, icon="stop")
                 menu.add_separator()
-            elif item.get("type") == "action":
-                menu.add_header(f"Acción · {(item.get('name') or 'Sistema')[:24]}")
-                menu.add_command("Cambiar icono...", lambda: self._pick_custom_icon(item), accent=CustomMenu.YELLOW)
-                menu.add_command(f"Ejecutar {item.get('name')}", lambda: self._execute_system_action(item.get("action_type"), owner_item=item))
-
-                self._add_icon_size_submenu(menu, item)
-
-                sec_act = menu.add_section("Editar y gestionar", expanded=False)
-                if item.get("icon_path"):
-                    sec_act.add_command("Restaurar icono original", lambda it=item: self._restore_original_icon(it), accent=CustomMenu.RED)
-                sec_act.add_command("Cambiar nombre...", lambda: self._rename_item(item))
-                sec_act.add_command("Insertar separador aquí", lambda: self._insert_separator(idx))
-                sec_act.add_separator()
-                sec_act.add_command("Quitar del Dock", lambda: self._remove_item(item), danger=True, accent=CustomMenu.RED)
-
-                sec_mv = menu.add_section("Mover a carpeta", expanded=False)
-                sec_mv.add_command("Crear nueva carpeta con esta acción...", lambda it=item: self._wrap_item_in_new_group(it))
-                existing_groups = [g for g in self.pinned_items if g.get("type") == "group"]
-                if existing_groups:
-                    sec_mv.add_separator()
-                    for grp in existing_groups:
-                        gid = grp.get("id")
-                        gname = grp.get("name", "Carpeta")
-                        sec_mv.add_command(f"Carpeta: {gname}", lambda it=item, target_gid=gid: self._move_item_to_existing_group(it, target_gid))
-                menu.add_separator()
-            elif item.get("type") == "running_win":
-                wins, can_kill = self.get_matching_windows(item)
-                menu.add_header("Programa / Ventana Abierta")
-                menu.add_command(f"Mostrar {item.get('name')}", lambda hw=item.get("hwnd"): self._activate_window(hw, item_id=item.get("id")))
-                menu.add_command("Anclar permanentemente a la Dockbar", lambda it=item: self._pin_running_app(it))
+            elif kind == "running_win":
+                _, can_kill = self.get_matching_windows(item)
+                menu.add_identity(item.get("name") or "Ventana", "En ejecución", icon, [
+                    ("show", "Mostrar", lambda: self._activate_window(item.get("hwnd"), item_id=item.get("id"))),
+                    ("pin", "Anclar", lambda: self._pin_running_app(item)),
+                    ("close", "Cerrar", lambda: self._close_running_window(item.get("hwnd"))),
+                ])
                 raw_tgt = (item.get("target") or "").strip()
                 if raw_tgt and os.path.exists(raw_tgt):
-                    menu.add_command("Abrir ubicación del archivo", lambda it=item: self._open_file_location(it))
+                    menu.add_command("Abrir ubicación", lambda: self._open_file_location(item), icon="folder")
                 self._add_share_submenu(menu, raw_tgt, item.get("name", ""))
                 cur_owp = (self.config_mgr.get("general", "open_windows_position", "right") or "right").lower()
-                sec_owp = menu.add_section("Posición de ventanas abiertas", expanded=False)
+                sec_owp = menu.add_section("Posición de ventanas", icon="position")
                 sec_owp.add_command("A la izquierda", lambda: self._set_open_windows_position("left"), checked=(cur_owp == "left"))
                 sec_owp.add_command("En medio (Centro)", lambda: self._set_open_windows_position("center"), checked=(cur_owp == "center"))
                 sec_owp.add_command("A la derecha", lambda: self._set_open_windows_position("right"), checked=(cur_owp == "right"))
-                menu.add_command("Cerrar ventana", lambda hw=item.get("hwnd"): self._close_running_window(hw), danger=not can_kill)
                 if can_kill:
-                    menu.add_command("Finalizar tarea", lambda it=item: self.terminate_item_processes(it), danger=True)
+                    menu.add_command("Finalizar tarea", lambda: self.terminate_item_processes(item), danger=True, icon="stop")
                 menu.add_separator()
-            elif item.get("type") == "battery":
-                menu.add_header("Widget de Batería en Dockbar")
+            elif kind == "battery":
+                menu.add_identity("Batería", "Widget del Dock", icon, [
+                    ("battery", "Energía", self._open_power_options),
+                    ("unpin", "Quitar del Dock", lambda: self._remove_item(item)),
+                ])
                 cur_bs = (self.config_mgr.get("appearance", "dock_battery_style", "ring") or "ring").lower()
-                sec_bs = menu.add_section("Estilo de Batería en Dock", expanded=True)
+                sec_bs = menu.add_section("Estilo de batería", icon="style")
                 for bst_id, bst_lbl in [("ring", "Anillo Circular"), ("bar", "Barra Clásica"), ("pill", "Píldora"), ("minimal", "Minimalista")]:
                     sec_bs.add_command(bst_lbl, lambda s=bst_id: self._set_dock_battery_style(s), checked=(cur_bs == bst_id))
-                menu.add_command("Configuración de Energía Windows...", self._open_power_options)
-                menu.add_command("Insertar separador aquí", lambda: self._insert_separator(idx))
-                menu.add_command("Quitar batería del Dock", lambda: self._remove_item(item), danger=True, accent=CustomMenu.RED)
+                menu.add_command("Insertar separador aquí", lambda: self._insert_separator(idx), icon="separator")
                 menu.add_separator()
-            elif item.get("type") == "clock":
-                menu.add_header("Widget de Reloj en Dockbar")
+            elif kind == "clock":
+                menu.add_identity("Reloj", "Widget del Dock", icon, [
+                    ("clock", "Fecha y hora", lambda: os.startfile("ms-settings:dateandtime")),
+                    ("unpin", "Quitar del Dock", lambda: self._remove_item(item)),
+                ])
                 cur_cs = self._normalize_dock_clock_style(self.config_mgr.get("appearance", "dock_clock_style", "cristal"))
                 cur_ap = self._get_dock_clock_aspect_key()
                 cur_sc = self._get_dock_clock_scale()
 
-                sec_ap = menu.add_section("Proporción del Reloj", expanded=False)
+                sec_ap = menu.add_section("Proporción del reloj", icon="windows")
                 for ap_id, ap_lbl in (
                     ("1_1", "Cuadrado (1:1)"),
                     ("4_3", "Compacto (4:3)"),
@@ -5144,7 +5152,7 @@ class DockWindow:
                 ):
                     sec_ap.add_command(ap_lbl, lambda a=ap_id: self._set_dock_clock_opt("dock_clock_aspect", a), checked=(cur_ap == ap_id))
 
-                sec_sz = menu.add_section("Tamaño del Reloj", expanded=False)
+                sec_sz = menu.add_section("Tamaño del reloj", icon="size")
                 for sc_val, sc_lbl in ((0.80, "Compacto (80%)"), (1.0, "Estándar (100%)"), (1.15, "Grande (115%)"), (1.30, "Extra Grande (130%)")):
                     sec_sz.add_command(sc_lbl, lambda v=sc_val: self._set_dock_clock_opt("dock_clock_scale", v), checked=(abs(cur_sc - sc_val) < 0.06))
 
@@ -5155,7 +5163,7 @@ class DockWindow:
                     cur_fsc = 1.0
                 cur_fb = bool(self.config_mgr.get("appearance", "dock_clock_font_bold", True))
                 cur_fi = bool(self.config_mgr.get("appearance", "dock_clock_font_italic", False))
-                sec_ty = menu.add_section("Tipografía de Letras", expanded=False)
+                sec_ty = menu.add_section("Tipografía", icon="font")
                 for ff_opt in ("Segoe UI", "Calibri", "Arial", "Consolas", "Georgia", "Trebuchet MS", "Verdana"):
                     sec_ty.add_command(f"Fuente: {ff_opt}", lambda f=ff_opt: self._set_dock_clock_opt("dock_clock_font_family", f), checked=(cur_ff == ff_opt))
                 sec_ty.add_separator()
@@ -5165,7 +5173,7 @@ class DockWindow:
                 sec_ty.add_command("Negrita", lambda: self._set_dock_clock_opt("dock_clock_font_bold", not cur_fb), checked=cur_fb)
                 sec_ty.add_command("Cursiva", lambda: self._set_dock_clock_opt("dock_clock_font_italic", not cur_fi), checked=cur_fi)
 
-                sec_cs = menu.add_section("Estilo Visual del Reloj", expanded=True)
+                sec_cs = menu.add_section("Estilo del reloj", icon="style")
                 for cst_id, cst_lbl in [
                     ("cristal", "Cristal Oscuro"),
                     ("glass_split", "Doble Columna Cristal"),
@@ -5184,18 +5192,14 @@ class DockWindow:
                 menu.add_command("Formato 24 horas", lambda: self._set_dock_clock_opt("dock_clock_24h", not bool(self.config_mgr.get("appearance", "dock_clock_24h", True))), checked=bool(self.config_mgr.get("appearance", "dock_clock_24h", True)))
                 menu.add_command("Mostrar segundero", lambda: self._set_dock_clock_opt("dock_clock_seconds", not bool(self.config_mgr.get("appearance", "dock_clock_seconds", False))), checked=bool(self.config_mgr.get("appearance", "dock_clock_seconds", False)))
                 menu.add_command("Mostrar fecha", lambda: self._set_dock_clock_opt("dock_clock_show_date", not bool(self.config_mgr.get("appearance", "dock_clock_show_date", True))), checked=bool(self.config_mgr.get("appearance", "dock_clock_show_date", True)))
-                menu.add_command("Fecha y Hora de Windows...", lambda: os.startfile("ms-settings:dateandtime"))
-                menu.add_command("Insertar separador aquí", lambda: self._insert_separator(idx))
-                menu.add_command("Quitar reloj del Dock", lambda: self._remove_item(item), danger=True, accent=CustomMenu.RED)
+                menu.add_command("Insertar separador aquí", lambda: self._insert_separator(idx), icon="separator")
                 menu.add_separator()
-            elif item.get("type") == "separator" and not item.get("is_dynamic"):
-                menu.add_command("Quitar separador", lambda: self._remove_item(item), danger=True, accent=CustomMenu.RED)
+            elif kind == "separator" and not item.get("is_dynamic"):
+                menu.add_command("Quitar separador", lambda: self._remove_item(item), danger=True, icon="unpin")
                 menu.add_separator()
 
-        # General Dock options (categorized with clean monochrome headers)
-        clicked_empty = not (idx is not None and 0 <= idx < len(self.items))
-        menu.add_header("Añadir")
-        sec_add = menu.add_section("Añadir a la Dockbar", expanded=clicked_empty)
+        menu.add_header("Dockbar")
+        sec_add = menu.add_section("Añadir al Dock", icon="add")
         sec_add.add_command("Añadir programa o archivo...", self._add_item_manually)
         sec_add.add_command("Crear nueva carpeta...", self._create_empty_group)
         sec_add.add_command("Widget: Reloj y Fecha en Dockbar", self._add_clock_dock_item)
@@ -5208,7 +5212,16 @@ class DockWindow:
         sec_add.add_command("Botón: Ajustes del Dock", lambda: self._add_system_action("dock_settings", "Ajustes Dock"))
         sec_add.add_command("Botón: Detener Dockbar", lambda: self._add_system_action("dock_exit", "Detener Dock"))
 
-        sec_win = menu.add_section("Acciones de Windows", expanded=False)
+        cur_ow_on = bool(self.config_mgr.get("general", "show_open_windows", False))
+        cur_owp = (self.config_mgr.get("general", "open_windows_position", "right") or "right").lower()
+        sec_ow = menu.add_section("Apps y carpetas abiertas", icon="apps")
+        sec_ow.add_command("Mostrar abiertas en Dockbar", self._toggle_show_open_windows, checked=cur_ow_on)
+        sec_ow.add_separator()
+        sec_ow.add_command("Posición: Izquierda", lambda: self._set_open_windows_position("left"), checked=(cur_owp == "left"))
+        sec_ow.add_command("Posición: En medio (Centro)", lambda: self._set_open_windows_position("center"), checked=(cur_owp == "center"))
+        sec_ow.add_command("Posición: Derecha", lambda: self._set_open_windows_position("right"), checked=(cur_owp == "right"))
+
+        sec_win = menu.add_section("Acciones de Windows", icon="windows")
         sec_win.add_command("Carpeta: Energía (Apagar, Reiniciar, Bloquear...)", self._add_power_actions_group)
         sec_win.add_separator()
         for act_entry in self._windows_action_menu_defs():
@@ -5218,26 +5231,14 @@ class DockWindow:
                 a_type, a_lbl, a_name, a_danger = act_entry
                 sec_win.add_command(a_lbl, lambda t=a_type, n=a_name: self._add_system_action(t, n), danger=a_danger)
 
-        menu.add_separator()
-        menu.add_header("Dockbar")
-        cur_ow_on = bool(self.config_mgr.get("general", "show_open_windows", False))
-        cur_owp = (self.config_mgr.get("general", "open_windows_position", "right") or "right").lower()
-        sec_ow = menu.add_section("Apps / carpetas abiertas", expanded=False)
-        sec_ow.add_command("Mostrar abiertas en Dockbar", self._toggle_show_open_windows, checked=cur_ow_on)
-        sec_ow.add_separator()
-        sec_ow.add_command("Posición: Izquierda", lambda: self._set_open_windows_position("left"), checked=(cur_owp == "left"))
-        sec_ow.add_command("Posición: En medio (Centro)", lambda: self._set_open_windows_position("center"), checked=(cur_owp == "center"))
-        sec_ow.add_command("Posición: Derecha", lambda: self._set_open_windows_position("right"), checked=(cur_owp == "right"))
-        menu.add_command("Configuración de Alioth Dockbar...", self._open_settings)
-
+        icons = menu.add_section("Iconos del Dock", icon="icons")
         is_std = bool(self.config_mgr.get("appearance", "standardize_icon_sizes", False))
-        menu.add_command("Estandarizar tamaño de todos los iconos", self._toggle_standardize_all_icons, checked=is_std)
-
+        icons.add_command("Tamaño uniforme", self._toggle_standardize_all_icons, checked=is_std)
         is_locked = self.config_mgr.get("general", "locked", False)
-        menu.add_command("Bloquear iconos del Dock", self._toggle_lock, checked=is_locked)
-
+        icons.add_command("Bloquear iconos", self._toggle_lock, checked=is_locked)
+        menu.add_command("Configuración", self._open_settings, icon="settings")
         menu.add_separator()
-        menu.add_command("Salir de Alioth Dockbar", self.close, danger=True)
+        menu.add_command("Salir de Alioth Dockbar", self.close, danger=True, icon="exit")
 
         menu.show(event.x_root, event.y_root)
 
@@ -5250,7 +5251,7 @@ class DockWindow:
         is_norm = bool(item.get("normalize_icon", False))
         is_std_all = bool(self.config_mgr.get("appearance", "standardize_icon_sizes", False))
 
-        sec_sz = menu.add_section(f"Tamaño de este icono ({cur_pct}%)", expanded=False)
+        sec_sz = menu.add_section(f"Tamaño del icono ({cur_pct}%)", icon="size")
         sec_sz.add_command(
             "Ajustar al tamaño estándar del Dock",
             lambda it=item: self._toggle_item_normalize_icon(it),
@@ -5657,9 +5658,12 @@ class DockWindow:
             pass
         release_layered_surface(self.hwnd)
         self.icon_cache.clear()
+        self._dynamic_icon_cache.clear()
         self._scaled_icon_cache.clear()
         self._pill_cache.clear()
         self._pill_9slice_cache.clear()
         self._clock_icon_cache = None
+        self._bat_icon_cache = None
+        self._pwa_name_cache.clear()
         self._font_cache.clear()
         self._hwnd_meta_cache.clear()

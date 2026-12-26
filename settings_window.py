@@ -310,6 +310,11 @@ class SettingsWindow:
         self.bg_preview = tk.Label(f5, bg=self.bg_color_var.get(), width=6, relief=tk.SOLID, bd=1)
         self.bg_preview.pack(side=tk.LEFT, padx=10)
         ttk.Button(f5, text="Elegir Color...", style="Dark.TButton", command=self._pick_bg_color).pack(side=tk.LEFT)
+        menu_theme = ttk.Combobox(f5, values=("Negro", "Porcelana"), state="readonly", width=11)
+        menu_theme.current(1 if self.config_mgr.get("appearance", "dock_menu_theme", "black") == "porcelain" else 0)
+        menu_theme.pack(side=tk.RIGHT)
+        ttk.Label(f5, text="Menú contextual", style="Dark.TLabel").pack(side=tk.RIGHT, padx=8)
+        menu_theme.bind("<<ComboboxSelected>>", self._on_dock_menu_theme_changed)
 
         # Background opacity
         f6 = ttk.Frame(color_frame, style="Dark.TFrame")
@@ -447,6 +452,11 @@ class SettingsWindow:
 
     def _on_labels_toggle(self):
         self.config_mgr.set("appearance", "show_labels", self.labels_var.get())
+        self._trigger_live_update()
+
+    def _on_dock_menu_theme_changed(self, event):
+        theme = "porcelain" if event.widget.current() == 1 else "black"
+        self.config_mgr.set("appearance", "dock_menu_theme", theme)
         self._trigger_live_update()
 
     def _on_label_font_changed(self, event=None):
